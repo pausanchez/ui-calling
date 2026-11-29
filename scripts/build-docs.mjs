@@ -20,7 +20,8 @@ const pages = [
 ];
 const bySrc = new Map(pages.map((p) => [p.src, p]));
 
-const slug = (text) => text.toLowerCase().replace(/<[^>]+>/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
+// GitHub's slugs: tags and HTML entities (an apostrophe is &#39;) dropped, so "What's stable" is #whats-stable here too.
+const slug = (text) => text.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?\w+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
 const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 /** A link in the Markdown, as the site should have it: another page, or the file on GitHub. */

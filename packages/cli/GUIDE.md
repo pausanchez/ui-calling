@@ -8,7 +8,7 @@ This guide is for people and coding agents adding surfaces to a product. Print i
 
 **Starting from a task?** The recipes give the whole answer for one job: a form with several steps, a photo upload, picking a slot that can fill up, linking a WhatsApp user, and more. List them with `npx ui-calling guide recipes` and print one with `npx ui-calling guide <recipe>`. This guide holds the rules and the reference they build on.
 
-> **Preview.** `0.1.0-preview` on npm: the API may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono @hono/node-server tsx` for the API server).
+> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono @hono/node-server tsx` for the API server).
 
 ## Mental model: three files per surface
 
@@ -839,6 +839,24 @@ Check three things: the outcome shows up in a `→ screen now shows` line, failu
 | Treating `completed` as "the order went through" | The agent confirms something the user never did | The outcome is your domain event (`booked`, `submitted`); `completed` only means they left the screen |
 | A handler that charges or books through an API without its idempotency key | A crash between the call and the event runs it again on retry | Pass `ctx.eventKey` |
 | Returning from a serverless handler before the agent's turn ends | The turn is frozen mid-way and the user gets no answer | `waitUntil(ui.turn(...))` |
+
+## What's stable
+
+The contract a product builds on is frozen for the `0.1` previews. Until `1.0`, changes to it only add (a new option, a new `ctx` method, a new event field); a rename or a removal comes with a deprecation first, in a release that still accepts the old form.
+
+| Frozen | What it covers |
+|---|---|
+| `defineSurface`, `event` | Names, `input`, `data`, `events`, `files`, `verify`, `ttlSeconds`, `abandonAfterMs`, `bindToDevice`, `cta`, `describe`, `wake`, `redact`, `reasons` |
+| `implement` | `resolve(input, ctx)`, `summarize(data, moment)`, `on` handlers, and `ctx`: `subject`, `input`, `conversationId`, `locale`, `session`, `files`, `resolve`, `unchanged`, `reportError`, `eventKey` |
+| `createUiCalling` | Its options and methods: `tools`, `runTool`, `call`, `emit`, `open`, `events`, `turn`, `onEvent`, `onSilentWake`, `sweep`, `forget` |
+| `useSurface`, `SurfaceProvider`, `useSurfaceSteps` | Their props and what they return |
+| HTTP routes | The paths, bodies, status codes and `error` codes in this reference |
+| What the agent reads | Event types and `kind`s, `formatEventsForAgent`'s `<ui_events>` block, tool results (`link_ready`, `error`) |
+| `UiStore` | The interface a store implements |
+
+Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` templates, `init`'s generated files, the CLI's messages, the recipes and the demo. You own the copies in your project, so a newer block never changes yours.
+
+`scripts/test-api.ts` in the repo fails when a package's exports change, so a change to the contract is always on purpose.
 
 ## API reference
 
