@@ -19,6 +19,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 | `packages/sqlite` | `sqliteStore()`: the persistent `UiStore` on `node:sqlite`; contract and restart tests in `scripts/test-store.ts` |
 | `packages/postgres` | `postgresStore(client)`: the `UiStore` on Postgres, for several instances; no dependencies. Tested in `scripts/test-store.ts` on PGlite (Postgres in WebAssembly, a dev dependency), so `npm test` needs no server |
 | `scripts/test-guarantees.ts` | What the runtime promises when things fail (retried events, crashes mid-action, storage failing after a handler, stale links and drafts), on every store. A change to `emit`, the store interface or the event route keeps these passing |
+| `scripts/test-api.ts` | The frozen contract (GUIDE.md, "What's stable"): each package's exports and the runtime's methods, pinned in `scripts/api.json`. Removing or renaming fails it; to add on purpose, run it with `--update` |
 | `packages/cli` | `ui-calling` CLI, `registry/` (blocks, parts and tokens), `templates/` (`ui-calling new`, `--template steps`), `GUIDE.md`, `recipes/` (`ui-calling guide <recipe>`) |
 | `apps/demo` | Simulated WhatsApp chat + order status, returns, shift picker (PIN) and job application surfaces + Claude or scripted agent |
 

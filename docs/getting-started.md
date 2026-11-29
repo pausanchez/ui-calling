@@ -1,6 +1,8 @@
 # Getting started
 
-ui-calling is a preview (`0.1.0-preview` on npm), and the API may still change. What it is and why: the [overview](../README.md).
+ui-calling is a preview (`0.1.0-preview` on npm). The contract is frozen ([what's stable](../packages/cli/GUIDE.md#whats-stable)); blocks, templates and the CLI keep growing. What it is and why: the [overview](../README.md).
+
+It fits when the agent's channel can't, or shouldn't, show the screen a task needs but can send a link (WhatsApp, SMS, email, a web chat), and the agent has to learn what happened on that screen to carry on. If the channel can't carry a link either, ui-calling alone doesn't solve it.
 
 ## Three words
 

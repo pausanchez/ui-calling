@@ -4,7 +4,7 @@
 
 Built for the conversations that would otherwise be lost: the user who stops halfway, the payment that fails, the slot that disappears.
 
-> **Preview.** On npm as `0.1.0-preview`, not ready for production; the API may still change. MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
+> **Preview.** On npm as `0.1.0-preview`, not ready for production. The contract is frozen ([what's stable](#whats-stable)); the rest may still change. MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
 
 ![The whole loop in the demo: a customer asks to return a cracked blender, the agent sends a link, they get two steps into the return screen and leave; the abandon wakes the agent, which writes first in the chat](docs/demo.gif)
 
@@ -23,6 +23,8 @@ Your agent is talking to a customer on WhatsApp. To process a return it needs th
 It writes back in the chat: "Want to send the photos later? Your progress is saved." The link, or a new one once it expires, opens at the photos. (Abandon is opt-in: nothing wakes the agent until you set `abandonAfterMs`.)
 
 That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK and MCP. Screens are React, copied into your repo, and it's self-hosted.
+
+> **Use it when the agent's channel can't, or shouldn't, show the screen the task needs, but can send a link, and the agent has to learn what happened there (progress, errors, an abandon, the outcome) to carry on the conversation.** The screen opens in the browser, outside the chat, and its events come back to the agent, which replies in the channel the user started in.
 
 Most events are just recorded for the agent's next turn. The ones that matter (a finished task, an abandon, a failure) **wake** the agent: they start a turn on their own, so it can write first, as in the return above. When a follow-up wouldn't help, the agent calls the built-in `stay_silent` tool instead of writing, and `ui.onSilentWake` counts those turns, so you can see which screens wake it for nothing.
 
@@ -71,6 +73,7 @@ They combine: a ui-calling event can resume a paused workflow, and a screen is j
 - **Read-only status:** a text reply is enough. A screen earns its place when the user can act on it.
 - **Open-ended support:** the conversation is the interface, and there's no outcome for a screen to report.
 - **A quick yes or no:** reply buttons beat opening a page.
+- **A channel that can't carry a link** (a voice call, a channel without URLs): ui-calling doesn't solve that on its own. Adapt the flow to the channel, or get the screen to the user some other way (an SMS or an email with the link).
 
 ## What you can build
 
@@ -150,6 +153,10 @@ The whole model, plus persistence, languages and WhatsApp identity: [GUIDE.md](p
 - **Serverless hosts.** `sqliteStore()` needs a lasting disk; on hosts without one, use `postgresStore(pool)` from `@ui-calling/postgres` (`npx ui-calling init --store postgres` sets it up), or implement `UiStore` for your database. Abandon timers don't run between requests there: set `abandonTimers: false` and call `ui.sweep()` from a cron. [GUIDE.md](packages/cli/GUIDE.md#serverless) has the rest, and [the event concierge](https://github.com/pausanchez/ui-calling-event-concierge) runs it on Vercel.
 - **Several instances.** A screen event and a user message must never run the agent at once, or it answers twice. Run every turn through `ui.turn(conversationId, fn)`: it queues turns per conversation and takes a lease in the store. That holds only across instances that reach the same store: SQLite on one machine (a cluster sharing the file), `postgresStore()` across machines. [GUIDE.md](packages/cli/GUIDE.md#persistence)
 - **Why the name?** Tool calling lets an agent call your functions. ui-calling lets it call a screen, and hear back from it.
+
+## What's stable
+
+The contract is frozen for the `0.1` previews: `defineSurface` and `event`, `implement` (`resolve`, `summarize`, `on`, `ctx`), `useSurface`, `createUiCalling`'s options, the HTTP routes and the events the agent reads. Changes there are additive until `1.0`; anything else comes with a deprecation first. Blocks, parts, templates, the CLI's output and the demo keep growing. [GUIDE.md](packages/cli/GUIDE.md#whats-stable) has the list.
 
 ## Roadmap
 
