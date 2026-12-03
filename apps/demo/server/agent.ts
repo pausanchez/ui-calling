@@ -16,6 +16,7 @@ import { PORTFOLIO_ID, customerFor, linkByPhone, relink } from "./identity";
 import { listOrderIds, getOrder } from "./orders";
 import { describeReturnable, getReturn, listReturnableOrderIds } from "./returns";
 import { getShiftBoard, listWorkerIds } from "./shifts";
+import { agentTurn } from "./otel";
 import { ui } from "./ui";
 
 export type ChatMessage = {
@@ -402,13 +403,13 @@ export function receiveWebhook(payload: unknown, conversationId?: string) {
 
 export function handleUserMessage(c: Conversation, text: string) {
   c.chat.push({ id: crypto.randomUUID(), from: "user", text, at: new Date().toISOString() });
-  return enqueue(c, async () => {
+  return enqueue(c, () => agentTurn("agent turn", { "ui_calling.conversation_id": c.id }, async () => {
     const quiet = c.pending.splice(0);
     if (MODE === "scripted") return scriptedReply(c, text);
     const content = quiet.length ? `${formatEventsForAgent(quiet, { timeZone: TIME_ZONE })}\n\n${text}` : text;
     pushUser(c, content);
     await runClaude(c);
-  });
+  }));
 }
 
 /** The return path: every UI event lands in the timeline; `wake` events start an agent turn. */
@@ -420,7 +421,7 @@ export function handleUiEvent(e: UiEvent) {
     c.pending.push(e);
     return;
   }
-  void enqueue(c, async () => {
+  void enqueue(c, () => agentTurn("agent turn (woken)", { "ui_calling.conversation_id": c.id, "ui_calling.event.type": e.type }, async () => {
     const events = [...c.pending.splice(0), e];
     if (!insideServiceWindow(lastUserMessageAt(c))) {
       c.pending.push(...events.slice(0, -1));
@@ -439,7 +440,7 @@ export function handleUiEvent(e: UiEvent) {
         `The customer hasn't written anything new. Decide whether a short follow-up in the chat helps them. If not, call stay_silent.`,
     );
     await runClaude(c, true);
-  });
+  }, e));
 }
 
 // Every stay_silent, from Claude or the scripted agent: how often screens woke the agent for nothing.

@@ -22,6 +22,8 @@ export type UiSession = {
   verifyFailures?: number;
   /** For `verify` surfaces: codes sent for this link. */
   verifySends?: number;
+  /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
+  traceparent?: string;
 };
 
 /** A file uploaded from a screen. Its bytes live in the store; events and the agent only see this. */
@@ -66,6 +68,8 @@ export type UiEvent = {
   at: string;
   /** False when the event's definition leaves its payload out of what the agent reads (`includePayload: false`). */
   payloadForAgent?: boolean;
+  /** The link's `traceparent` (`traceContext`), so a turn this event wakes can join the trace the link started in. */
+  traceparent?: string;
 };
 
 export class UiCallingError extends Error {

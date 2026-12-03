@@ -72,6 +72,10 @@
     "WOKEN_TURN",
     "adkToolset"
   ],
+  "@ui-calling/otel": [
+    "otelTrace",
+    "wokenContext"
+  ],
   "createUiCalling()": [
     "call",
     "deleteFile",

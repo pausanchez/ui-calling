@@ -191,6 +191,8 @@ export type TraceStep = {
   kind?: FailureKind;
   code?: string;
   reason?: string;
+  /** The agent turn's W3C `traceparent` from when the link was created (`traceContext`), on every step of the link. */
+  traceparent?: string;
 };
 
 /** The kind, code and reason of a failed request, the way the screen and `onTrace` see it. */
@@ -238,6 +240,12 @@ export type UiCallingOptions = {
    * path end to end. It sees IDs and types, never payloads.
    */
   onTrace?: (step: TraceStep) => void | Promise<void>;
+  /**
+   * Called when a link is created, inside the agent's tool call: return the turn's W3C `traceparent`. It's kept on
+   * the session, so every later step of that link (opened minutes later, on another instance) carries it as
+   * `TraceStep.traceparent`. `otelTrace()` from `@ui-calling/otel` sets this and `onTrace` for you.
+   */
+  traceContext?: () => string | undefined;
   /** Called each time a woken turn calls `stay_silent`, e.g. to count wakes that cost tokens and said nothing. */
   onSilentWake?: (silent: SilentWake) => void | Promise<void>;
   toolPrefix?: string;
@@ -482,6 +490,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       subject: session.subject,
       surface: session.surface,
       at: new Date().toISOString(),
+      ...(session.traceparent ? { traceparent: session.traceparent } : {}),
       ...e,
     };
     await store.appendEvent(ev);
@@ -497,11 +506,29 @@ export function createUiCalling(opts: UiCallingOptions) {
     return ev;
   }
 
+  /** The agent turn's trace context, if any. Like tracing, it never fails the tool call. */
+  function captureTrace() {
+    try {
+      const tp = opts.traceContext?.();
+      return typeof tp === "string" && tp ? tp : undefined;
+    } catch (err) {
+      console.error("[ui-calling] traceContext failed", err);
+      return undefined;
+    }
+  }
+
   /** Hand one step to `onTrace`. Tracing never fails or slows the request. */
   function trace(session: UiSession, step: Omit<TraceStep, "at" | "sessionId" | "conversationId" | "surface">) {
     if (!opts.onTrace) return;
     try {
-      const out = { at: new Date().toISOString(), sessionId: session.id, conversationId: session.conversationId, surface: session.surface, ...step };
+      const out = {
+        at: new Date().toISOString(),
+        sessionId: session.id,
+        conversationId: session.conversationId,
+        surface: session.surface,
+        ...(session.traceparent ? { traceparent: session.traceparent } : {}),
+        ...step,
+      };
       void Promise.resolve(opts.onTrace(out as TraceStep)).catch((err) => console.error("[ui-calling] onTrace failed", err));
     } catch (err) {
       console.error("[ui-calling] onTrace failed", err);
@@ -906,6 +933,8 @@ export function createUiCalling(opts: UiCallingOptions) {
         createdAt: now.toISOString(),
         expiresAt: new Date(now.getTime() + (impl.surface.ttlSeconds ?? ttl) * 1000).toISOString(),
       };
+      const traceparent = captureTrace();
+      if (traceparent) session.traceparent = traceparent;
       // Resolve once now so the agent knows what the user will see (and bad input fails early).
       const data = await impl.resolve(input as never, ctxOf(session, undefined, false));
       const summary = safeSummary(impl, data, { time });

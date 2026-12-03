@@ -682,6 +682,18 @@ Each one has its own status, so the screen, your monitoring and the agent can te
 | Part of the data: `ctx.reportError` in `resolve` | 200, with the data you returned | An `error` event that wakes it (first of each code) | Says that part isn't available |
 | In the browser: `reportError`, render crashes | (the screen reports it) | An `error` event, waking once per session | Its own fallback |
 
+### In your tracing (OpenTelemetry)
+
+Agent SDKs already send each turn to OpenTelemetry. `@ui-calling/otel` adds what happened on the screen to the same trace, so Langfuse, Logfire, Sentry, Jaeger or any OTLP backend shows the tool call, then the user opening the link minutes later, each tap, its handler and how it failed:
+
+```ts
+import { otelTrace } from "@ui-calling/otel";
+
+const ui = createUiCalling({ surfaces, baseUrl, store, ...otelTrace() });
+```
+
+It depends only on `@opentelemetry/api`: your own SDK setup decides where spans go, and without one nothing is sent. `traceContext` saves the turn's `traceparent` on the session when the tool call creates the link, so a step that arrives later, or on another instance, joins that trace. Each event is a span (`ui-calling event <type>`) with its handler as a child, and a failed one has error status and `ui_calling.failure.kind`, `.code` and `.reason`. Attributes are IDs, types and timings, never payloads. Run the turn a screen event wakes in `wokenContext(event)` to keep it in the trace too: `context.with(wokenContext(e), () => runTurn(e))`. Recipe: `trace-an-interaction`.
+
 ## Retries and failures
 
 Screens retry. Connections drop on the way back from the server, phones go to sleep mid-request, users tap again. What ui-calling guarantees:
@@ -903,7 +915,8 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `abandonAfterMs` | off | Record a waking `abandoned` event if an opened screen goes this long without activity and hasn't finished (no event whose contract says `wake: true`) |
 | `abandonTimers` | `true` | Check for abandon with in-process timers. `false` on serverless, where they never fire: call `ui.sweep()` from a cron instead |
 | `onEvent` | none | `(event: UiEvent) => void \| Promise<void>`, called for every recorded event |
-| `onTrace` | none | `(step: TraceStep) => void \| Promise<void>`, called for each step of an interaction (`link.created`, `event.received`, `handler.finished` with `ms`, `event.recorded`, `event.repeat`, `event.failed` with `kind`), all with `sessionId`, and `key` for one action's steps. IDs and types, never payloads. Recipe: `trace-an-interaction` |
+| `onTrace` | none | `(step: TraceStep) => void \| Promise<void>`, called for each step of an interaction (`link.created`, `event.received`, `handler.finished` with `ms`, `event.recorded`, `event.repeat`, `event.failed` with `kind`), all with `sessionId`, and `key` for one action's steps. IDs and types, never payloads. For OpenTelemetry, spread `otelTrace()` from `@ui-calling/otel` instead: it sets this and `traceContext`. Recipe: `trace-an-interaction` |
+| `traceContext` | none | `() => string \| undefined`, called inside the tool call that creates a link: return the agent turn's W3C `traceparent`. It's kept on the session, and every later step of the link carries it (`TraceStep.traceparent`, `UiEvent.traceparent`), even on another instance. `otelTrace()` sets it |
 | `onSilentWake` | none | `({ conversationId, subject, reason, at }) => void \| Promise<void>`, called each time a woken turn calls `stay_silent`: count wakes that cost tokens and said nothing |
 | `toolPrefix` | `"show_"` | Tool name is `toolPrefix + surface name` |
 | `defaultLocale` | `"en"` | Used when a call doesn't pass `locale` |
