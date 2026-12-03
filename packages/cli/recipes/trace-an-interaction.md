@@ -56,7 +56,7 @@ createUiCalling({ /* ... */ ...otelTrace() });
 ui.onEvent((e) => e.wake && context.with(wokenContext(e), () => runTurn(e)));
 ```
 
-`otelTrace()` sets `onTrace` and `traceContext`. The tool call saves the turn's `traceparent` on the link, so when the user opens it minutes later, on any instance, the steps become spans under that turn:
+It needs what any standard OpenTelemetry setup already has: a registered tracer provider with a context manager (`NodeSDK` registers both), and the tool call running inside the agent turn's span (agent SDKs that emit OpenTelemetry do that; otherwise wrap the turn in `tracer.startActiveSpan`). `otelTrace()` sets `onTrace` and `traceContext`. The tool call saves the turn's `traceparent` on the link, so when the user opens it minutes later, on any instance, the steps become spans under that turn:
 
 | Span | From | Carries |
 |---|---|---|
