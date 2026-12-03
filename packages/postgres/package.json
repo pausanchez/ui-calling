@@ -1,7 +1,7 @@
 {
   "name": "@ui-calling/postgres",
-  "version": "0.1.0-preview.1",
-  "description": "Postgres persistence for ui-calling sessions and events, for several instances and serverless hosts. Bring your own client (pg, PGlite, Neon…); no dependencies.",
+  "version": "0.1.0-preview.2",
+  "description": "Postgres persistence for ui-calling sessions and events, for several instances and serverless hosts. Bring your own client (pg, PGlite, Neon\u2026); no dependencies.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
     "platform": "node"
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.1"
+    "@ui-calling/core": "^0.1.0-preview.2"
   },
   "publishConfig": {
     "access": "public"
