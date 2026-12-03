@@ -554,7 +554,7 @@ function init() {
     );
   }
   steps.push(
-    `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai or /mcp (see the guide).`,
+    `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai, /adk or /mcp (see the guide).`,
     `Add your first screen: npx ui-calling new <name>`,
   );
   console.log(`\n${done.length ? `Done: ${done.join("; ")}.\n\n` : ""}Next:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}\n\nGuide: npx ui-calling guide`);

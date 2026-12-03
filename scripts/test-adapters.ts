@@ -9,6 +9,8 @@ import { anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui
 import { aiSdkTools } from "@ui-calling/ai-sdk";
 import { openaiChatTools, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
+import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";
+import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { Readable, Writable } from "node:stream";
@@ -171,6 +173,73 @@ await check("mcp: a client lists the surfaces and calls one through the protocol
   assert.ok(!quiet.isError);
   assert.equal(reason, "nothing new");
   await quietClient.close();
+});
+
+await check("adk: one agent for every user; links, filter and stay_silent follow the session and the turn", async () => {
+  // A scripted model: calls the tool it's told to, then answers in text once the result is back.
+  class ScriptedLlm extends BaseLlm {
+    offered: string[][] = [];
+    next: { name: string; args: Record<string, unknown> } | undefined;
+    constructor() {
+      super({ model: "scripted" });
+    }
+    async *generateContentAsync(req: LlmRequest): AsyncGenerator<LlmResponse, void> {
+      this.offered.push((req.config?.tools?.[0] as { functionDeclarations?: { name: string }[] })?.functionDeclarations?.map((d) => d.name) ?? []);
+      const call = this.next;
+      this.next = undefined;
+      yield call
+        ? { content: { role: "model", parts: [{ functionCall: { id: `call-${this.offered.length}`, ...call } }] } }
+        : { content: { role: "model", parts: [{ text: "done" }] }, turnComplete: true };
+    }
+    async connect(): Promise<never> {
+      throw new Error("not live");
+    }
+  }
+  const llm = new ScriptedLlm();
+  const links: [SurfaceLink, string][] = [];
+  const silences: string[] = [];
+  const agent = new LlmAgent({
+    name: "support",
+    model: llm,
+    tools: [
+      adkToolset(ui, {
+        filter: (name, ctx) => ctx.userId !== "anonymous" || name !== "show_ticket",
+        onLink: (link, ctx) => void links.push([link, ctx.sessionId]),
+        onSilent: (reason) => void silences.push(reason),
+      }),
+    ],
+  });
+  const runner = new InMemoryRunner({ agent, appName: "support" });
+  const session = await runner.sessionService.createSession({ appName: "support", userId: "user-1" });
+  const turn = async (userId: string, sessionId: string, stateDelta?: Record<string, unknown>) => {
+    for await (const _ of runner.runAsync({ userId, sessionId, newMessage: { role: "user", parts: [{ text: "hi" }] }, stateDelta }));
+  };
+
+  llm.next = { name: "show_ticket", args: input };
+  await turn("user-1", session.id);
+  assert.deepEqual(llm.offered[0], ["show_ticket"], "no stay_silent on a user turn");
+  assert.equal(llm.offered.length, 2, "the model hears the result and answers");
+  isLink(links[0]?.[0]);
+  assert.equal(links[0]?.[1], session.id, "onLink gets the session the link is for");
+  // Default who: a screen event comes back with the sessionId and userId to run the woken turn with.
+  await ui.emit(links[0]![0].url.split("/s/")[1]!, "closed", {});
+  const [closed] = (await ui.events(session.id)).filter((e) => e.type === "closed");
+  assert.deepEqual([closed?.conversationId, closed?.subject], [session.id, "user-1"]);
+
+  llm.offered = [];
+  llm.next = { name: STAY_SILENT, args: { reason: "the screen already shows it" } };
+  await turn("user-1", session.id, WOKEN_TURN);
+  assert.deepEqual(llm.offered, [["show_ticket", STAY_SILENT]], "stay_silent ends the turn without another model call");
+  assert.deepEqual(silences, ["the screen already shows it"]);
+
+  llm.offered = [];
+  await turn("user-1", session.id);
+  assert.deepEqual(llm.offered, [["show_ticket"]], "the woken flag lasted one turn");
+
+  const anon = await runner.sessionService.createSession({ appName: "support", userId: "anonymous" });
+  llm.offered = [];
+  await turn("anonymous", anon.id);
+  assert.deepEqual(llm.offered, [[]], "filter reads the session");
 });
 
 await check("server: uiCallingHandler serves the routes as a plain fetch handler, errors included", async () => {

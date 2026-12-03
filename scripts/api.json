@@ -68,6 +68,10 @@
   "@ui-calling/mcp": [
     "createUiCallingMcpServer"
   ],
+  "@ui-calling/adk": [
+    "WOKEN_TURN",
+    "adkToolset"
+  ],
   "createUiCalling()": [
     "call",
     "deleteFile",
