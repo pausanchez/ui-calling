@@ -1,0 +1,66 @@
+{
+  "name": "@ui-calling/otel",
+  "version": "0.1.0-preview.1",
+  "description": "Send ui-calling's onTrace steps to OpenTelemetry, in the same trace as the agent's turn.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pausanchez/ui-calling.git",
+    "directory": "packages/otel"
+  },
+  "homepage": "https://github.com/pausanchez/ui-calling#readme",
+  "bugs": {
+    "url": "https://github.com/pausanchez/ui-calling/issues"
+  },
+  "keywords": [
+    "ui-calling",
+    "opentelemetry",
+    "otel",
+    "tracing",
+    "observability"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "ui-calling-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup"
+  },
+  "tsup": {
+    "entry": {
+      "index": "src/index.ts"
+    },
+    "format": [
+      "esm"
+    ],
+    "dts": true,
+    "clean": true,
+    "sourcemap": true,
+    "target": "es2022",
+    "removeNodeProtocol": false
+  },
+  "dependencies": {
+    "@ui-calling/core": "^0.1.0-preview.1"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.4.0"
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
+    "@opentelemetry/context-async-hooks": "^2.12.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

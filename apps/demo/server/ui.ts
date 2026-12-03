@@ -1,4 +1,5 @@
 import { createUiCalling, type UiEvent } from "@ui-calling/core";
+import { otelTrace } from "@ui-calling/otel";
 import { sqliteStore } from "@ui-calling/sqlite";
 import { failures } from "./failures";
 import { orderReturnImpl } from "./order-return.server";
@@ -9,6 +10,8 @@ import { jobApplicationImpl } from "./job-application.server";
 import { demoVerifier } from "./identity";
 
 export { failures };
+
+const otel = otelTrace();
 
 export const PUBLIC_URL = process.env.PUBLIC_URL ?? "http://localhost:5173";
 
@@ -23,6 +26,8 @@ export const ui = createUiCalling({
   store,
   abandonAfterMs: Number(process.env.ABANDON_AFTER_MS ?? 90_000),
   onEvent: (e) => listeners.forEach((fn) => fn(e)),
+  // The link joins the agent turn's trace (server/otel.ts); without OTEL_EXPORTER_OTLP_ENDPOINT it's a no-op.
+  traceContext: otel.traceContext,
   // UI_CALLING_TRACE=1 prints each step of every interaction: how a tap became an event, and where it failed.
   onTrace: process.env.UI_CALLING_TRACE
     ? (t) =>
@@ -30,7 +35,7 @@ export const ui = createUiCalling({
           `[trace] ${t.sessionId.slice(0, 6)} ${t.step}`,
           [t.type, t.key && `key ${t.key.slice(0, 8)}`, t.ms !== undefined && `${t.ms}ms`, t.outcome, t.kind, t.reason, t.wake && "wake"].filter(Boolean).join(" "),
         )
-    : undefined,
+    : otel.onTrace,
   // The shift picker asks for the worker's PIN before it shows their rota (`verify: true` on its contract).
   verifier: demoVerifier,
   surfaces: [

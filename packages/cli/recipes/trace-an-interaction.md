@@ -42,6 +42,32 @@ Alert on `upstream` and `infrastructure`. A `refused` is the screen working, and
 
 Traces carry IDs and types, never payloads, so they hold nothing the user typed. A hook that throws or is slow never fails the user's action.
 
+## In OpenTelemetry
+
+If your agent already sends its turns to OpenTelemetry (Langfuse, Logfire, Sentry, Jaeger or any OTLP backend), put the screen in the same trace instead of in your logs:
+
+```ts
+import { context } from "@opentelemetry/api";
+import { otelTrace, wokenContext } from "@ui-calling/otel";
+
+createUiCalling({ /* ... */ ...otelTrace() });
+
+// The turn a screen event wakes: run it in the link's trace.
+ui.onEvent((e) => e.wake && context.with(wokenContext(e), () => runTurn(e)));
+```
+
+`otelTrace()` sets `onTrace` and `traceContext`. The tool call saves the turn's `traceparent` on the link, so when the user opens it minutes later, on any instance, the steps become spans under that turn:
+
+| Span | From | Carries |
+|---|---|---|
+| `ui-calling link <surface>` | `link.created` | |
+| `ui-calling event <type>` | `event.received` to `event.recorded`, `.repeat` or `.failed` | `ui_calling.event.key`, `.event.id`, `ui_calling.wake` (and a `ui_calling.wake` span event), `ui_calling.repeat`; on failure error status and `ui_calling.failure.kind`, `.code`, `.reason` |
+| `ui-calling handler <type>` | `handler.finished`, as a child of its event | `ui_calling.handler.ms`, `.outcome`; error status when it threw |
+
+Every span has `ui_calling.surface`, `ui_calling.session_id` and `ui_calling.conversation_id`. An event span also links to the HTTP request it arrived in, when that request has a span of its own. Without an agent span active when the link is created, each step is a root span of its own.
+
+To see it locally, run Jaeger (its OTLP endpoint is `:4318`) and start the demo with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev`. Open http://localhost:16686, service `ui-calling-demo`.
+
 ## Reading one
 
 A booking where the first response was lost on the way back to the phone:
@@ -70,3 +96,4 @@ Not in the package; for reading if you have the repo.
 
 - Server: `onTrace` in [`ui.ts`](../../../apps/demo/server/ui.ts)
 - Proof: "trace: every step of one action shares the session and key" in [`test-runtime.ts`](../../../scripts/test-runtime.ts)
+- OpenTelemetry: [`otel.ts`](../../../apps/demo/server/otel.ts) sets up the exporter and each agent turn's span; proof in [`test-otel.ts`](../../../scripts/test-otel.ts)
