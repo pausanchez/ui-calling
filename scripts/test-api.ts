@@ -20,6 +20,7 @@ const ENTRIES = [
   "@ui-calling/ai-sdk",
   "@ui-calling/openai",
   "@ui-calling/mcp",
+  "@ui-calling/adk",
 ];
 
 const actual: Record<string, string[]> = {};

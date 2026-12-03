@@ -8,7 +8,7 @@ This guide is for people and coding agents adding surfaces to a product. Print i
 
 **Starting from a task?** The recipes give the whole answer for one job: a form with several steps, a photo upload, picking a slot that can fill up, linking a WhatsApp user, and more. List them with `npx ui-calling guide recipes` and print one with `npx ui-calling guide <recipe>`. This guide holds the rules and the reference they build on.
 
-> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono @hono/node-server tsx` for the API server).
+> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai`, `/adk` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono @hono/node-server tsx` for the API server).
 
 ## Mental model: three files per surface
 
@@ -236,9 +236,40 @@ for (let round = 0; round < 6; round++) {
 
 `convo.items` starts as `[{ role: "user", content: text }]`, and woken turns push `formatEventsForAgent(events)` the same way. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
 
+**Google ADK for TypeScript** (`@ui-calling/adk`), `@google/adk` 2.5 or later: `adkToolset(ui, opts)` goes in one agent's `tools` and serves every user. Each tool runs for the ADK session it's called in: `conversationId` is the `sessionId` and `subject` the `userId`, so a screen event names the session to wake (pass `who: (ctx) => …` to map them differently). `onLink` and `onSilent` get the tool context too, to know whose turn it is:
+
+```ts
+import { LlmAgent, Runner, InMemorySessionService } from "@google/adk";
+import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";
+
+const links = new Map<string, SurfaceLink[]>();      // per session, for the turn running now
+const agent = new LlmAgent({
+  name: "shop", model: "gemini-3.5-flash-lite", instruction: SYSTEM_PROMPT,
+  tools: [adkToolset(ui, { onLink: (l, ctx) => links.get(ctx.sessionId)?.push(l) })],
+});
+// The session ID is your chat's conversation ID, so its first message creates it.
+const runner = new Runner({ appName: "shop", agent, sessionService: new InMemorySessionService(), autoCreateSession: true });
+
+// A user message, or `woken` for a turn a screen event started (it adds stay_silent to the tools).
+async function runTurn(sessionId: string, userId: string, text: string, woken = false) {
+  links.set(sessionId, []);
+  let reply = "", silent = false;
+  for await (const ev of runner.runAsync({
+    userId, sessionId, newMessage: { role: "user", parts: [{ text }] },
+    stateDelta: woken ? WOKEN_TURN : undefined,
+  })) {
+    if (ev.content?.parts?.some((p) => p.functionResponse?.name === STAY_SILENT)) silent = true;
+    reply += ev.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+  }
+  if (reply.trim() && !silent) await send(sessionId, reply, links.get(sessionId)!);
+}
+```
+
+Woken turns send `formatEventsForAgent(events)` as `text`, inside `ui.turn(e.conversationId, …)` as in "Running the agent on events", with `e.conversationId` and `e.subject` as the session and user. A woken turn sets `WOKEN_TURN` in `stateDelta`: it's a `temp:` key, so it lasts that turn only. `stay_silent` ends the turn with no further model call. Use ADK's persistent session services in production so the agent keeps its history across restarts. Use a plain function tool, not `LongRunningFunctionTool`: when its result arrives, ADK drops the turn in between from the history, including the reply that carried the link.
+
 **Any MCP client** (`@ui-calling/mcp`): `createUiCallingMcpServer(ui, { who: (extra) => … })`, connected to any transport. MCP knows nothing of your end user, so `who` derives the user from the request (e.g. `extra.authInfo`).
 
-**Only some surfaces for this agent:** every adapter takes a `filter`, e.g. `anthropicRunnableTools(ui, who, { filter: (name) => name !== "show_link_account" })`. The OpenAI and `anthropicTools` helpers take it as their second argument, and the helpers that run a call (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `ui.runTool`) as their last: pass the same one, so a tool the model wasn't offered is refused. Use it to offer a sign-in surface until the user is identified, and the rest after.
+**Only some surfaces for this agent:** every adapter takes a `filter`, e.g. `anthropicRunnableTools(ui, who, { filter: (name) => name !== "show_link_account" })`; `adkToolset`'s also gets the tool context, `(name, ctx) => …`. The OpenAI and `anthropicTools` helpers take it as their second argument, and the helpers that run a call (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `ui.runTool`) as their last: pass the same one, so a tool the model wasn't offered is refused. Use it to offer a sign-in surface until the user is identified, and the rest after.
 
 **Anything else:** `ui.tools()` gives JSON Schema tools, and `ui.runTool(name, input, who, filter?)` returns `{ ok, content, link }` (or `{ ok: true, silent: true, reason }` for `stay_silent`). `content` is what goes back to the model, and errors come back as results, not exceptions.
 
@@ -342,7 +373,7 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
 - **Use the cursor, not an in-memory list.** `ui.events(conversationId, { after: lastEventId })` returns only the events after the one you handled last, oldest first. It works after a restart, on another instance, and when an `onEvent` call was lost. It throws `UnknownEventError` if the ID isn't stored, rather than silently returning everything again. Add `limit` to page through long conversations.
 - **Which events wake the agent:** domain events with `wake: true` (at most `maxWakesPerMinute` per link), `abandoned` (only when `abandonAfterMs` is set; it's off by default), and the first error of each kind (`wakeOnError`). A refused action (`SurfaceError` with `refused: true`, like a wrong code) doesn't wake it: the screen explains it while the user is still there, and the agent reads it on its next turn.
 - **Screens that are only read** (a rota, an address) shouldn't nudge: closing them without tapping anything is finishing. Set `abandonAfterMs: false` on their contract; a surface can also set its own wait, e.g. `abandonAfterMs: 30 * 60_000`.
-- **A woken turn may say nothing.** The agent gets events without a new message, and often nothing helps: the screen already shows the outcome, or it would only repeat itself. Pass `woken: true` and the model also gets `stay_silent({ reason })`: in the options of `aiSdkTools` and `anthropicRunnableTools`, as the third argument of `anthropicTools`, `openaiResponsesTools` and `openaiChatTools` (`anthropicTools(ui, filter, { woken: true })`), or as `staySilent: true` on the MCP server. A structured call can't be misspelled the way a magic reply can, and it can be counted:
+- **A woken turn may say nothing.** The agent gets events without a new message, and often nothing helps: the screen already shows the outcome, or it would only repeat itself. Pass `woken: true` and the model also gets `stay_silent({ reason })`: in the options of `aiSdkTools` and `anthropicRunnableTools`, as the third argument of `anthropicTools`, `openaiResponsesTools` and `openaiChatTools` (`anthropicTools(ui, filter, { woken: true })`), or as `staySilent: true` on the MCP server. With `adkToolset`, pass `stateDelta: WOKEN_TURN` to `runner.runAsync`. A structured call can't be misspelled the way a magic reply can, and it can be counted:
   - **Send nothing when it's called.** The adapters call `onSilent(reason)`; the run helpers return `run.silent`. Drop any text the model writes in that turn, and end the loop there rather than asking the model again.
   - **Count it.** `createUiCalling({ onSilentWake })` or `ui.onSilentWake((s) => metrics.increment("silent_wake", { reason: s.reason }))` gets `{ conversationId, subject, reason, at }` for each one. Many silent wakes from one surface mean its events wake the agent for nothing: drop `wake: true` there, or set `abandonAfterMs: false`.
   - **Only on woken turns.** Never offer it on a turn the user wrote: they always get an answer. `filter` doesn't remove it; `woken` decides.
