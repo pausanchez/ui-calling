@@ -27,10 +27,10 @@ The finish line is any event whose contract says `wake: true` (even one recorded
 
 ## Prompt
 
-A woken turn has no new message from the user. Offer `stay_silent` on it (`woken: true` on the adapter, see GUIDE.md, "A woken turn may say nothing") so the agent can stay quiet when a follow-up wouldn't help:
+A woken turn has no new message from the user. Offer `stay_silent` on it (`woken: true` on the adapter, see GUIDE.md, "A woken turn may say nothing"), and send the events with `formatEventsForAgent(events, { woken: true })`: it tells the model to reply when the user stopped before finishing, and to stay silent only after a success the screen showed. Without that line, many models stayed silent on abandons too. For the reply itself, add to the system prompt:
 
 ```text
-If the screen shows the user stopped partway, offer once to help with the step they stopped at, in one sentence. Don't repeat the whole screen. If a follow-up would add nothing, call stay_silent.
+If the screen shows the user stopped partway, offer once to help with the step they stopped at, in one sentence. Don't repeat the whole screen.
 ```
 
 Count the silences with `ui.onSilentWake`: if most abandons end in `stay_silent`, the wait is too short or the surface is one people only read (set `abandonAfterMs: false` on it).

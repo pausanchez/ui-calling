@@ -2,7 +2,7 @@
 // Run: npx tsx -C ui-calling-source scripts/test-runtime.ts
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { MemoryStore, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiStore } from "@ui-calling/core";
+import { MemoryStore, cleanReply, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { whatsappTemplateMessage } from "@ui-calling/core/whatsapp";
 import { linkAccountImpl } from "../packages/cli/registry/blocks/link-account/link-account.server";
@@ -562,6 +562,24 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   assert.doesNotMatch(read, /\{\}/, "no empty payload");
   assert.match(read, / CE[S]?T \[report\]/, "the zone is named");
   assert.match(formatEventsForAgent([seen]), / UTC \[report\]/);
+  assert.doesNotMatch(formatEventsForAgent([seen]), /stay_silent/, "a user's turn gets no wake guidance");
+  assert.match(formatEventsForAgent([seen], { woken: true }), /<\/ui_events>\n\n.*action failed.*call stay_silent instead/s);
+});
+
+await check("cleanReply: removes what models write in place of the button, keeps the text and allowed links", async () => {
+  const cases: [string, string, string[]?][] = [
+    ["Tu pedido va en camino. Puedes verlo aquí: [Ver pedido](#)", "Tu pedido va en camino. Puedes verlo aquí: Ver pedido"],
+    ["Aquí tienes los detalles:\n\n<ui_button>Ver pedido</ui_button>", "Aquí tienes los detalles:\n\nVer pedido"],
+    ["Puedes verlo en este enlace:\n\n<show_order_status />", "Puedes verlo en este enlace."],
+    ["Track it here: https://acme.store/track/A-1042", "Track it here."],
+    ["Listo.\n\n<ui_events>{\"type\":\"opened\"}</ui_events>", "Listo."],
+    ["<thinking>The tool returned a link.</thinking>\nIt arrives Friday.", "It arrives Friday."],
+    ["Te lo abro.<｜tool▁call▁begin｜>show_order_status<｜tool▁sep｜>{}", "Te lo abro."],
+    ["Open it: https://ok.example/s/abc", "Open it: https://ok.example/s/abc", ["https://ok.example/s/abc"]],
+    ["See [your order](https://ok.example/s/abc).", "See your order: https://ok.example/s/abc.", ["https://ok.example/s/abc"]],
+    ["Your note [draft] is saved and arrives at 10:00.", "Your note [draft] is saved and arrives at 10:00."],
+  ];
+  for (const [input, want, urls] of cases) assert.equal(cleanReply(input, { urls }), want);
 });
 
 await check("secret data: a careless summarize can't put the code in the tool result, an event or the store", async () => {
