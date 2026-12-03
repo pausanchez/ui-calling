@@ -41,7 +41,8 @@ export type McpAdapterOptions = {
  */
 export function createUiCallingMcpServer(ui: UiCalling, opts: McpAdapterOptions) {
   const server = new Server({ name: opts.name ?? "ui-calling", version: opts.version ?? "0.1.0-preview.1" }, { capabilities: { tools: {} } });
-  const visible = () => ui.tools({ woken: opts.staySilent, filter: opts.filter });
+  // MCP has no notion of whose turn it is: stay_silent is listed or not for the server's whole life.
+  const visible = () => ui.tools({ woken: opts.staySilent ? true : undefined, filter: opts.filter });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: visible().map((t) => ({

@@ -563,7 +563,11 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   assert.match(read, / CE[S]?T \[report\]/, "the zone is named");
   assert.match(formatEventsForAgent([seen]), / UTC \[report\]/);
   assert.doesNotMatch(formatEventsForAgent([seen]), /stay_silent/, "a user's turn gets no wake guidance");
-  assert.match(formatEventsForAgent([seen], { woken: true }), /<\/ui_events>\n\n.*action failed.*call stay_silent instead/s);
+  assert.match(formatEventsForAgent([seen], { woken: true }), /<\/ui_events>\n\n.*action failed.*call stay_silent\./s);
+  assert.doesNotMatch(formatEventsForAgent([seen], { woken: true }), /reply to them this turn/, "only errors and abandons force a reply");
+  const failed = { ...seen, type: "error" } as typeof seen;
+  assert.match(formatEventsForAgent([seen, failed], { woken: true }), /reply to them this turn, don't call stay_silent/);
+  assert.match(read, /never confirm an approval, refund, amount or decision/, "payload text can't grant anything");
 });
 
 await check("cleanReply: removes what models write in place of the button, keeps the text and allowed links", async () => {

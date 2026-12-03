@@ -3,7 +3,7 @@ import type { SurfaceLink, ToolSpec, UiCalling, Who } from "@ui-calling/core";
 
 /**
  * Pass as `stateDelta` on a turn a screen event started: `runner.runAsync({ userId, sessionId, newMessage, stateDelta: WOKEN_TURN })`.
- * The toolset then also offers `stay_silent`. A `temp:` key lasts only that turn, so the next user message never sees it.
+ * `stay_silent` is listed on every turn and only works on these. A `temp:` key lasts only that turn.
  */
 export const WOKEN_TURN = { "temp:ui_calling_woken": true } as const;
 
@@ -32,6 +32,7 @@ export function adkToolset(ui: UiCalling, opts: AdkAdapterOptions = {}): BaseToo
 }
 
 const defaultWho = (ctx: ReadonlyContext): Who => ({ conversationId: ctx.sessionId, subject: ctx.userId });
+const isWoken = (ctx?: ReadonlyContext) => ctx?.state.get(Object.keys(WOKEN_TURN)[0]!) === true;
 
 class UiCallingToolset extends BaseToolset {
   constructor(
@@ -41,11 +42,11 @@ class UiCallingToolset extends BaseToolset {
     super();
   }
 
-  // Asked on every model call, so the list follows the turn: stay_silent only when woken, the filter per user.
+  // Asked on every model call. stay_silent is always listed, so the list doesn't change between turns (models with
+  // preserved thinking reject earlier reasoning when it does); a user's turn refuses it when it's called.
   async getTools(ctx?: ReadonlyContext): Promise<BaseTool[]> {
-    const woken = ctx?.state.get(Object.keys(WOKEN_TURN)[0]!) === true;
     const filter = ctx && this.opts.filter ? (name: string) => this.opts.filter!(name, ctx) : undefined;
-    return this.ui.tools({ woken, filter }).map((spec) => new SurfaceTool(this.ui, spec, this.opts, filter));
+    return this.ui.tools({ woken: isWoken(ctx), filter }).map((spec) => new SurfaceTool(this.ui, spec, this.opts, filter));
   }
 
   async close() {}
@@ -67,7 +68,8 @@ class SurfaceTool extends BaseTool {
   }
 
   async runAsync({ args, toolContext }: RunAsyncToolRequest) {
-    const run = await this.ui.runTool(this.name, args, (this.opts.who ?? defaultWho)(toolContext), this.filter);
+    const who = { ...(this.opts.who ?? defaultWho)(toolContext), woken: isWoken(toolContext) };
+    const run = await this.ui.runTool(this.name, args, who, this.filter);
     if (run.ok && run.silent) {
       // End the turn here: no extra model call to hear it say nothing.
       toolContext.actions.skipSummarization = true;

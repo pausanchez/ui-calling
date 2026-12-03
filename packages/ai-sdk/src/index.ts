@@ -6,7 +6,10 @@ export type AiSdkAdapterOptions = {
   onLink?: (link: SurfaceLink) => void;
   /** Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. */
   filter?: (toolName: string) => boolean;
-  /** A screen event started this turn, not a user message: also offer `stay_silent`. */
+  /**
+   * Set on every turn if your agent runs on screen events: `true` when a screen started it, `false` when the user wrote.
+   * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
+   */
   woken?: boolean;
   /** Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes after. */
   onSilent?: (reason: string) => void;
@@ -21,6 +24,8 @@ export type AiSdkAdapterOptions = {
  *     stopWhen: stepCountIs(5),
  *   });
  */
+const withTurn = (who: Who, woken?: boolean): Who => (woken === undefined ? who : { ...who, woken });
+
 export function aiSdkTools(ui: UiCalling, who: Who | (() => Who), opts: AiSdkAdapterOptions = {}): ToolSet {
   return Object.fromEntries(
     ui
@@ -31,7 +36,7 @@ export function aiSdkTools(ui: UiCalling, who: Who | (() => Who), opts: AiSdkAda
           description: t.description,
           inputSchema: jsonSchema(t.input_schema as Parameters<typeof jsonSchema>[0]),
           execute: async (input: unknown) => {
-            const run = await ui.runTool(t.name, input, typeof who === "function" ? who() : who);
+            const run = await ui.runTool(t.name, input, withTurn(typeof who === "function" ? who() : who, opts.woken));
             if (run.ok && run.silent) opts.onSilent?.(run.reason);
             else if (run.ok) opts.onLink?.(run.link);
             // The model reads this object as the tool output; failures say why instead of throwing.

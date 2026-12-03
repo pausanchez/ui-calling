@@ -69,12 +69,17 @@ await check("core: deliverLinks 'message' gives the model the URL", async () => 
   assert.equal(JSON.parse(run.content).url, run.link.url);
 });
 
-await check("core: stay_silent is offered only on woken turns, ignores the surface filter, and is counted", async () => {
+await check("core: stay_silent is listed on every turn of an agent that wakes, refused on the user's, ignores the surface filter, and is counted", async () => {
   const silences: SilentWake[] = [];
   const off = ui.onSilentWake((s) => void silences.push(s));
   const onlyLinking = (name: string) => name === "show_link_account";
   assert.deepEqual(ui.tools().map((t) => t.name), ["show_ticket"]);
   assert.deepEqual(ui.tools({ woken: true, filter: onlyLinking }).map((t) => t.name), [STAY_SILENT]);
+  // The same list on the user's turns: models with preserved thinking drop earlier reasoning when the list changes.
+  assert.deepEqual(ui.tools({ woken: false }).map((t) => t.name), ui.tools({ woken: true }).map((t) => t.name));
+  const refused = await ui.runTool(STAY_SILENT, { reason: "nothing to add" }, { ...who, woken: false });
+  assert.ok(!refused.ok && refused.error.code === "not_available", "a user's message always gets an answer");
+  assert.equal(silences.length, 0, "a refused stay_silent isn't counted");
   const run = await ui.runTool(STAY_SILENT, { reason: "screen already shows the ticket" }, who, onlyLinking);
   assert.ok(run.ok && run.silent);
   assert.equal(run.reason, "screen already shows the ticket");
@@ -162,6 +167,9 @@ await check("bedrock: Converse toolSpec shape, toolResult as text, failures and 
   assert.ok(!refused.run.ok, "a tool the model wasn't offered is refused");
   const quiet = await bedrockToolResult(ui, { toolUseId: "tu-4", name: STAY_SILENT, input: { reason: "nothing new" } }, who);
   assert.ok(quiet.run.ok && quiet.run.silent);
+  assert.deepEqual(bedrockTools(ui, undefined, { woken: false }).map((t) => t.toolSpec.name), ["show_ticket", STAY_SILENT], "the same list on the user's turns");
+  const userTurn = await bedrockToolResult(ui, { toolUseId: "tu-5", name: STAY_SILENT, input: { reason: "nothing new" } }, { ...who, woken: false });
+  assert.ok(!userTurn.run.ok, "stay_silent is refused on a turn the user wrote");
 });
 
 await check("mcp: a client lists the surfaces and calls one through the protocol", async () => {
@@ -238,7 +246,7 @@ await check("adk: one agent for every user; links, filter and stay_silent follow
 
   llm.next = { name: "show_ticket", args: input };
   await turn("user-1", session.id);
-  assert.deepEqual(llm.offered[0], ["show_ticket"], "no stay_silent on a user turn");
+  assert.deepEqual(llm.offered[0], ["show_ticket", STAY_SILENT], "the same tools on every turn");
   assert.equal(llm.offered.length, 2, "the model hears the result and answers");
   isLink(links[0]?.[0]);
   assert.equal(links[0]?.[1], session.id, "onLink gets the session the link is for");
@@ -254,13 +262,15 @@ await check("adk: one agent for every user; links, filter and stay_silent follow
   assert.deepEqual(silences, ["the screen already shows it"]);
 
   llm.offered = [];
+  llm.next = { name: STAY_SILENT, args: { reason: "nothing to add" } };
   await turn("user-1", session.id);
-  assert.deepEqual(llm.offered, [["show_ticket"]], "the woken flag lasted one turn");
+  assert.deepEqual(silences, ["the screen already shows it"], "the woken flag lasted one turn: refused on the user's");
+  assert.equal(llm.offered.length, 2, "refused, so the model hears why and answers");
 
   const anon = await runner.sessionService.createSession({ appName: "support", userId: "anonymous" });
   llm.offered = [];
   await turn("anonymous", anon.id);
-  assert.deepEqual(llm.offered, [[]], "filter reads the session");
+  assert.deepEqual(llm.offered, [[STAY_SILENT]], "filter reads the session");
 });
 
 await check("server: uiCallingHandler serves the routes as a plain fetch handler, errors included", async () => {

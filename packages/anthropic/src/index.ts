@@ -7,15 +7,20 @@ export type AnthropicAdapterOptions = {
   onLink?: (link: SurfaceLink) => void;
   /** Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. */
   filter?: (toolName: string) => boolean;
-  /** A screen event started this turn, not a user message: also offer `stay_silent`. */
+  /**
+   * Set on every turn if your agent runs on screen events: `true` when a screen started it, `false` when the user wrote.
+   * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
+   */
   woken?: boolean;
   /** Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes after. */
   onSilent?: (reason: string) => void;
 };
 
 /**
- * Tool definitions for a manual loop with `client.messages.create({ tools })`. On a woken turn pass
- * `{ woken: true }` to add `stay_silent`; `anthropicToolResult` then returns `run.silent` when it's called.
+ * Tool definitions for a manual loop with `client.messages.create({ tools })`. If your agent runs on screen
+ * events, pass `{ woken }` on every turn: `stay_silent` is then always in the list, which models with preserved
+ * thinking need. Give `anthropicToolResult` the same turn in `who` (`{ ...who, woken }`), so it refuses
+ * `stay_silent` on the user's turns and returns `run.silent` on woken ones.
  */
 export function anthropicTools(ui: UiCalling, filter?: (toolName: string) => boolean, turn: { woken?: boolean } = {}): Anthropic.Tool[] {
   return ui
@@ -61,7 +66,8 @@ export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), op
         description: t.description,
         inputSchema: t.input_schema as { type: "object" },
         run: async (input) => {
-          const run = await ui.runTool(t.name, input, typeof who === "function" ? who() : who);
+          const resolved = typeof who === "function" ? who() : who;
+          const run = await ui.runTool(t.name, input, opts.woken === undefined ? resolved : { ...resolved, woken: opts.woken });
           if (run.ok && run.silent) opts.onSilent?.(run.reason);
           else if (run.ok) opts.onLink?.(run.link);
           return run.content;
