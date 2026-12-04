@@ -1141,7 +1141,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     /**
      * Run a tool call from any model and get the tool result to send back, plus the link to deliver.
      * Never throws for expected failures: the model gets an error result it can explain.
-     * This is what the SDK adapters (@ui-calling/anthropic, /ai-sdk, /openai, /adk, /mcp) wrap.
+     * This is what the SDK adapters (@ui-calling/anthropic, /ai-sdk, /openai, /bedrock, /adk, /mcp) wrap.
      */
     /**
      * `allow` is the same filter you gave the tool list (e.g. only `show_link_account` until a chat is linked):

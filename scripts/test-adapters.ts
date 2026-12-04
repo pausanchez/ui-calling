@@ -9,6 +9,7 @@ import { anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui
 import { aiSdkTools } from "@ui-calling/ai-sdk";
 import { openaiChatTools, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
+import { bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
 import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";
 import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
 import { uiCallingHandler } from "@ui-calling/server";
@@ -140,6 +141,26 @@ await check("openai: Responses and Chat Completions shapes, bad JSON becomes an 
   assert.deepEqual(openaiResponsesTools(ui, undefined, { woken: true }).map((t) => t.name), ["show_ticket", STAY_SILENT]);
   assert.equal(openaiChatTools(ui, undefined, { woken: true })[1].function.name, STAY_SILENT);
   const quiet = await runResponsesFunctionCall(ui, { call_id: "call_3", name: STAY_SILENT, arguments: '{"reason":"nothing new"}' }, who);
+  assert.ok(quiet.run.ok && quiet.run.silent);
+});
+
+await check("bedrock: Converse toolSpec shape, toolResult as text, failures and unoffered tools as results", async () => {
+  const [spec] = bedrockTools(ui);
+  assert.equal(spec.toolSpec.name, "show_ticket");
+  assert.equal(spec.toolSpec.inputSchema.json.type, "object");
+  assert.deepEqual(bedrockTools(ui, undefined, { woken: true }).map((t) => t.toolSpec.name), ["show_ticket", STAY_SILENT]);
+  const { result, run } = await bedrockToolResult(ui, { toolUseId: "tu-1", name: "show_ticket", input }, who);
+  assert.equal(result.toolResult.toolUseId, "tu-1");
+  assert.equal(JSON.parse(result.toolResult.content[0]!.text).status, "link_ready");
+  assert.ok(run.ok && !run.silent);
+  isLink(run.link);
+  const failed = await bedrockToolResult(ui, { toolUseId: "tu-2", name: "show_ticket", input: { ticket_id: "missing" } }, who);
+  assert.ok(!failed.run.ok);
+  assert.equal(JSON.parse(failed.result.toolResult.content[0]!.text).status, "error");
+  assert.ok(!("status" in failed.result.toolResult), "no status field: only some Bedrock models accept it");
+  const refused = await bedrockToolResult(ui, { toolUseId: "tu-3", name: "show_ticket", input }, who, () => false);
+  assert.ok(!refused.run.ok, "a tool the model wasn't offered is refused");
+  const quiet = await bedrockToolResult(ui, { toolUseId: "tu-4", name: STAY_SILENT, input: { reason: "nothing new" } }, who);
   assert.ok(quiet.run.ok && quiet.run.silent);
 });
 
