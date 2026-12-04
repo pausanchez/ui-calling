@@ -1,0 +1,58 @@
+{
+  "name": "@ui-calling/bedrock",
+  "version": "0.1.0-preview.2",
+  "description": "Use ui-calling surfaces as tools with the Amazon Bedrock Converse API. No SDK dependency.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pausanchez/ui-calling.git",
+    "directory": "packages/bedrock"
+  },
+  "homepage": "https://github.com/pausanchez/ui-calling#readme",
+  "bugs": {
+    "url": "https://github.com/pausanchez/ui-calling/issues"
+  },
+  "keywords": [
+    "ui-calling",
+    "bedrock",
+    "aws",
+    "converse",
+    "tools"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "ui-calling-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup"
+  },
+  "tsup": {
+    "entry": {
+      "index": "src/index.ts"
+    },
+    "format": [
+      "esm"
+    ],
+    "dts": true,
+    "clean": true,
+    "sourcemap": true,
+    "target": "es2022",
+    "removeNodeProtocol": false
+  },
+  "dependencies": {
+    "@ui-calling/core": "^0.1.0-preview.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

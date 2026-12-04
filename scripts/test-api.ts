@@ -22,6 +22,7 @@ const ENTRIES = [
   "@ui-calling/mcp",
   "@ui-calling/adk",
   "@ui-calling/otel",
+  "@ui-calling/bedrock",
 ];
 
 const actual: Record<string, string[]> = {};

@@ -12,7 +12,7 @@ It fits when the agent's channel can't, or shouldn't, show the screen a task nee
 
 ## Install and set up
 
-Add the adapter for your agent SDK (`@ui-calling/anthropic`, `@ui-calling/ai-sdk`, `@ui-calling/openai`, `@ui-calling/adk` or `@ui-calling/mcp`), and `@ui-calling/postgres` if you run several instances or on serverless. `@ui-calling/otel` sends what happens on the screen to the OpenTelemetry setup your agent already has. `ui-calling` is the CLI: installing it pins the version `npx ui-calling` runs. `init` then prints anything else your framework needs: on Vite, `hono @hono/node-server tsx` for the small API server it writes.
+Add the adapter for your agent SDK (`@ui-calling/anthropic`, `@ui-calling/ai-sdk`, `@ui-calling/openai`, `@ui-calling/bedrock`, `@ui-calling/adk` or `@ui-calling/mcp`), and `@ui-calling/postgres` if you run several instances or on serverless. `@ui-calling/otel` sends what happens on the screen to the OpenTelemetry setup your agent already has. `ui-calling` is the CLI: installing it pins the version `npx ui-calling` runs. `init` then prints anything else your framework needs: on Vite, `hono @hono/node-server tsx` for the small API server it writes.
 
 ```bash
 npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod
@@ -121,6 +121,7 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 | `@ui-calling/openai` | Function tools for the Responses API and Chat Completions, no SDK dependency |
 | `@ui-calling/sqlite` | Zero-config persistence on Node's built-in SQLite: links and the agent's context survive restarts. Also `sqliteIdentity`: account links and one-time codes with attempt limits |
 | `@ui-calling/postgres` | The same persistence in Postgres, for several instances and serverless hosts: pass a `pg` Pool (or any client with `query`). Tables are created on first use |
+| `@ui-calling/bedrock` | Tools for the Amazon Bedrock Converse API, no SDK dependency |
 | `@ui-calling/adk` | Surfaces as a toolset for Google's Agent Development Kit for TypeScript (`adkToolset`) |
 | `@ui-calling/mcp` | An MCP server whose tools are your surfaces (`createUiCallingMcpServer`) |
 | `@ui-calling/otel` | What happens on the screen as OpenTelemetry spans, in the same trace as the agent's turn (`otelTrace`) |
