@@ -3,7 +3,11 @@ import type { ToolRun, UiCalling, Who } from "@ui-calling/core";
 type Filter = (toolName: string) => boolean;
 // The SDK types schemas as JSON values (its DocumentType), so `Record<string, unknown>` would need a cast.
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
-/** `woken`: a screen event started this turn, not a user message, so `stay_silent` is offered too. The run then has `run.silent`. */
+/**
+ * `woken`: set on every turn if your agent runs on screen events (`true` when a screen started it, `false` when the
+ * user wrote). `stay_silent` is then always offered, so the tool list never changes; pass the same turn in `who`
+ * (`{ ...who, woken }`) to the run helpers, which refuse it on the user's turns and return `run.silent` on woken ones.
+ */
 type Turn = { woken?: boolean };
 
 /** Tools for the Converse API: `new ConverseCommand({ modelId, messages, toolConfig: { tools: bedrockTools(ui) } })`. */
