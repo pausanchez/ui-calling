@@ -27,7 +27,7 @@ The finish line is any event whose contract says `wake: true` (even one recorded
 
 ## Prompt
 
-A woken turn has no new message from the user. Offer `stay_silent` on it (`woken` on the adapter on every turn, see GUIDE.md, "A woken turn may say nothing"), and send the events with `formatEventsForAgent(events, { woken: true })`: after an `abandoned` event it tells the model to reply this turn, and it keeps silence for a success the screen showed. Without that line, many models stayed silent on abandons too. For the reply itself, add to the system prompt:
+A woken turn has no new message from the user. Offer `stay_silent` on it (`woken` on the adapter on every turn, see GUIDE.md, "A woken turn may say nothing"), and send the events with `formatEventsForAgent(events, { woken: true })`: after an `abandoned` event it tells the model to reply this turn, and it keeps silence for a success the screen showed. Without that line, many models stayed silent on abandons too. On WhatsApp, add `confirmSuccess: true` so a finished flow gets a confirmation with its reference instead: the chat is the user's record, and the demo does this. For the reply itself, add to the system prompt:
 
 ```text
 If the screen shows the user stopped partway, offer once to help with the step they stopped at, in one sentence. Don't repeat the whole screen.

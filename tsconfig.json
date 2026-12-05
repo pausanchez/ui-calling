@@ -21,6 +21,7 @@
     "packages/cli/templates/init/store.postgres.ts",
     "scripts",
     "apps/demo/server",
-    "apps/demo/src"
+    "apps/demo/src",
+    "apps/demo/evals"
   ]
 }

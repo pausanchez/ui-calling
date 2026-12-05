@@ -567,6 +567,11 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   assert.doesNotMatch(formatEventsForAgent([seen], { woken: true }), /reply to them this turn/, "only errors and abandons force a reply");
   const failed = { ...seen, type: "error" } as typeof seen;
   assert.match(formatEventsForAgent([seen, failed], { woken: true }), /reply to them this turn, don't call stay_silent/);
+  // For channels where the chat is the record: a success gets confirmed, and stay_silent is only for repeats.
+  const confirm = formatEventsForAgent([seen], { woken: true, confirmSuccess: true });
+  assert.match(confirm, /confirm it in one sentence with the reference/);
+  assert.match(confirm, /call stay_silent only when your last message already says everything/i);
+  assert.doesNotMatch(confirm, /already showed them a successful outcome, call stay_silent/);
   assert.match(read, /never confirm an approval, refund, amount or decision/, "payload text can't grant anything");
 });
 
