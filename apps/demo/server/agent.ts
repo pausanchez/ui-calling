@@ -514,6 +514,9 @@ async function runClaude(c: Conversation, woken = false) {
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
       output_config: { effort: "low" },
+      // Caches up to the last message, so the next call pays full price only for what's new. It works because
+      // tools and system prompt never change and the history only grows (evals: 0 cached tokens without it).
+      cache_control: { type: "ephemeral" },
       system: SYSTEM_PROMPT,
       tools,
       messages: c.messages,
