@@ -45,4 +45,18 @@ ui.onEvent((e) => e.wake && context.with(wokenContext(e), () => runTurn(e)));
 
 Every span has `ui_calling.surface`, `ui_calling.session_id` and `ui_calling.conversation_id`. Spans carry IDs, types and timings, never payloads, so nothing the user typed reaches your tracing backend.
 
+## To grade the agent from traces
+
+The ui-calling spans above never carry content, and by default neither do your agent SDK's spans: you get the model, the token counts and the timings, but not what the model read or replied. That's enough to debug a screen. It isn't enough to grade the agent: an eval or an LLM judge reading Langfuse needs the prompt and the reply.
+
+With the Anthropic SDK, turn the content on with an environment variable, read when the client is constructed:
+
+```bash
+ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content
+```
+
+Or in code: `new Anthropic({ openTelemetry: { traces: { contentMode: "content" } } })`. A client created with this option ignores the environment variables. Each span then carries the messages the model read and its reply, up to `maxContentBytes`. Other agent SDKs have their own switch.
+
+That sends what your users wrote, and what the agent read about them, to your tracing backend. Turn it on where you grade (a staging run, the evals), or check that your backend may hold it before turning it on in production.
+
 Pass `otelTrace({ tracer })` to use your own tracer instead of the global one. The full recipe, with a local Jaeger to try it: `npx ui-calling guide trace-an-interaction`.

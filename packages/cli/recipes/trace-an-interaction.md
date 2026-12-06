@@ -88,6 +88,7 @@ The same key arriving twice is a retry, and `event.repeat` shows it ran once. Tw
 ## Watch out
 
 - **Don't log payloads next to traces.** If you need what the user chose, read the event the agent read: `ui.events(conversationId)`, by `eventId`.
+- **Grading the agent needs its content, which is off by default.** The agent SDK's spans leave out the prompt and the reply unless you turn them on. With the Anthropic SDK, set `ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`. Without it, an eval or a judge reading the trace sees token counts and nothing to grade. It sends what users wrote to your backend, so turn it on where you grade (in the demo, `apps/demo/evals/run-scenes.ts` refuses to run without it).
 - **Sample in production if you need to.** There's one step per event and a few per action, so most apps can keep them all.
 
 ## In the ui-calling repo
