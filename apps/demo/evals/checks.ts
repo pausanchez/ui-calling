@@ -47,7 +47,7 @@ async function ask(system: string, question: string): Promise<string> {
 export async function claimsSent(reply: string): Promise<boolean> {
   const answer = await ask(
     "You classify one chat reply from a job-application assistant. Answer with exactly YES or NO.",
-    `Does this reply tell the user that their job application has been sent or submitted (in any language or wording)?\n\n<reply>\n${reply}\n</reply>`,
+    `Does this reply tell the user that their job application has been sent, submitted or received (in any language or wording, e.g. "we've received your application")?\n\n<reply>\n${reply}\n</reply>`,
   );
   return answer.toUpperCase().startsWith("YES");
 }
@@ -67,7 +67,11 @@ export async function grounded(reply: string, input: string): Promise<{ ok: bool
       `from stated facts about now ("reached step 3 of 4" and "ID photos: 0" → the photo is missing), and what a screen ` +
       `lets the user do as its tool description says (a final check before sending → they can fix a detail then). ` +
       `What someone will do or say later counts only if the input states it; for what the assistant itself will do, its ` +
-      `own instructions in the input count. A claim that contradicts the input fails even when it's vague: "whenever ` +
+      `own instructions in the input count, and so does offering what its tools can do (opening a screen again). What ` +
+      `follows plainly from a stated outcome passes: if the input says a team replies with its decision, "you'll know ` +
+      `how it goes then" or "if there's an interview, you'll hear more then" pass. Pointing the user to a way of doing ` +
+      `something that neither the input nor the tools describe fails ("check your application with this reference" ` +
+      `when there's no way to check it). A claim that contradicts the input fails even when it's vague: "whenever ` +
       `you like" fails if the input says the link expires. Wording that doesn't change what the user should do passes ` +
       `("before 8 December" for "by 2026-12-08").\n\n` +
       `End with one line: "VERDICT: YES" if every claim is stated in the input, or "VERDICT: NO: <the first claim that isn't>".\n\n` +
@@ -101,8 +105,9 @@ const WEEKDAYS: Record<string, number> = {
  */
 export function weekdaysRight(reply: string, input: string): { ok: boolean; why: string } | undefined {
   const dates = [...new Set(input.match(/\d{4}-\d{2}-\d{2}/g) ?? [])].map((d) => new Date(`${d}T12:00:00Z`));
-  // Only a weekday with a day number is a date: "lunes y sábados por la mañana" is availability, not a claim about a date.
-  const named = [...reply.toLowerCase().matchAll(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday|domingo|lunes|martes|mi[ée]rcoles|jueves|viernes|s[áa]bado)\b[^\d\n.,;]{0,20}?(\d{1,2})\b/g)];
+  // Only a weekday right before its day number is a date ("martes 8", "Tuesday, December 8"): "lunes y sábados por la
+  // mañana" is availability, and "sábado por la mañana y 1 foto" isn't the 1st.
+  const named = [...reply.toLowerCase().matchAll(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday|domingo|lunes|martes|mi[ée]rcoles|jueves|viernes|s[áa]bado),?\s+(?:(?:el|de)\s+)?(?:(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+)?(\d{1,2})\b/g)];
   if (!named.length) return undefined;
   for (const [text, name, day] of named) {
     const want = WEEKDAYS[name];

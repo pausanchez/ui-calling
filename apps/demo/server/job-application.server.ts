@@ -29,7 +29,9 @@ export const jobApplicationImpl = implement(jobApplication, {
     const given =
       `Name: ${d.name ? JSON.stringify(d.name) : "not given"}. Town: ${d.town ? JSON.stringify(d.town) : "not given"}. ` +
       `Available: ${d.days.length ? `${d.days.join(", ")}, ${d.times.join(" and ")}` : "not given"}. ID photos: ${d.document.length}.`;
-    if (a.submitted) return `${head} Sent as ${a.submitted.reference}; the hiring team replies by ${a.submitted.interviewBy}. ${given}`;
+    // What happens next, as it is: without it the agent filled the gap with "they'll tell you the next steps" (evals).
+    if (a.submitted)
+      return `${head} Sent as ${a.submitted.reference}; the hiring team replies by ${replyBy(a.submitted.interviewBy)} with their decision, and there's no interview date until then. ${given}`;
     return `${head} Draft, reached step ${jobApplicationSteps.indexOf(d.step) + 1} of 4 (${d.step}). ${given}`;
   },
   on: {
@@ -54,3 +56,9 @@ export const jobApplicationImpl = implement(jobApplication, {
     },
   },
 });
+
+/** "Wednesday 9 December 2026 (2026-12-09)": the weekday written out, so the agent never works it out from the date. */
+function replyBy(isoDate: string) {
+  const day = new Date(`${isoDate}T12:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" }).replace(",", "");
+  return `${day} (${isoDate})`;
+}

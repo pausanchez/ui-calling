@@ -81,7 +81,7 @@ export type SummaryMoment<S extends AnySurface = AnySurface> = {
   after?: { [K in SurfaceEventName<S>]: { type: K; payload: SurfaceEventPayload<S, K> } }[SurfaceEventName<S>];
   /**
    * A date or ISO string as the agent should read it: in `createUiCalling`'s `timeZone`, with the zone's name
-   * ("26 Nov 21:00 CET"). Models misread bare UTC ISO times, so write every time in `summarize` with it.
+   * ("Thu 26 Nov 21:00 CET"). Models misread bare UTC ISO times, so write every time in `summarize` with it.
    */
   time: (date: Date | string | number) => string;
 };
@@ -633,7 +633,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
-      payload: { afterMs: after, ...(last ? { lastStep: last.type } : {}) },
+      // When the link stops working: an agent that offers "come back whenever you like" otherwise sends them to a dead link.
+      payload: { afterMs: after, ...(last ? { lastStep: last.type } : {}), linkExpiresAt: session.expiresAt },
       description: last ? `User stopped partway without finishing. Last step: ${last.description}` : LIFECYCLE_TEXT.abandoned,
       state: last?.state,
       wake: true,
@@ -1241,6 +1242,9 @@ function wokenGuidance(events: UiEvent[], confirmSuccess: boolean) {
   return (
     "The user hasn't written anything new; the screens reported the events above. " +
     (mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "") +
+    (events.some((e) => e.type === "abandoned")
+      ? "If you tell them to carry on with the same link, say until when it works, as the event shows; never \"whenever you like\". "
+      : "") +
     "Reply in one or two sentences when an action failed, when they reported a problem (even if the screen confirmed the report), " +
     "when they stopped before finishing, or when your last message is now out of date (you said something failed and it has since worked). " +
     (confirmSuccess
@@ -1249,6 +1253,20 @@ function wokenGuidance(events: UiEvent[], confirmSuccess: boolean) {
       : `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. `) +
     "Don't open the same screen again: they already have it."
   );
+}
+
+/**
+ * On an abandon, how long the link the user stopped on keeps working, in the agent's clock and as minutes after they
+ * stopped. The expiry was only in the tool result that sent the link, many messages up, and models said "whenever
+ * you like" (evals on the demo's job application).
+ */
+function linkLeft(e: UiEvent, clock: Intl.DateTimeFormat) {
+  const expires = e.type === "abandoned" ? (e.payload as { linkExpiresAt?: string } | null)?.linkExpiresAt : undefined;
+  if (!expires) return "";
+  const minutes = Math.round((Date.parse(expires) - Date.parse(e.at)) / 60_000);
+  return minutes > 0
+    ? `\n  → their link keeps working until ${clock.format(new Date(expires)).replace(",", "")}, ${minutes} minutes after they stopped; after that they need a new one`
+    : `\n  → their link has expired; they need a new one to carry on`;
 }
 
 /**
@@ -1262,8 +1280,10 @@ export function formatEventsForAgent(
   events: UiEvent[],
   opts: { timeZone?: string; woken?: boolean; confirmSuccess?: boolean } = {},
 ): string {
+  // With the weekday: a model that works it out from the date gets it wrong, and then names the wrong day.
   const clock = new Intl.DateTimeFormat("en-GB", {
     timeZone: opts.timeZone ?? "UTC",
+    weekday: "short",
     day: "numeric",
     month: "short",
     hour: "2-digit",
@@ -1276,7 +1296,8 @@ export function formatEventsForAgent(
     const payload = e.kind === "domain" && e.payloadForAgent !== false && !isEmpty(e.payload) ? ` ${asData(JSON.stringify(e.payload))}` : "";
     return (
       `- ${clock.format(new Date(e.at)).replace(",", "")} [${e.surface}] ${e.type}: ${asData(e.description)}${payload}` +
-      (e.state ? `\n  → screen now shows: ${asData(e.state)}` : "")
+      (e.state ? `\n  → screen now shows: ${asData(e.state)}` : "") +
+      linkLeft(e, clock)
     );
   });
   return [
@@ -1321,9 +1342,9 @@ export function cleanReply(text: string, opts: { urls?: string[] } = {}): string
   );
 }
 
-/** "26 Nov 21:00 CET": a time as a model reads it right, in one zone, with the zone's name. */
+/** "Thu 26 Nov 21:00 CET": a time as a model reads it right, in one zone, with the zone's name and weekday. */
 function zonedTime(timeZone: string) {
-  const f = new Intl.DateTimeFormat("en-GB", { timeZone, day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
+  const f = new Intl.DateTimeFormat("en-GB", { timeZone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
   return (date: Date | string | number) => f.format(new Date(date)).replace(",", "");
 }
 

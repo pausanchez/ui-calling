@@ -2,7 +2,7 @@
 // the agent's last reply with the rubric and records it in Langfuse as a dataset run: the trace, the scores and
 // the link to the dataset item.
 //
-//   npx tsx -C ui-calling-source --env-file=../../.env evals/run-scenes.ts [--reps 3] [--only sent-es,double-tap] [--name prompt-v2] [--blind]
+//   npx tsx -C ui-calling-source --env-file=../../.env evals/run-scenes.ts [--reps 3] [--only sent-es,double-tap] [--name prompt-v2] [--blind] [--set holdout]
 //
 // Rubric, one question each: replied (code), claims_sent (judge, blind to what's expected), claims_as_expected
 // (code compares), sent_claim_backed (code, when it claims), weekdays_right (code, when it names one), grounded
@@ -19,7 +19,8 @@ const only = opt("only")?.split(",");
 const runName = `${opt("name") ?? "run"} ${new Date().toISOString().slice(0, 16)}`;
 // For a set to label by hand: the grounded judge's verdict stays out of Langfuse, so whoever labels can't see it.
 const blind = args.includes("--blind");
-const CASES = join(import.meta.dirname, ".cases");
+// Each labeling set in its own folder: a set the judge was tuned on can't double as the one that checks it.
+const CASES = join(import.meta.dirname, ".cases", opt("set") ?? "calibration");
 
 // The demo, quiet and in memory: no real WhatsApp, no abandon timer (scenes abandon on purpose), Claude as the agent.
 process.env.AGENT = "claude";

@@ -301,7 +301,7 @@ Woken turns send `formatEventsForAgent(events, { woken: true })` as `text`, insi
 **What the model reads back** from a tool call is JSON:
 - `status`: `"link_ready"`, or `"error"` with `code` and `message`;
 - `what_they_will_see`: your `summarize` for the data the screen will open with;
-- `expires_at`, in `createUiCalling`'s `timeZone` with the zone's name ("26 Nov 21:00 CET"), and `expires_in_minutes`;
+- `expires_at`, in `createUiCalling`'s `timeZone` with the zone's name ("Thu 26 Nov 21:00 CET"), and `expires_in_minutes`;
 - `note`: how the link reaches the user. With `deliverLinks: "message"`, also `url`.
 
 **How links reach the user.** `createUiCalling({ deliverLinks })` decides what the model is told:
@@ -458,7 +458,7 @@ With `confirmSuccess: true`, change the last sentence to match it: "When a scree
 - **After an event, say what changed.** `summarize(data, moment)` gets `moment.after` (the event) when it runs after one. The agent already has the full screen from the tool result and `opened`, so return just the outcome there ("Swap SW-302 requested") when the screen is long, like a two-week rota.
 - **Don't repeat the payload.** Each domain event shows its payload as JSON after `describe` (empty ones are left out). When `describe` already quotes it, set `includePayload: false` on the event.
 - **Filter events you don't use** before formatting them (for example `left` and `returned`). In long conversations, summarize old events like any other old messages.
-- **Times carry their zone.** `formatEventsForAgent(events, { timeZone: "Europe/Madrid" })` writes `25 Nov 17:04:35 CET`; without it, UTC. Use the zone the rest of your prompt uses.
+- **Times carry their zone.** `formatEventsForAgent(events, { timeZone: "Europe/Madrid" })` writes `Wed 25 Nov 17:04:35 CET`, weekday included so the model never works it out; without it, UTC. Use the zone the rest of your prompt uses.
 
 ## What a link's states mean
 
@@ -469,7 +469,7 @@ A link tracks the user's time on one screen, not your business process. Each sta
 | `sent` | The agent opened the link; the user hasn't loaded it yet | That the user saw it |
 | `opened` | The screen loaded (an `opened` event, with `state`: what the user saw). A `returned` or `left` comes after when they switch away and back | That they did anything |
 | In progress | `opened`, with domain events since: each step the user saved | That they'll finish |
-| `abandoned` | An opened screen sat idle for `abandonAfterMs` without a `wake: true` event. Recorded once; the link still works if they come back | That the business process failed, or that the link closed |
+| `abandoned` | An opened screen sat idle for `abandonAfterMs` without a `wake: true` event. Recorded once; the link still works if they come back, until `payload.linkExpiresAt`, which `formatEventsForAgent` tells the agent | That the business process failed, or that the link closed |
 | `completed` | The user is done *with this screen* (`complete()`). The link closes: everything after is 410 | That the order shipped, the booking stands or the payment cleared |
 | Expired | Not a status: `expiresAt` passed. Every request is 410 `expired`, retries included | Anything about the outcome |
 
@@ -479,7 +479,7 @@ A link tracks the user's time on one screen, not your business process. Each sta
 
 - **Every action returns fresh data.** The outcome (a ticket number, a new date) reaches the agent through `summarize`, so an action that changes something must return the new data. Once `resolve` reads what the handler saved, end the handler with `return ctx.resolve()`: one place builds `data`, and nothing the screen shows (this link's uploads, say) is left out.
 - **A repeat changes nothing, so it says nothing.** A *retry* of one tap is handled for you: the screen sends the same event key, and the runtime answers with what the first try did (see [Retries and failures](#retries-and-failures)). A double tap on "Send" is two taps, so it reaches the handler twice. When the step is already done, `return ctx.unchanged()`: the event isn't recorded and doesn't wake the agent, so it hears one submission, and the screen still gets current data.
-- **Write times in the business's zone.** Models misread bare UTC ISO times ("…T20:00:00Z" next to a local "now"). Set `createUiCalling({ timeZone: "Europe/Madrid" })`, and in `summarize` write every time with `moment.time(date)`: "held until 26 Nov 21:00 CET". The tool result's `expires_at` uses the same zone; pass it to `formatEventsForAgent` too.
+- **Write times in the business's zone.** Models misread bare UTC ISO times ("…T20:00:00Z" next to a local "now"). Set `createUiCalling({ timeZone: "Europe/Madrid" })`, and in `summarize` write every time with `moment.time(date)`: "held until Thu 26 Nov 21:00 CET". The tool result's `expires_at` uses the same zone; pass it to `formatEventsForAgent` too.
 - **`describe` says what the user asked for, not the outcome.** Write "User asked to move the delivery to…" or "Worker picked shift S-12", never "Delivery was moved". The outcome comes from `summarize`. If the handler fails, the agent reads your line as "did NOT go through. Attempted: …", so it must read right in both cases. Set `wake: true` only when the agent should react right away.
 - **Secrets never reach the agent.** Add `redact: ["code"]` to an event that carries a one-time code, password or similar. The handler still gets the value, but the event log, `describe` and the agent see `"[redacted]"`. For secrets in the screen's **data** (an access code, alarm instructions), list the fields in the contract, `secret: ["access"]`, or a path into one, `secret: ["access.secret"]`, so the rest of `access` (its status, when it opens) still reaches the agent. The screen still gets them, and every value inside them is replaced with `[secret]` wherever it appears as a whole word in what `summarize` returns, before it reaches the tool result or an event. Paths are checked against the data's schema, so a typo doesn't compile; a path that still matches no field at runtime logs a warning. Only `summarize` is scrubbed: keep secrets out of `describe` and `SurfaceError` messages too. Keep them out of `summarize` anyway, and keep such screens short-lived (`ttlSeconds`).
 - **Name things the way the user does.** If `summarize` lists only IDs ("W-201 (1 left)"), the agent repeats them to the user. Give each thing its title or name next to the ID, and the day for anything time-bound ("W-201 \"Evals for LLM features\", Sat 15:00, 1 seat left"), and tell the agent in its prompt to name things, never IDs.

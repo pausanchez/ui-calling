@@ -22,12 +22,12 @@ The finish line is any event whose contract says `wake: true` (even one recorded
 | What the user did | What the agent reads |
 |---|---|
 | Opened the screen, nothing else | "User opened the screen but took no action" |
-| Saved some steps, then went quiet | "User stopped partway without finishing. Last step: Step 2 of 5: gave reasons: …", with `payload.lastStep` and the screen's state |
+| Saved some steps, then went quiet | "User stopped partway without finishing. Last step: Step 2 of 5: gave reasons: …", with `payload.lastStep`, `payload.linkExpiresAt` and the screen's state |
 | Still moving through the steps | Nothing yet: the timer restarts from their last step |
 
 ## Prompt
 
-A woken turn has no new message from the user. Offer `stay_silent` on it (`woken` on the adapter on every turn, see GUIDE.md, "A woken turn may say nothing"), and send the events with `formatEventsForAgent(events, { woken: true })`: after an `abandoned` event it tells the model to reply this turn, and it keeps silence for a success the screen showed. Without that line, many models stayed silent on abandons too. On WhatsApp, add `confirmSuccess: true` so a finished flow gets a confirmation with its reference instead: the chat is the user's record, and the demo does this. For the reply itself, add to the system prompt:
+A woken turn has no new message from the user. Offer `stay_silent` on it (`woken` on the adapter on every turn, see GUIDE.md, "A woken turn may say nothing"), and send the events with `formatEventsForAgent(events, { woken: true })`: after an `abandoned` event it tells the model to reply this turn, and it keeps silence for a success the screen showed. Without that line, many models stayed silent on abandons too. It also says until when the same link works, and asks the agent to say so: without it, models told people to come back "whenever you like" to a link that expired within the hour. On WhatsApp, add `confirmSuccess: true` so a finished flow gets a confirmation with its reference instead: the chat is the user's record, and the demo does this. For the reply itself, add to the system prompt:
 
 ```text
 If the screen shows the user stopped partway, offer once to help with the step they stopped at, in one sentence. Don't repeat the whole screen.

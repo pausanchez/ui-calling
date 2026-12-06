@@ -81,7 +81,7 @@ await check("ttl: a surface's ttlSeconds overrides the default; others get 1 hou
   const run = await ui.runTool("show_verify", {}, who);
   assert.ok(run.ok && JSON.parse(run.content).expires_in_minutes === 10, "the model is told the real expiry");
   // A readable time with its zone, not UTC ISO, which models misread next to a local "now".
-  assert.match(JSON.parse(run.content).expires_at, /^\d{1,2} \w{3} \d{2}:\d{2} UTC$/);
+  assert.match(JSON.parse(run.content).expires_at, /^\w{3} \d{1,2} \w{3} \d{2}:\d{2} UTC$/);
 });
 
 // A second runtime whose agent and handlers misbehave on purpose.
@@ -187,6 +187,13 @@ await check("abandon: a user who stops partway through the steps is reported, wi
   const abandoned = (await flaky.events("c11")).find((e) => e.type === "abandoned");
   assert.ok(abandoned?.wake);
   assert.match(abandoned!.description, /stopped partway.*Last step: User sent broken/);
+  // The agent learns how long the link still works, so it doesn't say "whenever you like" about a link that expires.
+  assert.ok((abandoned!.payload as { linkExpiresAt?: string }).linkExpiresAt);
+  const told = formatEventsForAgent([abandoned!], { woken: true });
+  assert.match(told, /→ their link keeps working until .*, \d+ minutes after they stopped/);
+  assert.match(told, /say until when it works.*never "whenever you like"/);
+  const late = { ...abandoned!, payload: { ...(abandoned!.payload as object), linkExpiresAt: abandoned!.at } };
+  assert.match(formatEventsForAgent([late]), /→ their link has expired; they need a new one/);
   // A waking event is the finish line: after it, there's nothing to abandon.
   const done = await mint("c12");
   await post(done, { type: "opened" });
@@ -561,6 +568,7 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   assert.match(read, /screen now shows: Outcome of sent: Door forced/);
   assert.doesNotMatch(read, /\{\}/, "no empty payload");
   assert.match(read, / CE[S]?T \[report\]/, "the zone is named");
+  assert.match(read, /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{1,2} [A-Z][a-z]{2} \d{2}:\d{2}/, "with the weekday, so the model needn't work it out");
   assert.match(formatEventsForAgent([seen]), / UTC \[report\]/);
   assert.doesNotMatch(formatEventsForAgent([seen]), /stay_silent/, "a user's turn gets no wake guidance");
   assert.match(formatEventsForAgent([seen], { woken: true }), /<\/ui_events>\n\n.*action failed.*call stay_silent\./s);
@@ -773,7 +781,7 @@ await check("pilot 2: events carry the subject, ctx.resolve rebuilds data, times
   const done = await zoned.emit(t, "hold", {});
   assert.deepEqual(done.data, { item: "overshirt", held: true, until: "2026-11-26T20:00:00.000Z" });
   assert.equal(done.event?.subject, "web:dev-1", "a woken turn can rebuild `who` from the event");
-  assert.equal(done.event?.state, "overshirt, held until 26 Nov 21:00 CET");
+  assert.equal(done.event?.state, "overshirt, held until Thu 26 Nov 21:00 CET");
   const again = await zoned.emit(t, "hold", {});
   assert.equal(again.event, undefined, "a repeat the handler calls unchanged records nothing");
   assert.equal((again.data as { held?: boolean }).held, true, "and the screen still gets current data");
@@ -783,7 +791,7 @@ await check("pilot 2: events carry the subject, ctx.resolve rebuilds data, times
   assert.equal(refusal.kind, "error");
   assert.equal(refusal.wake, false, "the screen explains a refusal; the agent reads it on its next turn");
   const run = await zoned.runTool("show_hold", { item: "jeans" }, { conversationId: "z", subject: "web:dev-1" });
-  assert.match(JSON.parse(run.content).expires_at, /^\d{1,2} \w{3} \d{2}:\d{2} CES?T$/); // CEST in summer
+  assert.match(JSON.parse(run.content).expires_at, /^\w{3} \d{1,2} \w{3} \d{2}:\d{2} CES?T$/); // CEST in summer
 });
 
 // Declared reasons and tracing: a booking that can be refused for two reasons.

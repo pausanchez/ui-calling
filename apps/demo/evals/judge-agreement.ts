@@ -3,6 +3,7 @@
 //   npx tsx --env-file=../../.env evals/judge-agreement.ts setup     score config + annotation queue with the cases
 //   npx tsx --env-file=../../.env evals/judge-agreement.ts           compares the judge with the labels
 //   npx tsx --env-file=../../.env evals/judge-agreement.ts --rejudge the same, judging every case again first
+//   add --set holdout to any of them for another set of cases (default: calibration)
 //
 // The cases are the replies run-scenes.ts saved in evals/.cases, with what the judge saw. --rejudge runs the current
 // judge on them: change its prompt in checks.ts, rerun, and see whether it agrees with the labels more often.
@@ -10,8 +11,11 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { grounded, langfuse, linkDeadlineKept } from "./checks";
 
-const CASES = join(import.meta.dirname, ".cases");
+// A set is a folder of cases from run-scenes.ts --set. Tune the judge on one, check it on another.
+const set = process.argv.includes("--set") ? process.argv[process.argv.indexOf("--set") + 1] : "calibration";
+const CASES = join(import.meta.dirname, ".cases", set);
 const LABEL = "grounded_human";
+// Langfuse's Hobby plan allows one annotation queue: every set goes into the first one this script made.
 const QUEUE = "grounded-judge-calibration";
 
 type Case = { scene: string; traceId: string; observationId: string; reply: string; input: string; judge: { ok: boolean; why: string } };
