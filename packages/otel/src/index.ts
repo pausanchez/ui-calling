@@ -2,6 +2,7 @@ import {
   SpanKind,
   SpanStatusCode,
   context,
+  createContextKey,
   trace,
   type Attributes,
   type Context,
@@ -102,6 +103,67 @@ export function otelTrace(options: OtelTraceOptions = {}) {
 export function wokenContext(event: Pick<UiEvent, "traceparent">): Context {
   const parent = event.traceparent ? parseTraceparent(event.traceparent) : undefined;
   return parent ? trace.setSpanContext(context.active(), parent) : context.active();
+}
+
+/**
+ * A tool as an agent SDK takes it: Anthropic's (`input_schema`), OpenAI's (`parameters`, or inside `function`), the
+ * AI SDK's or MCP's (`inputSchema`), and `ui.tools()`.
+ */
+export type ToolDefinitionInput = {
+  name?: string;
+  description?: string;
+  input_schema?: unknown;
+  parameters?: unknown;
+  inputSchema?: unknown;
+  function?: { name: string; description?: string; parameters?: unknown };
+};
+
+const TOOL_DEFINITIONS = "gen_ai.tool.definitions";
+const TOOLS_KEY = createContextKey("ui-calling tool definitions");
+
+/**
+ * The tools the model was given, as the `gen_ai.tool.definitions` attribute, for any span. Langfuse shows it in the
+ * span's input, next to the messages on a model call. Agent SDKs leave it out, so a judge reading the trace never
+ * sees the screens' descriptions the model read.
+ */
+export function toolDefinitions(tools: ToolDefinitionInput[]): Attributes {
+  const defs = tools.map((t) => {
+    const f = t.function ?? t;
+    return { type: "function", name: f.name, description: f.description, parameters: t.input_schema ?? t.parameters ?? t.inputSchema ?? t.function?.parameters };
+  });
+  return { [TOOL_DEFINITIONS]: JSON.stringify(defs) };
+}
+
+/**
+ * Runs `fn` with these tools in the context, so `toolDefinitionsProcessor` adds them to each model call started in
+ * it: `withToolDefinitions(tools, () => client.messages.create({ tools, … }))`.
+ */
+export function withToolDefinitions<T>(tools: ToolDefinitionInput[], fn: () => T): T {
+  return context.with(context.active().setValue(TOOLS_KEY, toolDefinitions(tools)[TOOL_DEFINITIONS]), fn);
+}
+
+/** The part of a span processor this needs, so the package keeps depending only on `@opentelemetry/api`. */
+type StartedSpan = { attributes?: Attributes; setAttribute(key: string, value: string): unknown };
+
+/**
+ * A span processor that puts the tools from `withToolDefinitions` on the model calls an agent SDK traces (a span
+ * with `gen_ai.operation.name` chat, text_completion or generate_content), unless the SDK already did. Register it
+ * with your exporter: `new NodeTracerProvider({ spanProcessors: [toolDefinitionsProcessor(), new BatchSpanProcessor(…)] })`.
+ */
+export function toolDefinitionsProcessor() {
+  const MODEL_CALLS = ["chat", "text_completion", "generate_content"];
+  return {
+    onStart(span: StartedSpan, parent: Context) {
+      const defs = parent.getValue(TOOLS_KEY);
+      const op = span.attributes?.["gen_ai.operation.name"];
+      if (typeof defs === "string" && typeof op === "string" && MODEL_CALLS.includes(op) && span.attributes?.[TOOL_DEFINITIONS] === undefined) {
+        span.setAttribute(TOOL_DEFINITIONS, defs);
+      }
+    },
+    onEnd() {},
+    forceFlush: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+  };
 }
 
 /** What every span carries: which link, which conversation, which event. */

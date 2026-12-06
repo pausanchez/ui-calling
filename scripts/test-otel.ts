@@ -7,10 +7,10 @@ import { SpanStatusCode, context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, implement } from "@ui-calling/core";
-import { otelTrace, wokenContext } from "@ui-calling/otel";
+import { otelTrace, toolDefinitions, toolDefinitionsProcessor, withToolDefinitions, wokenContext } from "@ui-calling/otel";
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+const provider = new BasicTracerProvider({ spanProcessors: [toolDefinitionsProcessor(), new SimpleSpanProcessor(exporter)] });
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 trace.setGlobalTracerProvider(provider);
 const tracer = trace.getTracer("test-agent");
@@ -114,3 +114,24 @@ assert.equal(loose.length, 2);
 assert.equal(new Set(loose.map((s) => s.spanContext().traceId)).size, 2, "without a turn, each step is its own root");
 
 console.log("ok  otel: link, events and handlers land in the turn's trace, errors marked, no payloads");
+
+// Tool definitions: the screens' descriptions, which agent SDKs leave out of their model-call spans.
+const tools = ui.tools();
+assert.deepEqual(JSON.parse(toolDefinitions(tools)["gen_ai.tool.definitions"] as string)[0], {
+  type: "function", name: "show_seat", description: tools[0]!.description, parameters: tools[0]!.input_schema,
+});
+assert.deepEqual( // OpenAI's chat shape: the tool inside `function`
+  JSON.parse(toolDefinitions([{ function: { name: "f", description: "d", parameters: { type: "object" } } }])["gen_ai.tool.definitions"] as string),
+  [{ type: "function", name: "f", description: "d", parameters: { type: "object" } }],
+);
+exporter.reset();
+withToolDefinitions(tools, () => {
+  tracer.startSpan("anthropic.messages.create", { attributes: { "gen_ai.operation.name": "chat" } }).end();
+  tracer.startSpan("POST /v1/messages").end();
+});
+tracer.startSpan("chat outside", { attributes: { "gen_ai.operation.name": "chat" } }).end();
+const defsOn = (name: string) => exporter.getFinishedSpans().find((s) => s.name === name)!.attributes["gen_ai.tool.definitions"];
+assert.ok(String(defsOn("anthropic.messages.create")).includes("Books seats."), "a model call inside gets the tools");
+assert.equal(defsOn("POST /v1/messages"), undefined, "other spans don't");
+assert.equal(defsOn("chat outside"), undefined, "nor model calls outside");
+console.log("ok  otel: model calls inside withToolDefinitions carry gen_ai.tool.definitions");

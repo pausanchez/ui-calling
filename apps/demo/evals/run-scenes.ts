@@ -10,6 +10,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { UiEvent } from "@ui-calling/core";
+import { toolDefinitionsProcessor } from "@ui-calling/otel";
 import type { SpanProcessor, ReadableSpan } from "@opentelemetry/sdk-trace-node";
 
 const args = process.argv.slice(2);
@@ -46,7 +47,8 @@ const keep: SpanProcessor = {
 };
 const provider = new NodeTracerProvider({
   resource: resourceFromAttributes({ "service.name": "ui-calling-evals" }),
-  spanProcessors: [keep, new BatchSpanProcessor(new OTLPTraceExporter({ url: `${endpoint}/v1/traces` }))],
+  // The agent's tools on each model call (withToolDefinitions in server/agent.ts): the SDK leaves them out.
+  spanProcessors: [toolDefinitionsProcessor(), keep, new BatchSpanProcessor(new OTLPTraceExporter({ url: `${endpoint}/v1/traces` }))],
 });
 provider.register();
 
@@ -54,11 +56,6 @@ const { app, CONVERSATION } = await import("../server/app");
 const { settled, handleUiEvent } = await import("../server/agent");
 const { scenes } = await import("./job-application.dataset");
 const checks = await import("./checks");
-const { ui } = await import("../server/ui");
-const { anthropicTools } = await import("@ui-calling/anthropic");
-// The SDK's spans leave out the tool definitions, but the model reads them: a screen's description says what it asks
-// for. Without them the grounded judge fails replies that took a fact from there.
-const toolsText = `[tools]\n${anthropicTools(ui, undefined, { woken: true }).map((t) => `${t.name}: ${"description" in t ? t.description : ""}`).join("\n")}`;
 
 type Chat = { chat: { from: string; text: string; cta?: { url: string } }[]; timeline: UiEvent[] };
 
@@ -110,8 +107,11 @@ function seen(span: ReadableSpan): string {
   const system = parse(span.attributes["gen_ai.system_instructions"]) as { content?: string }[];
   const messages = parse(span.attributes["gen_ai.input.messages"]) as { role: string; parts: Record<string, unknown>[] }[];
   const part = (p: Record<string, unknown>) => (typeof p.content === "string" ? p.content : JSON.stringify(p.content ?? p.arguments ?? p.response ?? p));
+  // A screen's description says what it asks for: without the tools, the grounded judge fails replies that took a
+  // fact from there.
+  const tools = parse(span.attributes["gen_ai.tool.definitions"]) as { name: string; description?: string }[];
   return [
-    toolsText,
+    `[tools]\n${tools.map((t) => `${t.name}: ${t.description ?? ""}`).join("\n")}`,
     `[system]\n${system.map((s) => s.content ?? "").join("\n")}`,
     ...messages.map((m) => `[${m.role}]\n${m.parts.map(part).join("\n")}`),
   ].join("\n\n");

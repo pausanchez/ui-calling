@@ -59,4 +59,17 @@ Or in code: `new Anthropic({ openTelemetry: { traces: { contentMode: "content" }
 
 That sends what your users wrote, and what the agent read about them, to your tracing backend. Turn it on where you grade (a staging run, the evals), or check that your backend may hold it before turning it on in production.
 
+Even then, the model call's span leaves out the tools, and the model reads them: a screen's description ("asks for a photo of their ID") is where some of what the agent says comes from. A judge that doesn't see it fails replies that are right. Put them on the span with `withToolDefinitions` and a span processor:
+
+```ts
+import { toolDefinitionsProcessor, withToolDefinitions } from "@ui-calling/otel";
+
+new NodeTracerProvider({ spanProcessors: [toolDefinitionsProcessor(), new BatchSpanProcessor(exporter)] }).register();
+
+const tools = anthropicTools(ui);
+const res = await withToolDefinitions(tools, () => client.messages.create({ model, tools, messages }));
+```
+
+Every model call inside gets `gen_ai.tool.definitions`, the OpenTelemetry attribute for them, and Langfuse shows them in the call's input next to the messages. It takes Anthropic's, OpenAI's, the AI SDK's and MCP's tool shapes. For a span of your own, `toolDefinitions(tools)` returns the attribute. Tool definitions are your code, not what users wrote, so they need no content switch; they do repeat on every call.
+
 Pass `otelTrace({ tracer })` to use your own tracer instead of the global one. The full recipe, with a local Jaeger to try it: `npx ui-calling guide trace-an-interaction`.

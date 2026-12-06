@@ -1,6 +1,6 @@
 import { SpanStatusCode, context, trace, type Attributes } from "@opentelemetry/api";
 import type { UiEvent } from "@ui-calling/core";
-import { wokenContext } from "@ui-calling/otel";
+import { toolDefinitionsProcessor, wokenContext } from "@ui-calling/otel";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchSpanProcessor, NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
@@ -10,7 +10,7 @@ import { BatchSpanProcessor, NodeTracerProvider } from "@opentelemetry/sdk-trace
 if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
   new NodeTracerProvider({
     resource: resourceFromAttributes({ "service.name": process.env.OTEL_SERVICE_NAME ?? "ui-calling-demo" }),
-    spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter())],
+    spanProcessors: [toolDefinitionsProcessor(), new BatchSpanProcessor(new OTLPTraceExporter())],
   }).register();
   console.log(`OpenTelemetry: sending traces to ${process.env.OTEL_EXPORTER_OTLP_ENDPOINT}`);
 }

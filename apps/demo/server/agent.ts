@@ -16,6 +16,7 @@ import { PORTFOLIO_ID, customerFor, linkByPhone, relink } from "./identity";
 import { listOrderIds, getOrder } from "./orders";
 import { describeReturnable, getReturn, listReturnableOrderIds } from "./returns";
 import { getShiftBoard, listWorkerIds } from "./shifts";
+import { withToolDefinitions } from "@ui-calling/otel";
 import { agentTurn } from "./otel";
 import { ui } from "./ui";
 
@@ -507,7 +508,9 @@ async function runClaude(c: Conversation, woken = false) {
     const linked = Boolean(customerFor(c.subject));
     const offered = (name: string) => (linked ? name !== "show_link_account" : name === "show_link_account" || name === "show_job_application");
     const tools = anthropicTools(ui, undefined, { woken });
-    const res = await client!.beta.messages.create({
+    // The tools go on the call's span too (server/otel.ts): the SDK leaves them out, and a judge reading the trace
+    // needs the screens' descriptions the model read.
+    const res = await withToolDefinitions(tools, () => client!.beta.messages.create({
       model: process.env.DEMO_MODEL || "claude-opus-5-5",
       max_tokens: 16000,
       // Server-side fallback if a safety classifier declines the request.
@@ -520,7 +523,7 @@ async function runClaude(c: Conversation, woken = false) {
       system: SYSTEM_PROMPT,
       tools,
       messages: c.messages,
-    });
+    }));
     c.messages.push({ role: "assistant", content: res.content });
 
     if (res.stop_reason === "refusal") {

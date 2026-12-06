@@ -73,13 +73,16 @@
     "WOKEN_TURN",
     "adkToolset"
   ],
+  "@ui-calling/otel": [
+    "otelTrace",
+    "toolDefinitions",
+    "toolDefinitionsProcessor",
+    "withToolDefinitions",
+    "wokenContext"
+  ],
   "@ui-calling/bedrock": [
     "bedrockToolResult",
     "bedrockTools"
-  ],
-  "@ui-calling/otel": [
-    "otelTrace",
-    "wokenContext"
   ],
   "createUiCalling()": [
     "call",
