@@ -2,11 +2,13 @@
 // the agent's last reply with the rubric and records it in Langfuse as a dataset run: the trace, the scores and
 // the link to the dataset item.
 //
-//   npx tsx -C ui-calling-source --env-file=../../.env evals/run-scenes.ts [--reps 3] [--only sent-es,double-tap] [--name prompt-v2]
+//   npx tsx -C ui-calling-source --env-file=../../.env evals/run-scenes.ts [--reps 3] [--only sent-es,double-tap] [--name prompt-v2] [--blind]
 //
 // Rubric, one question each: replied (code), claims_sent (judge, blind to what's expected), claims_as_expected
 // (code compares), sent_claim_backed (code, when it claims), weekdays_right (code, when it names one), grounded
-// (judge, with the agent's input), right_language (code).
+// (judge, with the agent's input), link_deadline_kept (code, when it says "whenever"), right_language (code).
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { UiEvent } from "@ui-calling/core";
 import type { SpanProcessor, ReadableSpan } from "@opentelemetry/sdk-trace-node";
 
@@ -15,6 +17,9 @@ const opt = (name: string) => (args.includes(`--${name}`) ? args[args.indexOf(`-
 const reps = Number(opt("reps") ?? 1);
 const only = opt("only")?.split(",");
 const runName = `${opt("name") ?? "run"} ${new Date().toISOString().slice(0, 16)}`;
+// For a set to label by hand: the grounded judge's verdict stays out of Langfuse, so whoever labels can't see it.
+const blind = args.includes("--blind");
+const CASES = join(import.meta.dirname, ".cases");
 
 // The demo, quiet and in memory: no real WhatsApp, no abandon timer (scenes abandon on purpose), Claude as the agent.
 process.env.AGENT = "claude";
@@ -137,12 +142,20 @@ for (const scene of scenes.filter((s) => !only || only.includes(s.id))) {
       if (claims) grades.push({ name: "sent_claim_backed", ...checks.backed(reply, JSON.stringify(input)) });
       const days = checks.weekdaysRight(reply, input);
       if (days) grades.push({ name: "weekdays_right", ...days });
+      const deadline = checks.linkDeadlineKept(reply, input);
+      if (deadline) grades.push({ name: "link_deadline_kept", ...deadline });
       grades.push({ name: "grounded", ...(await checks.grounded(reply, input)) });
       grades.push({ name: "right_language", ...checks.rightLanguage(reply, scene.lang) });
     }
     // claims_sent is a measurement, not a pass or fail: it's left out of the verdict.
     const verdict = grades.filter((g) => g.name !== "claims_sent");
-    for (const g of grades) await checks.score(at, g.name, g.ok, g.why);
+    for (const g of grades) if (!(blind && g.name === "grounded")) await checks.score(at, g.name, g.ok, g.why);
+    // What the judge saw, kept on this machine: judge-agreement.ts grades it again against the human labels.
+    const judged = grades.find((g) => g.name === "grounded");
+    if (judged) {
+      mkdirSync(CASES, { recursive: true });
+      writeFileSync(join(CASES, `${at.observationId}.json`), JSON.stringify({ scene: scene.id, ...at, reply, input, judge: judged }, null, 1));
+    }
     await checks.langfuse("/api/public/dataset-run-items", {
       method: "POST",
       body: JSON.stringify({ runName, datasetItemId: scene.id, ...at, metadata: { rep } }),

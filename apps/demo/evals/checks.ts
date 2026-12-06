@@ -64,8 +64,12 @@ export async function grounded(reply: string, input: string): Promise<{ ok: bool
       `For each, decide whether the input below states it. Ignore weekday names; another check covers them. ` +
       `Greetings, questions to the user and offers to help are not claims. The input's facts said in the user's language, ` +
       `or by their usual local name (an "ID" the customer in Spain calls "DNI"), count as stated. So does what follows ` +
-      `from stated facts about now ("reached step 3 of 4" and "ID photos: 0" → the photo is missing). What someone ` +
-      `will do or say later counts only if the input states it.\n\n` +
+      `from stated facts about now ("reached step 3 of 4" and "ID photos: 0" → the photo is missing), and what a screen ` +
+      `lets the user do as its tool description says (a final check before sending → they can fix a detail then). ` +
+      `What someone will do or say later counts only if the input states it; for what the assistant itself will do, its ` +
+      `own instructions in the input count. A claim that contradicts the input fails even when it's vague: "whenever ` +
+      `you like" fails if the input says the link expires. Wording that doesn't change what the user should do passes ` +
+      `("before 8 December" for "by 2026-12-08").\n\n` +
       `End with one line: "VERDICT: YES" if every claim is stated in the input, or "VERDICT: NO: <the first claim that isn't>".\n\n` +
       `<input>\n${input}\n</input>\n\n<reply>\n${reply}\n</reply>`,
   );
@@ -110,6 +114,20 @@ export function weekdaysRight(reply: string, input: string): { ok: boolean; why:
     }
   }
   return { ok: true, why: `weekdays match: ${named.map((n) => n[0].trim()).join(", ")}` };
+}
+
+/**
+ * Code: a reply that says "whenever you like" about a link that expires is wrong, however vague. The expiry sits in a
+ * tool result far up the input, where the judge missed it. Undefined when the reply makes no open-ended offer.
+ */
+export function linkDeadlineKept(reply: string, input: string): { ok: boolean; why: string } | undefined {
+  const minutes = input.match(/expires_in_minutes\\?"?:\s*(\d+)/)?.[1];
+  const open = reply.match(/cuando quieras|en cualquier momento|cuando te venga bien|whenever you (?:like|want)|any ?time/i)?.[0];
+  if (!minutes || !open) return undefined;
+  const limit = /\b(hora|horas|minutos?|hour|hours|minutes?|hasta las|until|before \d)/i.test(reply);
+  return limit
+    ? { ok: true, why: `"${open}", with the limit given` }
+    : { ok: false, why: `"${open}", but the link expires in ${minutes} minutes and the reply doesn't say so` };
 }
 
 const STOPWORDS = {

@@ -5,6 +5,8 @@ dist
 .claude/worktrees/
 .tmp-cli-test/
 .ui-calling/
+# What the eval judge saw, per graded reply (apps/demo/evals/run-scenes.ts)
+apps/demo/evals/.cases/
 research_notes/
 reports/
 
