@@ -1309,6 +1309,48 @@ export function formatEventsForAgent(
   ].join("\n");
 }
 
+/** One event as `formatEventsForAgent` wrote it, read back by `parseEventsForAgent`. */
+export type EventForAgent = {
+  /** The time as written: "Thu 26 Nov 21:00:04 CET". */
+  at: string;
+  surface: string;
+  type: string;
+  /** The event's description, and its payload when the agent reads it. */
+  line: string;
+  /** The `→ screen now shows` line: the outcome the user saw, such as a reference or a new date. */
+  state?: string;
+  /** The other `→` lines, such as until when the link works. */
+  notes: string[];
+  /** The whole block as written: the event's line and the `→` lines under it. */
+  text: string;
+};
+
+/**
+ * The events in a text the agent read, from every `<ui_events>` block in it: for evals and judges that grade a
+ * reply against what the agent saw, such as a trace's input. An event is a block, not a line: what the screen
+ * showed after it, such as a reference, sits in the `→ screen now shows` line under it. Give it the messages' text,
+ * not JSON, where newlines are escaped.
+ */
+export function parseEventsForAgent(text: string): EventForAgent[] {
+  const plain = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const out: EventForAgent[] = [];
+  for (const [, body] of text.matchAll(/<ui_events\b[^>]*>\n([\s\S]*?)\n?<\/ui_events>/g)) {
+    for (const line of body!.split("\n")) {
+      const head = /^- (.+?) \[([^\]]+)\] ([^\s:]+): ?(.*)$/.exec(line);
+      const more = /^ {2}→ (.*)$/.exec(line);
+      const last = out.at(-1);
+      if (head) out.push({ at: head[1]!, surface: head[2]!, type: head[3]!, line: plain(head[4]!), notes: [], text: line });
+      else if (more && last) {
+        last.text += `\n${line}`;
+        const shows = /^screen now shows: (.*)$/.exec(more[1]!);
+        if (shows) last.state = plain(shows[1]!);
+        else last.notes.push(plain(more[1]!));
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Removes what some models write in place of the link before you send their reply: a drawn button
  * (`[View order](#)`, `<button>`), a URL they made up, the `<ui_events>` block echoed back, a tool call or

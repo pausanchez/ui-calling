@@ -17,6 +17,7 @@
     "implement",
     "matchesCount",
     "matchesForget",
+    "parseEventsForAgent",
     "pickLocalized"
   ],
   "@ui-calling/core/whatsapp": [

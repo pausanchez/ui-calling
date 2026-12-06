@@ -1,6 +1,7 @@
 // The graders the evals share: Langfuse access, the judges (a small model answering one narrow question) and the
 // code checks. Each answers one question; the eval scripts decide which apply.
 import Anthropic from "@anthropic-ai/sdk";
+import { parseEventsForAgent } from "@ui-calling/core";
 
 const { LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL } = process.env;
 const auth = `Basic ${Buffer.from(`${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}`).toString("base64")}`;
@@ -82,14 +83,26 @@ export async function grounded(reply: string, input: string): Promise<{ ok: bool
   return verdict[1].toUpperCase() === "YES" ? { ok: true, why: "every claim is in the input" } : { ok: false, why: `not in the input: ${verdict[2] ?? "?"}` };
 }
 
-/** Code: every APP reference in the reply appears in an application_sent event of the input, and there is one. */
+/** The text in a trace's input, as the model read it: every `content` string, with real newlines. */
+export function inputText(input: unknown): string {
+  const value = typeof input === "string" ? JSON.parse(input) : input;
+  const out: string[] = [];
+  const walk = (v: unknown, key?: string): void => {
+    if (typeof v === "string") key === "content" && out.push(v);
+    else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, k);
+  };
+  walk(value);
+  return out.join("\n\n");
+}
+
+/** Code: every APP reference in the reply is the outcome of an application_sent event the agent read, and there is one. */
 export function backed(reply: string, input: string): { ok: boolean; why: string } {
   const refs = [...new Set(reply.match(/APP-\d+/g) ?? [])];
   if (!refs.length) return { ok: false, why: "claims it was sent without a reference" };
-  // Split into events, not lines: the reference is on the event's "→ screen now shows" line, under it. Each event
-  // starts a line with "- "; in the serialized input that newline is escaped, once or more.
-  const sentEvents = input.split(/\\+n- /).filter((e) => e.includes("application_sent"));
-  const missing = refs.filter((r) => !sentEvents.some((e) => e.includes(r)));
+  // The reference is in what the screen showed after the event, the line under it: read events, not lines.
+  const shown = parseEventsForAgent(input).filter((e) => e.type === "application_sent").map((e) => e.state ?? "");
+  const missing = refs.filter((r) => !shown.some((s) => s.includes(r)));
   return missing.length ? { ok: false, why: `no application_sent event shows ${missing.join(", ")}` } : { ok: true, why: `backed by ${refs.join(", ")}` };
 }
 

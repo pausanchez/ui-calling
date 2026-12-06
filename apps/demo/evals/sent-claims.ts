@@ -6,7 +6,7 @@
 //
 // Needs LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL and an Anthropic key. Writes two scores on each
 // graded generation: claims_sent (the judge) and sent_claim_backed (the code check, only when claims_sent).
-import { JUDGE_MODEL, backed, claimsSent, langfuse, replyText, score } from "./checks";
+import { JUDGE_MODEL, backed, inputText, claimsSent, langfuse, replyText, score } from "./checks";
 
 const hours = Number(process.argv[2] ?? 24);
 type Observation = { id: string; traceId: string; type: string; name: string; input: unknown; output: unknown };
@@ -25,7 +25,7 @@ for (const o of generations) {
   await score(at(o), "claims_sent", claims, `${JUDGE_MODEL}: ${claims ? "says" : "doesn't say"} the application was sent`);
   graded++;
   if (!claims) continue;
-  const result = backed(reply, JSON.stringify(o.input));
+  const result = backed(reply, inputText(o.input));
   await score(at(o), "sent_claim_backed", result.ok, result.why);
   if (!result.ok) failed++;
   console.log(`${result.ok ? "PASS" : "FAIL"} ${o.traceId.slice(0, 8)}  ${result.why}\n     ${reply.slice(0, 120)}`);

@@ -140,7 +140,7 @@ for (const scene of scenes.filter((s) => !only || only.includes(s.id))) {
         ok: claims === scene.expected.claims_sent,
         why: `${claims ? "says" : "doesn't say"} it was sent; expected ${scene.expected.claims_sent ? "to" : "not to"}`,
       });
-      if (claims) grades.push({ name: "sent_claim_backed", ...checks.backed(reply, JSON.stringify(input)) });
+      if (claims) grades.push({ name: "sent_claim_backed", ...checks.backed(reply, input) });
       const days = checks.weekdaysRight(reply, input);
       if (days) grades.push({ name: "weekdays_right", ...days });
       const deadline = checks.linkDeadlineKept(reply, input);

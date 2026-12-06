@@ -927,7 +927,7 @@ The contract a product builds on is frozen for the `0.1` previews. Until `1.0`, 
 | `createUiCalling` | Its options and methods: `tools`, `runTool`, `call`, `emit`, `open`, `events`, `turn`, `onEvent`, `onSilentWake`, `sweep`, `forget` |
 | `useSurface`, `SurfaceProvider`, `useSurfaceSteps` | Their props and what they return |
 | HTTP routes | The paths, bodies, status codes and `error` codes in this reference |
-| What the agent reads | Event types and `kind`s, `formatEventsForAgent`'s `<ui_events>` block, tool results (`link_ready`, `error`) |
+| What the agent reads | Event types and `kind`s, `formatEventsForAgent`'s `<ui_events>` block and `parseEventsForAgent`, which reads it back for evals, tool results (`link_ready`, `error`) |
 | `UiStore` | The interface a store implements |
 
 Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` templates, `init`'s generated files, the CLI's messages, the recipes and the demo. You own the copies in your project, so a newer block never changes yours.
