@@ -83,6 +83,10 @@ export function otelTrace(options: OtelTraceOptions = {}) {
         span.end(end);
         return;
       }
+      case "screen.updated":
+        // The agent changed an open screen (ui.update): inside its turn's trace when the link was made in one.
+        start(`ui-calling update ${s.surface}`, s, s.revision !== undefined ? { "ui_calling.revision": s.revision } : {}).end();
+        return;
       case "event.recorded":
       case "event.repeat":
       case "event.failed": {

@@ -24,7 +24,15 @@ export type UiSession = {
   verifySends?: number;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;
+  /**
+   * For `live` surfaces: what the agent set with `ui.update`, every field it sent so far (the latest value of each),
+   * applied over `resolve`'s data wherever the screen gets data. `revision` counts the updates; `at` is the last one.
+   */
+  live?: LiveState;
 };
+
+/** What `ui.update` has set on a session: see `UiSession.live`. */
+export type LiveState = { revision: number; data: Record<string, unknown>; at: string };
 
 /** A file uploaded from a screen. Its bytes live in the store; events and the agent only see this. */
 export type UiFile = {

@@ -55,6 +55,7 @@ export type SurfaceContract<
   D extends z.ZodType = z.ZodType,
   E extends Record<string, EventDef<any>> = Record<string, EventDef<any>>,
   F extends Record<string, FileSlot> = Record<string, FileSlot>,
+  L extends boolean = boolean,
 > = {
   name: N;
   /** Read by the LLM to decide when this screen is the best answer. */
@@ -96,6 +97,13 @@ export type SurfaceContract<
    * phone shows nothing. Once per link. For payslips, contracts, ID documents.
    */
   verify?: boolean;
+  /**
+   * The agent can change what the screen shows while it's open: `ui.update(contract, sessionId, { amount: 42 })`
+   * sets some of `data`'s top-level fields, typed by the contract, and the open screen shows them within a moment,
+   * without a reload. The changes are stored, so a reload (or opening the link later) shows the latest. Needs an
+   * object `data`. Screens that set it keep one request open to the server while visible; others don't.
+   */
+  live?: L;
 };
 
 /** A top-level field of the data, when the data is an object; any name otherwise (so any surface fits `AnySurface`). */
@@ -116,7 +124,8 @@ export function defineSurface<
   D extends z.ZodType,
   E extends Record<string, EventDef<any>>,
   const F extends Record<string, FileSlot> = {},
->(def: SurfaceContract<N, I, D, E, F>): SurfaceContract<N, I, D, E, F> {
+  const L extends boolean = false,
+>(def: SurfaceContract<N, I, D, E, F, L>): SurfaceContract<N, I, D, E, F, L> {
   return def;
 }
 
@@ -131,6 +140,10 @@ export type SurfaceEventPayload<S extends AnySurface, K extends SurfaceEventName
 export type SurfaceReason<S extends AnySurface, K extends SurfaceEventName<S> = SurfaceEventName<S>> = {
   [E in K]: S["events"][E] extends EventDef<any, infer R> ? (string extends R ? never : R) : never;
 }[K];
+/** What `ui.update` takes for a `live` surface: any of its data's top-level fields, each checked against the contract. */
+export type SurfaceUpdate<S extends AnySurface> = SurfaceData<S> extends Record<string, unknown> ? Partial<SurfaceData<S>> : never;
+/** A surface whose contract sets `live: true`: one `ui.update` can change while it's open. */
+export type LiveSurface = AnySurface & { live?: true };
 export type SurfaceFileSlot<S extends AnySurface> = keyof NonNullable<S["files"]> & string;
 
 /** Whether a slot accepts a MIME type. SVG can carry scripts, so `image/*` doesn't cover it. */

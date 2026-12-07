@@ -1081,6 +1081,69 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
 });
 
+await check("a voice agent fills in the case while the caller talks: the open screen shows each field as it's said", async () => {
+  // The screen on the caller's phone: what the agent has written down so far, and a button to confirm it.
+  const caseScreen = defineSurface({
+    name: "case",
+    description: "Shows the caller their billing case as you write it down, to check it and confirm.",
+    input: z.object({}),
+    cta: { en: "See my case", es: "Ver mi caso" },
+    data: z.object({
+      invoice: z.string().nullable().describe("Invoice number, e.g. F-2231"),
+      amount: z.number().nullable().describe("Amount in dispute, in euros"),
+      request: z.string().nullable().describe("What the caller wants, in their words"),
+    }),
+    events: { confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }) },
+    live: true,
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [
+      implement(caseScreen, {
+        resolve: async () => ({ invoice: null, amount: null, request: null }),
+        summarize: (d) => `Case: invoice ${d.invoice ?? "not given yet"}, amount ${d.amount ?? "not given yet"}, request ${d.request ?? "not given yet"}.`,
+      }),
+    ],
+  });
+  // The agent's own tool, with the schema taken from the contract, so it can only write fields the screen has.
+  const noteCase = {
+    name: "note_case",
+    description: "Write down what the caller just told you on their case screen. Pass only the fields you learned.",
+    input_schema: z.toJSONSchema(caseScreen.data.partial()),
+  };
+  assert.deepEqual(Object.keys((noteCase.input_schema as { properties: object }).properties), ["invoice", "amount", "request"]);
+  const who = { conversationId: "CA7", subject: "tel:+34600000007" };
+  const run = await ui.runTool("show_case", { locale: "es" }, who);
+  assert.ok(run.ok && !run.silent);
+  const sessionId = run.link.sessionId; // keep it with the call, for note_case
+  const token = new URL(run.link.url).pathname.split("/").pop()!;
+  const opened = await ui.open(token);
+  assert.deepEqual(opened.live, { revision: 0, data: {} });
+
+  // The caller talks; the model calls note_case twice; the screen, waiting all along, gets each change.
+  const seen: unknown[] = [];
+  const screen = (async () => {
+    for (let after = 0; after < 2; ) {
+      const next = await ui.live(token, after, { waitMs: 2000 });
+      if (next.data) seen.push({ ...(opened.data as object), ...next.data });
+      after = next.revision;
+    }
+  })();
+  for (const input of [{ invoice: "F-2231", amount: 89.9 }, { request: "Que me devuelvan el cargo duplicado" }]) {
+    await tick(20);
+    await ui.update(caseScreen, sessionId, input);
+  }
+  await screen;
+  assert.deepEqual(seen.at(-1), { invoice: "F-2231", amount: 89.9, request: "Que me devuelvan el cargo duplicado" });
+  // A field the model got wrong is refused with a reason it can read, not shown.
+  const wrong = await ui.update(caseScreen, sessionId, { amount: "ochenta" } as never).catch((e) => e);
+  assert.equal(wrong.code, "invalid_payload");
+  assert.match(wrong.message, /amount/);
+  // Opened again later (the SMS link tapped twice), it shows the whole case.
+  assert.deepEqual((await ui.open(token)).data, seen.at(-1));
+});
+
 await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat unchanged", () => {
   const e: UiEvent = {
     id: "e1", sessionId: "s1", conversationId: "CA1", subject: "tel:+34600000001", surface: "case_form",

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { UnknownEventError, matchesForget, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
+import { UnknownEventError, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
 
 /**
  * Sessions and events in a SQLite file, on Node's built-in `node:sqlite`: nothing to install, nothing
@@ -33,6 +33,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     getSession: lazy("getSession"),
     updateSession: lazy("updateSession"),
     updateSessionIf: lazy("updateSessionIf"),
+    mergeLive: lazy("mergeLive"),
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
@@ -185,6 +186,24 @@ function open(path: string) {
     },
     async updateSessionIf(id: string, status: SessionStatus, patch: Partial<UiSession>) {
       return Number(q.updateSessionIf.run(patch.status ?? status, JSON.stringify(patch), id, status).changes) > 0;
+    },
+    async mergeLive(id: string, patch: Record<string, unknown>, at: string) {
+      // IMMEDIATE takes the write lock before reading: another process sharing the file can't merge in between.
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const current = one<UiSession>(q.byId.get(id));
+        if (!current) {
+          db.exec("COMMIT");
+          return undefined;
+        }
+        const live = mergeLive(current.live, patch, at);
+        q.updateSession.run(current.status, JSON.stringify({ ...current, live }), id);
+        db.exec("COMMIT");
+        return live;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
     },
     async appendEvent(event: UiEvent) {
       q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event));

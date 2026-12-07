@@ -40,6 +40,16 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
 
   app.get("/sessions/:token", async (c) => c.json(await ui.open(c.req.param("token"))));
 
+  // Live surfaces: the screen asks for the agent's changes (ui.update) after the revision it has, and the request
+  // waits for the next one (long polling). Plain JSON, so it passes tunnels and proxies that buffer streams, and
+  // each request ends before serverless time limits; any instance answers it, since it reads the store.
+  const liveWaitMs = opts.liveWaitMs ?? 25_000;
+  app.get("/sessions/:token/live", async (c) => {
+    const after = Number(c.req.query("after") ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "invalid_payload", message: "after must be a revision number" }, 400);
+    return c.json(await ui.live(c.req.param("token"), after, { waitMs: liveWaitMs, signal: c.req.raw.signal }));
+  });
+
   // Development only: open a screen for a test user without an agent, and see what the agent would read.
   // `npx ui-calling link` and `npx ui-calling events` call these. Never mounted in production.
   if (opts.dev && process.env.NODE_ENV !== "production") {
@@ -168,6 +178,12 @@ export type RouteOptions = {
    * shows what the agent would read. Ignored when NODE_ENV is "production". `init` sets it for `next dev`.
    */
   dev?: boolean;
+  /**
+   * How long a live screen's request waits for the agent's next change before answering "nothing new" (the screen
+   * asks again at once). Default 25 s: under the timeouts of tunnels, proxies and most serverless platforms. Lower it
+   * where requests are cut sooner; 0 makes it plain polling (the screen asks every few seconds).
+   */
+  liveWaitMs?: number;
 };
 
 /**

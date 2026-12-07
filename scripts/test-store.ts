@@ -145,6 +145,22 @@ async function contract(name: string, store: UiStore) {
     assert.ok((await store.listSessions!({ status: "opened" })).some((s) => s.id === "s-c"), "the status query sees the move");
     assert.equal(await store.updateSessionIf!("nope", "sent", { status: "opened" }), false);
   });
+  await check(`${name}: mergeLive merges fields (null included), counts revisions, keeps the rest of the session`, async () => {
+    await store.createSession(session("s-live"), "hash-live");
+    assert.deepEqual(await store.mergeLive!("s-live", { invoice: "F-1", amount: 10 }, "2026-12-07T10:00:00.000Z"), {
+      revision: 1,
+      data: { invoice: "F-1", amount: 10 },
+      at: "2026-12-07T10:00:00.000Z",
+    });
+    await Promise.all([store.mergeLive!("s-live", { amount: null }, "2026-12-07T10:00:01.000Z"), store.mergeLive!("s-live", { note: "x" }, "2026-12-07T10:00:01.000Z")]);
+    const now = await store.getSession("s-live");
+    assert.equal(now?.live?.revision, 3);
+    assert.deepEqual(now?.live?.data, { invoice: "F-1", amount: null, note: "x" });
+    assert.equal(now?.locale, "es", "untouched fields survive");
+    assert.equal(await store.mergeLive!("nope", { a: 1 }, "2026-12-07T10:00:00.000Z"), undefined);
+    await store.updateSession("s-live", { status: "opened" });
+    assert.equal((await store.getSession("s-live"))?.live?.revision, 3, "a later update keeps live");
+  });
   await check(`${name}: countEvents counts a session's events by kind, wake and time`, async () => {
     const c = (await store.getSession("s-c"))!;
     await store.appendEvent({ ...ev("k1", c, "a"), wake: true, at: "2026-11-24T10:00:00.000Z" });
