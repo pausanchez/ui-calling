@@ -40,7 +40,8 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; greeting?: 
   let clientOn = false;
   const segments = (m: (typeof audio)[number]) => {
     const all = m.text.split(/(?<=[,:;.!?…]["»)]?)(?=\s)/).filter((x) => x.trim());
-    const ready = m.closed || /\s$/.test(m.text) ? all : all.slice(0, -1);
+    // While the message is open, its last piece is done only if it ends in punctuation.
+    const ready = m.closed || /[,:;.!?…]["»)]?\s*$/.test(m.text) ? all : all.slice(0, -1);
     return ready.slice(0, m.limit);
   };
   const toTwilio = (msg: any) => {
@@ -367,15 +368,21 @@ await check("say preempt: waits while the caller speaks (Twilio drops text sent 
   assert.deepEqual(c.tokens(), []);
   c.speaking("client", false);
   const r = c.relay.reply(); // their question, within quietMs
-  r.write("Son cuarenta euros. ");
+  r.write("Son cuarenta euros. Te ");
   c.next(); // its audio starts
-  r.end();
   await tick(50);
-  assert.equal(r.stopped, false);
-  assert.ok(!c.tokens().includes("Ya tengo tu factura."));
-  c.playAll();
+  assert.ok(!c.tokens().includes("Ya tengo tu factura."), "the model is still writing");
+  r.write("lo cobramos mañana. ");
+  r.end();
+  c.next(); // "Son cuarenta euros." played: the last segment is on
   await p;
+  assert.equal(r.stopped, false);
+  // Its last segment is playing: the comment follows it with no gap, without waiting for agentSpeaking "off" (on
+  // a real call it never came while messages played back to back).
   assert.deepEqual(c.tokens().slice(-2), ["Ya tengo tu factura.", "|"]);
+  c.playAll();
+  assert.deepEqual(c.heard, ["Son cuarenta euros.", " Te lo cobramos mañana.", "Ya tengo tu factura."]);
+  assert.equal(r.heard, undefined, "all of it played");
 });
 
 await check("say preempt: a second comment waits behind the first instead of replacing it", async () => {

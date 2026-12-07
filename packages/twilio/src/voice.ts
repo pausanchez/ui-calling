@@ -247,7 +247,8 @@ export type ConversationRelay = {
   /**
    * Speak without the caller having asked: an event from the screen, a status update. Resolves when sent; `false` if
    * the call ended first. When it goes out:
-   * - by default, once neither the caller nor the agent is speaking, so it never talks over anyone;
+   * - by default, once neither the caller nor the agent is speaking, so it never talks over anyone. With `tokensPlayed`
+   *   it goes as the agent's last segment plays, to follow it without a gap;
    * - `preempt: true`: still waits for the caller. If the agent's reply is playing, it stops the model (the reply is
    *   `stopped`; abort your stream) and goes out while the segment playing is the last of a sentence: Twilio
    *   finishes that segment and plays this instead of the rest. Then `onPreempted` says what the caller heard.
@@ -440,6 +441,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       if (at === "now" && !callerSpeaking) return send(next);
       if (at !== "none") return;
       next.target = undefined; // nothing left to replace: it goes when the agent is done
+    }
+    // The agent's last message is on its last segment: Twilio finishes it and plays this next, with no gap. Don't
+    // wait for agentSpeaking "off": it only comes once Twilio's queue is empty, which back-to-back messages delay.
+    const last = msgs[0];
+    if (agentSpeaking && !callerSpeaking && !current?.open && msgs.length === 1 && last!.started && last!.closed && boundary(last!) === "none") {
+      return send(next);
     }
     if (busy()) {
       // Nothing else wakes us if the audio we're waiting for never starts.
