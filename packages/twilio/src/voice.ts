@@ -347,6 +347,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   const aheadSentences = opts.aheadSentences;
   const aheadMs = opts.aheadMs ?? AHEAD_MS;
   if (aheadSentences !== undefined && !(aheadSentences >= 1)) throw new RangeError("aheadSentences must be at least 1");
+  if (!(Number.isFinite(aheadMs) && aheadMs >= 0)) throw new RangeError("aheadMs must be a finite number of ms, 0 or more");
   if (aheadSentences !== undefined && opts.aheadMs !== undefined) throw new TypeError("aheadMs and aheadSentences: pass one");
   /** Twilio's Spanish voice on calls, a little fast so the estimate errs towards sending early. */
   const speechMs = (text: string) =>

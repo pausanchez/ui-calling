@@ -860,12 +860,14 @@ for (const [name, pacing] of [["default pacing", {}], ["aheadSentences 2", { ahe
   );
 }
 
-await check("pacing options: aheadSentences below 1, or both, are refused", () => {
+await check("pacing options: aheadSentences below 1, aheadMs negative or not finite, or both, are refused", () => {
   const send = () => {};
   assert.throws(() => conversationRelay({ send, aheadSentences: 0 }), RangeError);
   // @ts-expect-error: one or the other, never both.
   assert.throws(() => conversationRelay({ send, aheadMs: 2500, aheadSentences: 2 }), TypeError);
   assert.doesNotThrow(() => conversationRelay({ send, aheadSentences: 1 }));
+  for (const aheadMs of [-1, NaN, Infinity]) assert.throws(() => conversationRelay({ send, aheadMs }), RangeError, String(aheadMs));
+  assert.doesNotThrow(() => conversationRelay({ send, aheadMs: 0 }));
 });
 
 await check("pacing: a message queued behind ours counts its audio timeout from the front, not from the send", () => {
