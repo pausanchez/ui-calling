@@ -57,7 +57,10 @@ wss.on("connection", (ws) => {
 
   function keepHeard(reply, heard) {
     const entry = reply && entries.get(reply);
-    if (entry) entry.content = heard;
+    if (!entry) return;
+    if (heard) entry.content = heard;
+    // They heard none of it: drop the entry (the API refuses an empty assistant message).
+    else if (history.includes(entry)) history.splice(history.indexOf(entry), 1);
   }
 
   async function answer(text) {

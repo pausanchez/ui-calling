@@ -287,6 +287,83 @@ await check("say preempt: if the caller cuts in before the sentence ends, that's
   assert.equal(c.preempted.length, 0);
 });
 
+await check("say preempt: a question after the tap releases it; a later interrupt stops the new reply, not the old one", async () => {
+  const c = fakeCall({ quietMs: 30 });
+  const r = c.relay.reply();
+  r.write("Uno. Dos. ");
+  r.end();
+  c.speaking("agent", true);
+  c.played("Un");
+  const p = c.relay.say("Comentario.", { preempt: true });
+  c.speaking("client", true); // a "vale" over the agent: no interrupt (ignoreBackchannel)
+  c.played("Uno."); // the boundary passes while they speak: held
+  c.played("Dos.");
+  c.speaking("agent", false);
+  c.speaking("client", false);
+  const r2 = c.relay.reply(); // they ask something, within quietMs
+  assert.equal(r.heard, "Uno. Dos.", "the comment no longer replaces it: all of it played");
+  assert.equal(c.preempted.length, 0);
+  r2.write("Son cuarenta euros. Y además ");
+  c.speaking("agent", true);
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Son cuar" });
+  assert.equal(r2.stopped, true, "the reply they cut in on stops");
+  assert.equal(r2.heard, "Son cuar —");
+  assert.equal(c.interrupts[0]!.reply, r2);
+  assert.equal(r.heard, "Uno. Dos.", "the old reply is untouched");
+  r2.write("el envío es gratis. ");
+  assert.ok(!c.tokens().some((t) => t.includes("envío")), "nothing more goes out over the caller");
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await p;
+  assert.deepEqual(c.tokens().slice(-2), ["Comentario.", "|"]);
+});
+
+await check("say preempt: only a reply whose own audio is playing; one queued behind another's audio goes first", async () => {
+  const c = fakeCall();
+  const r1 = c.relay.reply();
+  r1.write("Te mando el enlace. Llega en un minuto. ");
+  r1.end();
+  c.speaking("agent", true);
+  c.played("Te mando");
+  const r2 = c.relay.reply(); // the follow-up after a tool call, while r1 still plays
+  assert.equal(r1.stopped, false, "an ended reply that's still playing isn't marked stopped");
+  const p = c.relay.say("Ya la veo.", { preempt: true });
+  assert.equal(r2.stopped, false, "none of r2 is playing: it isn't cut");
+  r2.write("Ya está en camino. ");
+  r2.end();
+  c.played("Te mando el enlace.");
+  c.played("Llega en un minuto.");
+  c.played("Ya está en camino.");
+  c.speaking("agent", false);
+  await p;
+  assert.deepEqual(c.tokens(), ["Te mando el enlace.", "Llega en un minuto.", "|", "Ya está en camino.", "|", "Ya la veo.", "|"]);
+});
+
+await check("say preempt: heard keeps a sentence said twice when only the second copy is dropped", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Vale. Lo miro. Vale. ");
+  r.end();
+  c.speaking("agent", true);
+  c.played("Va");
+  const p = c.relay.say("Ya está.", { preempt: true });
+  c.played("Vale.");
+  await p;
+  assert.equal(r.heard, "Vale. —", "Lo miro and the second Vale were replaced");
+  const d = fakeCall();
+  const s2 = d.relay.reply();
+  s2.write("Vale. Vale. Lo miro. ");
+  s2.end();
+  d.speaking("agent", true);
+  d.played("Va");
+  d.played("Vale.");
+  const q = d.relay.say("Ya está.", { preempt: true });
+  d.played("Vale.x"); // a different chunk, ending mid-word: not a sentence end
+  d.played("Vale. Vale.");
+  await q;
+  assert.equal(s2.heard, "Vale. Vale. —", "both copies played; only Lo miro was replaced");
+});
+
 await check("say onPlay: when Twilio reports the audio started, or undefined after audioTimeoutMs", async () => {
   const c = fakeCall();
   let at: number | undefined = 0;

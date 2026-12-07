@@ -305,7 +305,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   /** Sentences sent whose playback hasn't been seen to end, oldest (the one playing) first. */
-  let inFlight: { text: string; owner?: Reply }[] = [];
+  let inFlight: { text: string; owner?: Reply; index?: number }[] = [];
   /** Twilio sends `tokensPlayed` with text on this call, so we can tell where sentences end. */
   let sentenceEnds = false;
   let lastPlayed = "";
@@ -322,7 +322,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   const text = (token: string, last: boolean, owner?: Reply) => {
     if (token) {
       awaitingAudioSince = Date.now();
-      inFlight.push({ text: token, owner });
+      // `index`: which of its reply's sentences, so a sentence said twice isn't mistaken for the other.
+      inFlight.push({ text: token, owner, index: owner && owner.sentences.length - 1 });
     }
     out({ type: "text", token, last, interruptible: true, preemptible: true });
   };
@@ -348,12 +349,15 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     return callerSpeaking || agentSpeaking || awaitingAudioSince > 0 || !!current?.open;
   }
 
-  /** What the caller heard of the reply a comment stopped: every sentence except those still queued at Twilio. */
-  function settle(r: Reply) {
+  /**
+   * What the caller heard of the reply a comment stopped: every sentence except those still queued at Twilio, which
+   * the comment replaces. With `playsOut`, the comment no longer replaces it and all of what was sent plays.
+   */
+  function settle(r: Reply, playsOut = false) {
     if (replacing !== r) return;
     replacing = undefined;
-    const dropped = inFlight.filter((t) => t.owner === r).map((t) => t.text);
-    const kept = r.sentences.filter((x) => !dropped.includes(x));
+    const dropped = playsOut ? [] : inFlight.filter((t) => t.owner === r).map((t) => t.index);
+    const kept = r.sentences.filter((_, i) => !dropped.includes(i));
     const heard = kept.length === r.sentences.length && !r.cutWhileOpen ? r.text : heardText(kept.join(" "));
     r.setHeard(heard);
     if (heard !== r.text) opts.onPreempted?.(heard, r);
@@ -400,10 +404,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     flush();
   };
 
-  /** The reply a preempting comment may replace the rest of: one whose audio is playing, with more of it queued. */
+  /** The reply a preempting comment may replace the rest of: one whose own audio is playing, with more of it to come. */
   function preemptable() {
     const r = current;
-    if (!r || r.stopped || replacing || !sentenceEnds || !agentSpeaking) return undefined;
+    if (!r || r.stopped || replacing || !sentenceEnds || !agentSpeaking || inFlight[0]?.owner !== r) return undefined;
     return inFlight.slice(1).some((t) => t.owner === r) || r.open ? r : undefined;
   }
 
@@ -446,9 +450,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           break;
         case "interrupt": {
           const heard = heardText(msg.utteranceUntilInterrupt ?? "");
-          // A reply a comment was about to replace: the caller cut in first, and this is what they heard.
-          const reply = replacing ?? current;
-          if (replacing) {
+          // A reply a comment was about to replace (no newer reply has started since: `reply()` releases it): the
+          // caller cut in first, and this is what they heard.
+          const reply = current ?? replacing;
+          if (!current && replacing) {
             replacing.setHeard(heard);
             replacing = undefined;
             for (const q of queue) q.target = undefined;
@@ -488,7 +493,14 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     },
 
     reply() {
-      current?.stop();
+      // A reply still being written is replaced; one that has ended plays out, and isn't marked stopped.
+      if (current?.open) current.stop();
+      // The caller said something since a comment was queued to replace the end of a reply: answer them first,
+      // then the comment, and the rest of that reply plays out.
+      if (replacing) {
+        settle(replacing, true);
+        for (const q of queue) q.target = undefined;
+      }
       let sent = "";
       let buf = "";
       let heard: string | undefined;
