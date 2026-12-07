@@ -449,7 +449,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     const k = m.ends.findIndex((e) => e > Math.max(m.pos, m.est));
     // Everything between the start of the last report (or the first sentence not reported) and the end of sentence k.
     const kf = f.ends.findIndex((e) => e > f.pos);
-    const reported = f.reportedFrom !== undefined;
+    // A report that ended a sentence: count from there, or that sentence counts twice.
+    const reported = f.reportedFrom !== undefined && !f.ends.includes(f.pos);
     let text = "";
     for (const x of msgs.slice(msgs.indexOf(f), msgs.indexOf(m) + 1)) {
       const from = x === f ? (reported ? f.reportedFrom! : f.pos) : 0;
@@ -771,12 +772,13 @@ function lettersOf(s: string) {
 function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { msg: M; heard?: string } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
-  // What the caller heard of m: from where m begins in the utterance (the longest end of it that m begins with).
-  // Earlier messages, already gone from the list, may be in the utterance too.
+  // What the caller heard of m: from where m begins in the utterance (the longest end of it that m begins with, at
+  // the start of a word: "final" doesn't end in "l" of "La"). Earlier messages, gone from the list, may be in it.
+  const wordStart = (i: number) => !i || !/[\p{L}\p{N}]$/u.test(text.slice(0, u.at[i]));
   const of = (m: M) => {
     const own = lettersOf(m.text).text;
     let from = 0;
-    while (from < u.text.length && !own.startsWith(u.text.slice(from))) from++;
+    while (from < u.text.length && !(own.startsWith(u.text.slice(from)) && wordStart(from))) from++;
     return { msg: m, heard: from > 0 && from < u.text.length ? text.slice(u.at[from]) : undefined };
   };
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {

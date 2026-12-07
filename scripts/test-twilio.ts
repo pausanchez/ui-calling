@@ -420,6 +420,15 @@ await check("say preempt: if the caller cuts into the sentences kept, onInterrup
   assert.equal(g.interrupts[0]!.reply, undefined);
   assert.equal(g.interrupts[0]!.heard, "La —");
   assert.equal(v.heard, "Uno es corto. Dos. Tres. —");
+  // The reply played and reported in full, a say() queued behind it hadn't started: "final" doesn't end in its "L".
+  const h = fakeCall();
+  const x = h.relay.reply();
+  x.write("Uno es corto. Hasta el punto final. ");
+  x.end();
+  void h.relay.say("La foto se ve bien.");
+  h.next(3);
+  h.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno es corto.Hasta el punto final.", durationUntilInterruptMs: 2500 });
+  assert.equal(h.interrupts[0]!.heard, "Uno es corto. Hasta el punto final. —");
 });
 
 await check("say preempt: a reply whose audio hasn't started goes first; so does all of it without tokensPlayed text", async () => {
@@ -608,6 +617,9 @@ const CALL_A: RecordedCall = {
     [38402, "tokensPlayed", " esta frase debería oírse entera, "],
     [42685, "tokensPlayed", "hasta el punto final.Frase tres:"],
     [44084, "tokensPlayed", " si oyes esta frase, "],
+    [53361, "tokensPlayed", "la cola no se ha descartado.Frase cuatro: esta tampoco debería oírse cuando llega un comentario."],
+    // Not in the log (the call moved on to test C): the report Frase cinco would have had.
+    [57000, "tokensPlayed", " Frase cinco: y esta es la última de la respuesta larga."],
   ],
 };
 
@@ -672,9 +684,14 @@ function replayCall(call: RecordedCall, until: number, at: Record<number, (relay
 }
 
 await check("pacing, replayed from a real call: two sentences at Twilio, through late, early and stalled reports", () => {
-  const { problems, tokens } = replayCall(CALL_A, 52600);
+  let comment: number | undefined = 0;
+  const { problems, tokens } = replayCall(CALL_A, 57100, {
+    30000: (relay) => void relay.say("Ya veo la foto.", { onPlay: (t) => (comment = t) }),
+  });
   assert.deepEqual(problems, []);
-  assert.deepEqual(tokens, [...CALL_A.sentences, "|"], "all five went, each once, Frase cinco during the 9 s with no report");
+  // The batched report at 53361 matched, so Frase cinco's at 57000 did too, and the say() behind it started then.
+  assert.equal(comment, 57000);
+  assert.deepEqual(tokens, [...CALL_A.sentences, "|", "Ya veo la foto.", "|"], "all five went, each once, Frase cinco during the 9 s with no report");
 });
 
 await check("pacing, replayed from a real call: the tap at 33272 goes right behind Frase uno and Frase dos", () => {
