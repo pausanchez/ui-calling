@@ -25,7 +25,7 @@ app.post("/voice", async (req, res) => {
 });
 ```
 
-`events` defaults to speaker events, which the next part needs to know who is speaking.
+`events` defaults to speaker events, which the next part needs to know who is speaking. `ignoreBackchannel` defaults to `true` (Twilio's is `false`), so a "vale" while the agent speaks doesn't cut it off.
 
 ## The call
 
@@ -102,7 +102,8 @@ On a real call, log the time from the last `prompt` to the next `agentSpeaking: 
 - **The model apologised after every interruption.** The heard text ended in "…", which reads like a dropped line. `heardText` ends it with " —", and the prompt says an interruption is normal.
 - **Sentences arrived glued together.** `utteranceUntilInterrupt` joins what was played ("el importe.Se lo"); `heardText` puts the spaces back.
 - **Latency.** The larger models took over 2 s to the first word with thinking on. A fast model with thinking off and low effort, streamed sentence by sentence, got about 1 s.
-- **Backchannel.** "Sí, exacto" while the agent speaks counts as an interruption and cuts it off. `interruptible` on the TwiML trades that against being able to stop the agent at all; we haven't found a setting that tells the two apart yet.
+- **Backchannel.** An "ok, ok" while the agent spoke cut it off. `conversationRelayTwiml` turns on Twilio's `ignoreBackchannel`; on a recorded call, five nods in Spanish during the greeting no longer stopped it. Pass `interruptSensitivity: "medium"` or `"low"` if callers still cut it off too easily.
+- **Echo filtering ate real answers.** With `echoPromptFiltering` on, "¿no sabes lo que ha pasado?" said over the agent's "no tengo acceso… a lo que haya pasado" was dropped as echo: the agent talked on and never heard it. A phone on speaker recorded no echo at all (phones cancel their own), so it stays off; turn it on only if your callers' devices do echo.
 
 ## Watch out
 

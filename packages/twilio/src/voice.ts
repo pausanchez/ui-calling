@@ -26,6 +26,23 @@ export type ConversationRelayTwimlOptions = {
   speechModel?: string;
   /** What may cut the agent off. Default "any". */
   interruptible?: Interruptible;
+  /**
+   * Short agreement ("vale", "ajá", "okay") doesn't cut the agent off. Default `true` here (Twilio's is `false`):
+   * people say it all the time while listening, and an agent that stops each time sounds broken.
+   */
+  ignoreBackchannel?: boolean;
+  /**
+   * Drops the caller's words that match what the agent is saying, in case its own voice comes back through their
+   * microphone. Off by default, as in Twilio: phones cancel their own echo (a call on speaker recorded none), and
+   * callers repeat the agent's words when they answer it. On a real call it swallowed "¿no sabes lo que ha pasado?"
+   * said over "no tengo acceso… a lo que haya pasado", so the agent never stopped. Turn it on if your callers' devices
+   * do echo. Works best with ElevenLabs voices, which give the timing of each word.
+   */
+  echoPromptFiltering?: boolean;
+  /** How much the caller must say, and how clearly, to cut the agent off. Twilio's default is "high", the easiest. */
+  interruptSensitivity?: "high" | "medium" | "low";
+  /** Whether you get `prompt`s said while the agent speaks without interrupting it. Twilio's default is "none". */
+  reportInputDuringAgentSpeech?: Interruptible;
   dtmfDetection?: boolean;
   /**
    * Which `info` messages Twilio sends. Default `["speaker-events", "tokens-played"]`: `conversationRelay()` needs
@@ -54,6 +71,10 @@ export function conversationRelayTwiml(opts: ConversationRelayTwimlOptions): str
     transcriptionProvider: opts.transcriptionProvider,
     speechModel: opts.speechModel,
     interruptible: opts.interruptible,
+    ignoreBackchannel: opts.ignoreBackchannel ?? true,
+    echoPromptFiltering: opts.echoPromptFiltering,
+    interruptSensitivity: opts.interruptSensitivity,
+    reportInputDuringAgentSpeech: opts.reportInputDuringAgentSpeech,
     dtmfDetection: opts.dtmfDetection,
     events: (opts.events ?? ["speaker-events", "tokens-played"]).join(" "),
     ...opts.attributes,
@@ -76,13 +97,27 @@ export function conversationRelayTwiml(opts: ConversationRelayTwimlOptions): str
 
 // ---------------------------------------------------------------- Calls
 
-/** Place a call that Twilio connects to `url` (your voice webhook) when answered. */
+/**
+ * Place a call that Twilio connects to `url` (your voice webhook) when answered. `record` records it in stereo,
+ * one channel per side, so you can tell what the caller said from what the agent said (and from its echo).
+ */
 export async function startCall(
   credentials: TwilioCredentials,
-  call: { to: string; from: string; url: string; statusCallback?: string },
+  call: { to: string; from: string; url: string; statusCallback?: string; record?: boolean },
   opts?: FetchOption,
 ): Promise<{ sid: string }> {
-  const res = await twilioPost(credentials, "Calls", { To: call.to, From: call.from, Url: call.url, StatusCallback: call.statusCallback }, opts);
+  const res = await twilioPost(
+    credentials,
+    "Calls",
+    {
+      To: call.to,
+      From: call.from,
+      Url: call.url,
+      StatusCallback: call.statusCallback,
+      ...(call.record && { Record: "true", RecordingChannels: "dual" }),
+    },
+    opts,
+  );
   return { sid: res.sid };
 }
 
@@ -125,7 +160,8 @@ export function callSubject(setup: Pick<RelaySetup, "from" | "callSid">) {
  * apologise for a dropped line.
  */
 export function heardText(utteranceUntilInterrupt: string) {
-  const heard = utteranceUntilInterrupt.replace(/([.!?…])(?=\p{L})/gu, "$1 ").trim();
+  // Also before an opening ¿ ¡ « or quote: "mucho.¿De qué" came back glued on a real call.
+  const heard = utteranceUntilInterrupt.replace(/([.!?…])(?=[\p{L}¿¡«"“(])/gu, "$1 ").trim();
   return heard ? `${heard} —` : "";
 }
 
