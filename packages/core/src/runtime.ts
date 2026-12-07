@@ -267,8 +267,9 @@ export type UiCallingOptions = {
    * How links reach the user, which changes what `runTool` tells the model:
    * - "button" (default): your channel attaches the link as a button (e.g. a WhatsApp CTA), so the model never sees the URL.
    * - "message": the model gets the URL and is told to include it in its reply. For channels you can't attach a button to (MCP clients, SMS); in a web chat you render, use "button".
+   * - "sms": your code texts the link to the user's phone while the agent talks (a voice call), so the model never sees the URL and says it's on its way.
    */
-  deliverLinks?: "button" | "message";
+  deliverLinks?: "button" | "message" | "sms";
   /** Events one link may record before the screen gets 429s. Default 500. */
   maxEventsPerSession?: number;
   /**
@@ -1182,7 +1183,18 @@ export function createUiCalling(opts: UiCallingOptions) {
         const content =
           opts.deliverLinks === "message"
             ? { status: "link_ready", url: r.url, what_they_will_see: r.summary, expires_at, expires_in_minutes, note: "Include this URL in your reply; don't change it." }
-            : {
+            : opts.deliverLinks === "sms"
+              ? {
+                  status: "link_ready",
+                  what_they_will_see: r.summary,
+                  expires_at,
+                  expires_in_minutes,
+                  // On a call the model would otherwise read the URL aloud or talk about a button nobody sees.
+                  note:
+                    "The user gets this screen as a link in a text message (SMS) to their phone, sent as you speak; it is not part of what you say. " +
+                    "Tell them in words that it's on its way and what they'll do there. Never read out, spell or describe a URL or a button.",
+                }
+              : {
                 status: "link_ready",
                 what_they_will_see: r.summary,
                 expires_at,

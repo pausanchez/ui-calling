@@ -122,6 +122,7 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 | `@ui-calling/sqlite` | Zero-config persistence on Node's built-in SQLite: links and the agent's context survive restarts. Also `sqliteIdentity`: account links and one-time codes with attempt limits |
 | `@ui-calling/postgres` | The same persistence in Postgres, for several instances and serverless hosts: pass a `pg` Pool (or any client with `query`). Tables are created on first use |
 | `@ui-calling/bedrock` | Tools for the Amazon Bedrock Converse API, no SDK dependency |
+| `@ui-calling/twilio` | A voice agent on Twilio ConversationRelay: when it may speak, what the caller heard, the link by SMS. No SDK dependency |
 | `@ui-calling/adk` | Surfaces as a toolset for Google's Agent Development Kit for TypeScript (`adkToolset`) |
 | `@ui-calling/mcp` | An MCP server whose tools are your surfaces (`createUiCallingMcpServer`) |
 | `@ui-calling/otel` | What happens on the screen as OpenTelemetry spans, in the same trace as the agent's turn (`otelTrace`) |

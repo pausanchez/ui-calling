@@ -57,7 +57,7 @@ Order matters: core first, the CLI last.
 npm run build
 npm publish -w packages/core --tag next
 npm publish -w packages/sqlite -w packages/postgres -w packages/server -w packages/react --tag next
-npm publish -w packages/anthropic -w packages/ai-sdk -w packages/openai -w packages/mcp -w packages/adk -w packages/bedrock -w packages/otel --tag next
+npm publish -w packages/anthropic -w packages/ai-sdk -w packages/openai -w packages/mcp -w packages/adk -w packages/bedrock -w packages/otel -w packages/twilio --tag next
 npm publish -w packages/cli --tag next
 ```
 
@@ -75,7 +75,7 @@ Then tag it (`git tag v0.1.0-preview.N && git push origin v0.1.0-preview.N`), an
 
 ```bash
 V=0.1.0-preview.1
-for p in @ui-calling/core @ui-calling/sqlite @ui-calling/postgres @ui-calling/server @ui-calling/react @ui-calling/anthropic @ui-calling/ai-sdk @ui-calling/openai @ui-calling/mcp @ui-calling/adk @ui-calling/bedrock @ui-calling/otel ui-calling; do npm dist-tag add $p@$V latest; done
+for p in @ui-calling/core @ui-calling/sqlite @ui-calling/postgres @ui-calling/server @ui-calling/react @ui-calling/anthropic @ui-calling/ai-sdk @ui-calling/openai @ui-calling/mcp @ui-calling/adk @ui-calling/bedrock @ui-calling/otel @ui-calling/twilio ui-calling; do npm dist-tag add $p@$V latest; done
 ```
 
 ## 4. Docs site

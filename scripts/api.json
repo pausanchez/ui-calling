@@ -73,13 +73,29 @@
     "WOKEN_TURN",
     "adkToolset"
   ],
+  "@ui-calling/otel": [
+    "otelTrace",
+    "wokenContext"
+  ],
   "@ui-calling/bedrock": [
     "bedrockToolResult",
     "bedrockTools"
   ],
-  "@ui-calling/otel": [
-    "otelTrace",
-    "wokenContext"
+  "@ui-calling/twilio": [
+    "TwilioError",
+    "phoneSubject",
+    "twilioPost",
+    "validateTwilioSignature"
+  ],
+  "@ui-calling/twilio/voice": [
+    "callSubject",
+    "conversationRelay",
+    "conversationRelayTwiml",
+    "heardText",
+    "startCall"
+  ],
+  "@ui-calling/twilio/sms": [
+    "sendSms"
   ],
   "createUiCalling()": [
     "call",

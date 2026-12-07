@@ -1,0 +1,67 @@
+{
+  "name": "@ui-calling/twilio",
+  "version": "0.1.0-preview.3",
+  "description": "Open ui-calling screens from a Twilio voice agent: ConversationRelay turn-taking, TwiML, the link by SMS, webhook signatures. No SDK dependency.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pausanchez/ui-calling.git",
+    "directory": "packages/twilio"
+  },
+  "homepage": "https://github.com/pausanchez/ui-calling#readme",
+  "bugs": {
+    "url": "https://github.com/pausanchez/ui-calling/issues"
+  },
+  "keywords": [
+    "ui-calling",
+    "twilio",
+    "voice",
+    "conversationrelay",
+    "sms"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "ui-calling-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./voice": {
+      "ui-calling-source": "./src/voice.ts",
+      "types": "./dist/voice.d.ts",
+      "default": "./dist/voice.js"
+    },
+    "./sms": {
+      "ui-calling-source": "./src/sms.ts",
+      "types": "./dist/sms.d.ts",
+      "default": "./dist/sms.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup"
+  },
+  "tsup": {
+    "entry": {
+      "index": "src/index.ts",
+      "voice": "src/voice.ts",
+      "sms": "src/sms.ts"
+    },
+    "format": [
+      "esm"
+    ],
+    "dts": true,
+    "clean": true,
+    "sourcemap": true,
+    "target": "es2022",
+    "removeNodeProtocol": false
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
