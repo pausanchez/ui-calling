@@ -121,7 +121,7 @@ When the comment goes out:
 
 - **The caller is speaking:** it waits. Twilio drops text sent while they speak, without a word.
 - **The agent's reply is playing:** the model stops (`reply.stopped`, so a stream still running aborts), the sentences it hadn't sent are dropped, and the comment plays after the ones Twilio already has: the sentence playing and at most one more, whole. `onPreempted(heard, reply)` says what the caller heard: `keepHeard` corrects the history, as after an interrupt. Pass `preempt: false` to wait until the agent has finished instead.
-- **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, then the comment.
+- **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, then the comment. After the caller speaks, the comment waits `answerWaitMs` (1.5 s) for their prompt and, once it has come, for your `reply()`, so it never jumps in before the answer. That holds for a comment Twilio dropped because they cut in, too.
 - **A second comment** waits behind the first rather than replacing it.
 - **The caller cuts in just after it was sent:** Twilio drops it with the rest, and it goes again once they're done.
 

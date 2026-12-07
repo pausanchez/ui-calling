@@ -19,7 +19,7 @@ npm install @ui-calling/twilio
 
 | Entry | What |
 |---|---|
-| `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted once nobody is talking, or with `preempt` in place of the rest of a reply; after an interrupt or a preempt, `heard` is what the caller actually heard. `speakScreenEvents()` turns screen events into spoken comments. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
+| `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted, never over the caller and queued behind the agent's reply, or with `preempt` in place of what the reply hadn't said yet, never mid-sentence; after an interrupt or a preempt, `heard` is what the caller actually heard. `speakScreenEvents()` turns screen events into spoken comments. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
 | `@ui-calling/twilio/sms` | `sendSms()`: the screen's link, to the caller's phone |
 | `@ui-calling/twilio` | `validateTwilioSignature()` for webhooks and the WebSocket, `phoneSubject()`, `TwilioError`, and the `TwilioCredentials` type (API key or Auth Token) |
 

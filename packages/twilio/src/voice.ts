@@ -225,10 +225,19 @@ export type ConversationRelayOptions = {
   onError?: (description: string) => void;
   /** Every message in and out, for logs. */
   onMessage?: (msg: RelayMessage | Record<string, unknown>, direction: "in" | "out") => void;
-  /** How long both sides must be quiet before a queued `say()` goes out: covers the gaps between sentences. Default 400 ms. */
+  /**
+   * With nothing of ours playing (only audio we can't follow, like the welcome greeting, or none), how long both
+   * sides must be quiet before a `say()` goes out. Behind our own reply it doesn't apply: it queues at Twilio. Default
+   * 400 ms.
+   */
   quietMs?: number;
   /** If speech Twilio was sent never starts (a TTS error), stop waiting for it after this long. Default 5000 ms. */
   audioTimeoutMs?: number;
+  /**
+   * After the caller speaks, how long a `say()` waits for their prompt, so the answer to them goes first: their
+   * prompt comes about 600 ms after they stop. Once it has come, the `say()` waits for your `reply()`. Default 1500 ms.
+   */
+  answerWaitMs?: number;
 };
 
 export type SayOptions = {
@@ -293,6 +302,7 @@ export type ConversationRelay = {
  */
 export function conversationRelay(opts: ConversationRelayOptions): ConversationRelay {
   const quietMs = opts.quietMs ?? 400;
+  const answerWaitMs = opts.answerWaitMs ?? 1500;
   const audioTimeoutMs = opts.audioTimeoutMs ?? 5000;
   /**
    * Sentences at Twilio that haven't played: the one playing and the next. The rest waits here. Twilio can't replace
@@ -300,6 +310,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
    * preemptible: a comment queues behind what Twilio has, and holding the rest here keeps that short.
    */
   const AHEAD = 2;
+  /** Slower than Twilio's voices speak (about 70 ms a letter in Spanish), so an estimate never runs ahead of them. */
+  const MS_PER_LETTER = 60;
 
   type Reply = RelayReply & { stop(heard?: string): void; setHeard(heard: string): void; open: boolean };
   /**
@@ -318,12 +330,28 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     onPlay?: (at: number | undefined) => void;
   };
   /** A message sent: its text as Twilio joins it, where each sentence ends, and how far its audio has been reported. */
-  type Msg = { line: Line; text: string; ends: number[]; pos: number; sentAt: number; started: boolean; timer?: ReturnType<typeof setTimeout> };
+  type Msg = {
+    line: Line;
+    text: string;
+    ends: number[];
+    /** When each sentence was sent. */
+    sentAts: number[];
+    pos: number;
+    sentAt: number;
+    started: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+  };
 
   let setup: RelaySetup | undefined;
   let callerSpeaking = false;
   let agentSpeaking = false;
   let quietSince = Date.now();
+  /**
+   * Until when a `say()` not yet sent waits for the answer to the caller: while they speak, `answerWaitMs` after
+   * (their prompt comes then), and once it has, until `reply()` (10 s at most, if the app never answers).
+   */
+  let answerDue = 0;
+  let promptPending = false;
   let current: Reply | undefined;
   let lines: Line[] = [];
   /** Messages whose audio hasn't been seen to finish, oldest first. */
@@ -334,6 +362,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   let segmentsSeen = false;
   /** When the last `tokensPlayed` arrived: about when the segment it reports ended. */
   let lastSegmentAt = 0;
+  /** Where the estimate of a stalled report put the end of the last sentence it let go. */
+  let estimatedEnd = 0;
+  /** The oldest message with audio still to play (Twilio plays it next), and since when it is. */
+  let front: Msg | undefined;
+  let frontSince = 0;
 
   const out = (msg: Record<string, unknown>) => {
     if (closed) return;
@@ -343,15 +376,30 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 
   function sendSentence(l: Line, sentence: string) {
     if (!l.msg) {
-      l.msg = { line: l, text: "", ends: [], pos: 0, sentAt: Date.now(), started: false };
+      l.msg = { line: l, text: "", ends: [], sentAts: [], pos: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
-      if (l.onPlay) l.msg.timer = setTimeout(() => notify(l), audioTimeoutMs);
     }
     // With the space, Twilio's audio splits at the sentence end: "pantalla.Frase dos:" played as one segment.
     const token = sentence + " ";
     l.msg.text += token.normalize("NFC");
     l.msg.ends.push(l.msg.text.trimEnd().length);
+    l.msg.sentAts.push(Date.now());
     out({ type: "text", token, last: false, interruptible: true, preemptible: false });
+    atFront();
+  }
+
+  /**
+   * The message Twilio plays next. A message queued behind ours can wait many seconds, so its `audioTimeoutMs`
+   * counts from when it got to the front, not from when it was sent.
+   */
+  function atFront() {
+    const m = msgs.find((x) => x.ends.some((e) => e > x.pos));
+    if (m !== front) {
+      front = m;
+      frontSince = Date.now();
+      if (m && !m.started && m.line.onPlay && !m.timer) m.timer = setTimeout(() => notify(m.line), audioTimeoutMs);
+    }
+    return m;
   }
 
   /** Calls a line's `onPlay`, once: when its audio starts, or `undefined` if it never does. */
@@ -369,13 +417,34 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 
   /** Sentences sent that haven't finished playing. Speech that never started within `audioTimeoutMs` doesn't count. */
   function unplayed() {
-    const now = Date.now();
-    let n = 0;
-    for (const m of msgs) {
-      if (!m.started && now - m.sentAt > audioTimeoutMs) m.pos = m.text.length;
-      n += m.ends.filter((e) => e > m.pos).length;
+    for (let f = atFront(); f && !f.started && Date.now() - frontSince > audioTimeoutMs; f = atFront()) {
+      f.pos = f.text.length;
     }
+    let n = 0;
+    for (const m of msgs) n += m.ends.filter((e) => e > m.pos).length;
     return n;
+  }
+
+  /**
+   * Reports can stall for seconds and then come batched (7 s on a real call). Rather than let Twilio run out, the
+   * oldest sentence not reported counts as played once it surely has: from its start (the last report, or when it
+   * was sent plus text to speech), `MS_PER_LETTER` a letter and a second more. Early is safe: one more sentence at
+   * Twilio, never a cut.
+   */
+  function stalled() {
+    const m = atFront();
+    if (!m) return;
+    const k = m.ends.findIndex((e) => e > m.pos);
+    const from = Math.max(m.pos, k ? m.ends[k - 1]! : 0);
+    const letters = [...m.text.slice(from, m.ends[k])].filter((c) => WORD.test(c)).length;
+    let at = Math.max(lastSegmentAt, estimatedEnd, m.sentAts[k]! + 400) + letters * MS_PER_LETTER + 1000;
+    // Speech that never starts (a TTS error): unplayed() lets it go after audioTimeoutMs.
+    if (!m.started) at = Math.min(at, frontSince + audioTimeoutMs + 1);
+    timer = setTimeout(() => {
+      if (m.pos < m.ends[k]!) m.pos = m.ends[k]!;
+      estimatedEnd = at; // the next sentence starts no sooner
+      pump();
+    }, at - Date.now());
   }
 
   /** Sends what can go now, in order; sets a timer when only time will tell. */
@@ -388,6 +457,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       if (callerSpeaking) return;
       const waiting = unplayed();
       if (l.held.length) {
+        if (!l.msg && l.said !== undefined && !l.urgent && Date.now() < answerDue) {
+          if (answerDue !== Infinity) timer = setTimeout(pump, answerDue - Date.now());
+          return;
+        }
         if (!l.msg && l.said !== undefined && !l.urgent && !waiting) {
           // Something nobody asked for, with none of ours playing: only after a quiet moment, never over unknown audio.
           if (agentSpeaking) return;
@@ -396,9 +469,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         }
         // Only replies wait their turn: a comment may drop what one hasn't sent, never what a say() hasn't.
         if (l.owner && segmentsSeen && waiting >= AHEAD) {
-          // Wait for a report; and if the audio never starts, for the timeout.
-          const oldest = msgs.find((m) => !m.started);
-          if (oldest) timer = setTimeout(pump, oldest.sentAt + audioTimeoutMs + 1 - Date.now());
+          stalled();
           return;
         }
         sendSentence(l, l.held.shift()!);
@@ -423,7 +494,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
    */
   function played(segment: string) {
     const now = Date.now();
-    const words = [...segment.normalize("NFC").toLowerCase()].filter((c) => WORD.test(c));
+    // One character at a time, as advance() reads our text: "İ" and a final "Σ" lowercase differently in a string.
+    const words = [...segment.normalize("NFC")].filter((c) => WORD.test(c)).map((c) => c.toLowerCase());
     const endsInMark = /[^\p{L}\p{N}\s]\s*$/u.test(segment);
     const at = lastSegmentAt;
     lastSegmentAt = now;
@@ -470,15 +542,22 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           opts.onSetup?.(msg);
           break;
         case "prompt":
-          if (msg.last) opts.onPrompt?.(msg.voicePrompt, msg);
+          if (msg.last) {
+            promptPending = true;
+            answerDue = Date.now() + 10_000;
+            opts.onPrompt?.(msg.voicePrompt, msg);
+          }
           break;
         case "interrupt": {
-          const heard = heardText(msg.utteranceUntilInterrupt ?? "");
-          // Twilio drops everything it had: the message playing is what the caller cut into.
-          const reply = msgs[0] ? msgs[0].line.owner : current;
+          // Twilio drops everything it had. The message the caller cut into is the one the utterance ends in: reports
+          // come late, so the oldest one may have finished playing without our knowing.
+          const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "");
+          const heard = heardText(into?.heard ?? msg.utteranceUntilInterrupt ?? "");
+          const reply = into ? into.msg.line.owner : current;
           const gone = msgs;
           msgs = [];
           agentSpeaking = false;
+          front = undefined;
           // Replies are over. A say() whose audio hadn't started goes again, whole, first, when there's a moment.
           const again: Line[] = [];
           for (const m of gone) {
@@ -507,6 +586,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           const on = msg.value === "on";
           if (msg.name === "clientSpeaking") {
             callerSpeaking = on;
+            answerDue = on ? Infinity : Date.now() + (promptPending ? 10_000 : answerWaitMs);
             if (!on) quiet();
           } else if (msg.name === "agentSpeaking") {
             agentSpeaking = on;
@@ -532,6 +612,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     },
 
     reply() {
+      promptPending = false;
+      answerDue = 0;
       // A reply still being written stops; one that has ended plays out first.
       if (current?.open) current.stop();
       let written = "";
@@ -645,6 +727,44 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 
 const WORD = /[\p{L}\p{N}]/u;
 
+/** Letters and digits of `s`, lowercased one at a time, with the index in `s` where each one is. */
+function lettersOf(s: string) {
+  let text = "";
+  const at: number[] = [];
+  for (let i = 0; i < s.length; ) {
+    const c = String.fromCodePoint(s.codePointAt(i)!);
+    if (WORD.test(c)) {
+      text += c.toLowerCase();
+      at.push(i);
+    }
+    i += c.length;
+  }
+  return { text, at };
+}
+
+/**
+ * Which message an interrupt cut into, and what the caller heard of it: the newest one whose text holds the end
+ * of `utterance` (Twilio's `utteranceUntilInterrupt`, maybe cut mid-word). If it also holds the end of an older
+ * message, that part was heard whole and is left out.
+ */
+function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { msg: M; heard?: string } | undefined {
+  const u = lettersOf(utterance.normalize("NFC"));
+  for (let len = Math.min(12, u.text.length); len >= 4; len--) {
+    const tail = u.text.slice(-len);
+    for (let k = msgs.length - 1; k >= 0; k--) {
+      const m = msgs[k]!;
+      if (!lettersOf(m.text).text.includes(tail)) continue;
+      if (k === 0) return { msg: m };
+      // Where this message starts in the utterance: the longest end of it that this message begins with.
+      const own = lettersOf(m.text).text;
+      let from = 0;
+      while (from < u.text.length && !own.startsWith(u.text.slice(from))) from++;
+      return { msg: m, heard: from > 0 && from < u.text.length ? utterance.normalize("NFC").slice(u.at[from]) : undefined };
+    }
+  }
+  return msgs[0] && { msg: msgs[0] };
+}
+
 /**
  * Follows a played segment's letters and digits (`words`) through a message from where it is. `end`: the position
  * after them (and after the punctuation the segment ended in); `used`: how many it took, all of them unless the
@@ -654,10 +774,12 @@ function advance(m: { text: string; pos: number }, words: string[], endsInMark: 
   const t = m.text;
   let i = m.pos;
   let n = 0;
+  // By code point, as the segment's letters were split.
+  const at = (j: number) => String.fromCodePoint(t.codePointAt(j)!);
   while (n < words.length) {
-    while (i < t.length && !WORD.test(t[i]!)) i++;
-    if (i >= t.length || t[i]!.toLowerCase() !== words[n]) break;
-    i++;
+    while (i < t.length && !WORD.test(at(i))) i += at(i).length;
+    if (i >= t.length || at(i).toLowerCase() !== words[n]) break;
+    i += at(i).length;
     n++;
   }
   const ranOut = !WORD.test(t.slice(i));
