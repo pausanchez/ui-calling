@@ -23,6 +23,9 @@ const ENTRIES = [
   "@ui-calling/adk",
   "@ui-calling/otel",
   "@ui-calling/bedrock",
+  "@ui-calling/twilio",
+  "@ui-calling/twilio/voice",
+  "@ui-calling/twilio/sms",
 ];
 
 const actual: Record<string, string[]> = {};

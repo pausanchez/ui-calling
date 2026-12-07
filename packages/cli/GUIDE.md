@@ -307,6 +307,7 @@ Woken turns send `formatEventsForAgent(events, { woken: true })` as `text`, insi
 **How links reach the user.** `createUiCalling({ deliverLinks })` decides what the model is told:
 - **`"button"` (default):** your code delivers the link (`onLink`, or `link` from `runTool`), and the model never sees the URL. Use it for every channel you render yourself: a WhatsApp CTA, or a button under the reply in your own web chat. It never depends on the model.
 - **`"message"`:** the model gets the URL and is told to put it in its reply. Use it only where you can't attach a button, like MCP clients and SMS. Models sometimes leave the URL out, so in a web chat prefer `"button"`.
+- **`"sms"`:** for a phone call. Your code texts `link.url` to the caller while the agent talks, and the model is told it's on its way and never to read out a URL (see [A phone call](#a-phone-call-twilio-conversationrelay)).
 
 **The return path is the same everywhere.** When events arrive (`onEvent`), give them to the model as data, not instructions:
 
@@ -659,6 +660,20 @@ The same rules hold on Twilio's WhatsApp API; the shapes differ. [The event conc
 - **The sandbox has one webhook per Twilio account.** If another project of yours used it, its replies keep coming until you change "When a message comes in" and save. Twilio's error 11200 in the message log means it couldn't reach your webhook.
 - **Codes for `verify: true`:** Twilio Verify texts the number and checks the code, in a `Verifier` of a few lines (recipe `verify-before-showing`).
 
+## A phone call (Twilio ConversationRelay)
+
+A voice agent opens screens the same way: same surfaces, same adapter for your model, same `runTool`. `@ui-calling/twilio` (no dependencies) adds what a call needs and a chat doesn't. The recipe `voice-agent` has the whole server.
+
+What changes from a chat:
+
+- **The link goes by SMS.** Create the runtime with `deliverLinks: "sms"`. When `runTool` returns a link, `sendSms` from `@ui-calling/twilio/sms` texts `link.url` to the caller while the agent keeps talking; the model only knows it's on its way.
+- **The subject is the caller's number.** `callSubject(setup)` from `@ui-calling/twilio/voice` gives `tel:+34…`, the same as `phoneSubject` for an SMS, so a call and a later text are the same person. With a withheld number it falls back to the call (`call:CA…`), and there's nowhere to text the link: let the agent offer another way.
+- **Only one side speaks at a time.** A chat can show an event the moment it arrives; a call can't talk over the caller or over itself. `conversationRelay()` keeps track of who is speaking. `reply()` streams the answer to the caller sentence by sentence (they hear the first while the model writes the rest). `say(text)` is for what nobody asked, like a screen event: it waits until both sides have been quiet for a moment, so a tap never cuts anyone off.
+- **The history keeps what was heard, not what was written.** When the caller cuts in, the reply stops and `reply.heard` is the part they heard, ending in " —". Store that as the agent's turn: otherwise the model believes it said things the caller never heard.
+- **Reply in one or two short sentences.** Lists, links and markdown mean nothing read aloud; say amounts and dates in words. Put this in the prompt.
+- **Latency is the product.** The caller hears silence until the first sentence is ready: pick a fast model, keep thinking off or low, and stream. Under 1.5 s from the end of their words to the agent's voice feels like a conversation.
+- **Check the signature on the webhook and on the WebSocket.** `validateTwilioSignature(authToken, url, params, header)` from `@ui-calling/twilio`, with the public URL Twilio called (behind a tunnel, not the one your server sees). The WebSocket ConversationRelay opens carries the header too: validate its `wss://` URL with no params, and close the socket if it fails.
+
 ## Errors
 
 When something behind the screen fails, the agent hears about it as an `error` event. It never claims an action happened, and it can pick up the conversation from there.
@@ -954,7 +969,7 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `wakeOnError` | `true` | Wake the agent on the first error of each kind in a session; errors reported by the screen wake once per session. Refused actions (`refused: true`) never wake it: the screen explains them |
 | `timeZone` | `"UTC"` | The business's zone: the tool result's `expires_at` and `moment.time()` in `summarize` are written in it, with the zone's name |
 | `describeError` | generic `unexpected` | Turns unexpected errors into `{ code, message, retryable }` for the agent; by default the real error is only logged. `SurfaceError`s pass as they are |
-| `deliverLinks` | `"button"` | `"button"`: the model never sees the URL. `"message"`: the model writes it in its reply |
+| `deliverLinks` | `"button"` | `"button"`: the model never sees the URL. `"message"`: the model writes it in its reply. `"sms"`: on a call, your code texts it and the model says it's on its way |
 | `maxEventsPerSession` | `500` | Events one link may record; after that the screen gets 429 |
 | `eventKeyStaleMs` | `120000` | How long an action's key may stay claimed without finishing (the instance died, the store failed after the handler) before a retry runs the handler again. Longer than your slowest handler |
 | `maxWakesPerMinute` | `6` | `wake: true` events one link may send per minute before they're recorded quietly, so a script holding a link can't run up agent turns |

@@ -17,6 +17,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 | `packages/react` | `SurfaceProvider`, `useSurface`, error boundary, lifecycle tracking |
 | `packages/anthropic`, `ai-sdk`, `openai`, `bedrock`, `adk`, `mcp` | Adapters: surfaces as tools for each SDK, all thin wrappers over `ui.runTool()`; tested in `scripts/test-adapters.ts` |
 | `packages/otel` | `otelTrace()`: `onTrace` and `traceContext` as OpenTelemetry spans in the agent turn's trace, on `@opentelemetry/api` only; tested in `scripts/test-otel.ts` on an in-memory exporter |
+| `packages/twilio` | `@ui-calling/twilio`: a voice agent on Twilio ConversationRelay opens screens like a chat does. `/voice` (turn-taking, what the caller heard, TwiML, `startCall`), `/sms` (the link), root (webhook signatures, `phoneSubject`). No dependencies; tested in `scripts/test-twilio.ts` on a simulated relay |
 | `packages/sqlite` | `sqliteStore()`: the persistent `UiStore` on `node:sqlite`; contract and restart tests in `scripts/test-store.ts` |
 | `packages/postgres` | `postgresStore(client)`: the `UiStore` on Postgres, for several instances; no dependencies. Tested in `scripts/test-store.ts` on PGlite (Postgres in WebAssembly, a dev dependency), so `npm test` needs no server |
 | `scripts/test-guarantees.ts` | What the runtime promises when things fail (retried events, crashes mid-action, storage failing after a handler, stale links and drafts), on every store. A change to `emit`, the store interface or the event route keeps these passing |
@@ -45,7 +46,7 @@ Without an API key the demo runs a scripted agent, which is enough to test the s
 - To try a change in a real app, create the app first (`create-next-app` refuses a non-empty folder), then pack the packages and install the tarballs into it:
 
   ```bash
-  npm pack -w packages/core -w packages/server -w packages/react -w packages/sqlite -w packages/postgres -w packages/cli -w packages/anthropic -w packages/ai-sdk -w packages/openai -w packages/mcp -w packages/adk -w packages/bedrock -w packages/otel --pack-destination /tmp/ui-calling
+  npm pack -w packages/core -w packages/server -w packages/react -w packages/sqlite -w packages/postgres -w packages/cli -w packages/anthropic -w packages/ai-sdk -w packages/openai -w packages/mcp -w packages/adk -w packages/bedrock -w packages/otel -w packages/twilio --pack-destination /tmp/ui-calling
   cd my-app && npm install /tmp/ui-calling/*.tgz
   ```
 - After changing the `init` templates, verify them in a real app, not only with the typecheck. Vite too: `npm create vite@latest -- --template react-ts`, add Tailwind, then `init` patches its `vite.config`, `src/main.tsx` and `tsconfig.json`, which only works while they keep create-vite's shape. React Router too: `npx create-react-router@latest`, then `init` writes two routes and patches `app/routes.ts`; check `react-router build`, which refuses server modules that reach the browser bundle. TypeScript accepted a page that Next.js 16 refused to prerender. Use `create-next-app`, install the packed tarballs, run `init`, `new` (both templates) and `next build`, then open a screen in `next dev` with `npx ui-calling link`: a build can pass while the dev server never renders the page.

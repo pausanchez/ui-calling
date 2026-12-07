@@ -19,5 +19,6 @@ Print one with `npx ui-calling guide <recipe>`. They build on:
 | [`third-party-failures`](third-party-failures.md) | A system behind the screen can fail, and both the user and the agent should know |
 | [`trace-an-interaction`](trace-an-interaction.md) | You need to follow one user's taps to what the agent read, or find where a screen fails |
 | [`follow-up-abandoned`](follow-up-abandoned.md) | It matters that the user finishes, and the agent should nudge once if they stop |
+| [`voice-agent`](voice-agent.md) | Your agent answers the phone and some things are easier on a screen: the link goes by SMS while it talks |
 
-Each recipe's code is complete enough to follow on its own. The "In the ui-calling repo" links at the end point to the demo, where each one runs and is tested; they're not in the package.
+Each recipe's code is complete enough to follow on its own. The "In the ui-calling repo" links at the end point to the demo (or, for `voice-agent`, the simulated call), where each one runs and is tested; they're not in the package.

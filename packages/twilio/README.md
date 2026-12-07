@@ -1,0 +1,47 @@
+# @ui-calling/twilio
+
+A voice agent on Twilio opens ui-calling screens the way a chat agent does. The caller gets the link by SMS while the agent keeps talking. What they do on the screen comes back to the agent, and the agent says it out loud, once nobody is talking.
+
+No dependencies: the Twilio REST calls are plain `fetch`.
+
+## When to use it
+
+- Your agent answers the phone with [ConversationRelay](https://www.twilio.com/docs/voice/conversationrelay), and some things are easier on a screen: attaching an invoice, choosing a slot, checking an address.
+- You want the call to follow what happens on that screen without making the caller read anything out.
+
+Your model adapter stays the same: `@ui-calling/anthropic`, `/openai`, `/ai-sdk` or any other.
+
+## Use it
+
+```bash
+npm install @ui-calling/twilio
+```
+
+| Entry | What |
+|---|---|
+| `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted once nobody is talking; after an interrupt, `heard` is what the caller actually heard. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
+| `@ui-calling/twilio/sms` | `sendSms()`: the screen's link, to the caller's phone |
+| `@ui-calling/twilio` | `validateTwilioSignature()` for webhooks and the WebSocket, `phoneSubject()`, `TwilioError`, and the `TwilioCredentials` type (API key or Auth Token) |
+
+```ts
+const ui = createUiCalling({ surfaces, baseUrl, store, deliverLinks: "sms" });
+
+wss.on("connection", (ws) => {
+  const relay = conversationRelay({
+    send: (json) => ws.send(json),
+    onPrompt: async (text) => {
+      const reply = relay.reply();
+      for await (const delta of yourModel(text)) reply.write(delta);
+      reply.end();
+    },
+  });
+  ws.on("message", (data) => relay.receive(String(data)));
+  ws.on("close", () => relay.close());
+});
+```
+
+The whole server, with tool calls, the SMS and screen events: `npx ui-calling guide voice-agent`. What changes from a chat: the "A phone call" section of `npx ui-calling guide`.
+
+## License
+
+MIT
