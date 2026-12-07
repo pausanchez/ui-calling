@@ -556,19 +556,26 @@ defineSurface({
 
 ### Screens the agent changes while they're open
 
-Set `live: true` and the agent can change what an open screen shows: on a call, it writes down the case while the caller talks, and the caller watches it fill in. Recipe: `npx ui-calling guide live-screen`.
+List in `live` the fields of `data` the agent owns, and it can change them while the screen is open: on a call, it writes down the case while the caller talks, and the caller watches it fill in. Recipe: `npx ui-calling guide live-screen`.
 
 ```ts
-defineSurface({ /* ... */ data: z.object({ invoice: z.string().nullable(), amount: z.number().nullable() }), live: true });
+defineSurface({
+  /* ... */
+  data: z.object({ invoice: z.string().nullable(), amount: z.number().nullable(), confirmed: z.boolean() }),
+  live: ["invoice", "amount"], // the agent's; `confirmed` is the user's
+});
 
-await ui.update(caseScreen, link.sessionId, { invoice: "F-2231", amount: 89.9 }); // → { revision: 1 }
+// The agent's tool: its schema is the live fields, all optional.
+const noteCase = { name: "note_case", description: "…", input_schema: z.toJSONSchema(liveInput(caseScreen)) };
+await ui.update(caseScreen, { conversationId: who.conversationId }, { invoice: "F-2231", amount: 89.9 }); // → { revision: 1 }
 ```
 
-- **Typed by the contract.** `ui.update(contract, sessionId, fields)` takes some of `data`'s top-level fields: an unknown field, a wrong type or a surface without `live: true` fails at typecheck, and the Zod schema checks it again at runtime (`invalid_payload`). `data` must be a `z.object`.
+- **Typed by the contract.** `ui.update(contract, link, fields)` takes only the `live` fields: another field, a wrong type or a surface without `live` fails at typecheck, and the Zod schema checks it again at runtime (`invalid_payload`), since the model's input is only JSON. A name in `live` that `data` doesn't have doesn't compile. `data` must be a `z.object`.
+- **Which screen.** `link` is the `sessionId` from `runTool`'s `link`, or `{ conversationId }` for that conversation's newest link to the surface: nothing to keep between the tool calls, so it works when they land on different instances.
 - **Stored with the session,** in every store: a screen opened after the update, reloaded, or opened on another instance shows the latest. Fields you leave out stay as they were.
-- **The agent's fields win** over what `resolve` and handlers return, until it sets them again. Update only fields the agent owns; what the user edits belongs in your state, saved by events.
+- **The agent's fields go over** what `resolve` and handlers return, and over what `summarize` gets, so what the agent reads is what the user sees. They stay until the agent sets them again or releases them: `ui.update(contract, link, {}, { release: ["amount"] })`, or `ctx.release("amount")` in a handler when the user corrects it (save their value in your state; `resolve` returns it again). Only `live` fields can be set, so a user's action like a confirmation can't be hidden by them.
 - **The screen needs nothing new.** `SurfaceProvider` keeps one request open while a live screen is visible (`GET /sessions/:token/live`, long polling), so `useSurface().data` changes within a moment. It works through tunnels and on serverless; see the recipe for why not SSE.
-- **It refuses** `completed` and `expired` links and unknown sessions (`not_found`): tell the model, so it doesn't say the screen shows something it doesn't. An update counts as activity for `abandonAfterMs`.
+- **It refuses** `completed` and `expired` links and unknown ones (`not_found`): tell the model, so it doesn't say the screen shows something it doesn't. An update counts as activity for `abandonAfterMs`.
 
 ## WhatsApp: who is the `subject`?
 
@@ -820,7 +827,7 @@ createUiCalling({ store: sqliteStore(), ... })   // from @ui-calling/sqlite: .ui
 
   `sqliteStore()` does the same in its `ui_turns` table, so processes sharing one file (a cluster on one machine) keep turns apart too.
 - **Status moves on several instances:** implement `updateSessionIf(id, status, patch)` as one conditional write that returns whether it changed a row (`UPDATE ui_sessions SET … WHERE id = $1 AND status = $2`). Without it, two tabs or instances can both record the first `opened`, or both mark a screen `abandoned` and wake the agent twice. Add `countEvents` so each event doesn't read the session's whole history to check its limits.
-- **Live screens on several instances:** implement `mergeLive(id, patch, at)` as one atomic write that merges `patch` into the session's `live.data`, adds one to `live.revision` and returns the new `live`, so two updates at once both land. Without it, the runtime reads then writes, one update at a time per instance. `postgresStore` has the SQL; `mergeLive()` from `@ui-calling/core` builds the value.
+- **Live screens on several instances:** implement `mergeLive(id, patch, at, release?)` as one atomic write that merges `patch` into the session's `live.data`, removes the `release` keys, adds one to `live.revision` and returns the new `live`, so two updates at once both land. Without it, the runtime reads then writes, one update at a time per instance only. Your `updateSession` must be atomic too (a read and a write in one transaction), or a status move can write back an older `live`. Add `latestSession(conversationId, surface)` so `ui.update(contract, { conversationId })` doesn't list the conversation's sessions. `postgresStore` has the SQL; `mergeLive()` from `@ui-calling/core` builds the value.
 - **Safe retries:** implement `claimEventKey(sessionId, key, staleMs)`, `finishEventKey(sessionId, key, eventId)` and `releaseEventKey(sessionId, key)`, on a table keyed by `(session_id, key)`. The claim is one atomic upsert that succeeds when the key is new, or unfinished and older than `staleMs`; `releaseEventKey` deletes only unfinished keys, and `forget` deletes a session's keys with it. `postgresStore` has the SQL.
 - **SQLite is one machine.** Instances on different machines don't share its file, so `ui.turn`, the first open and abandon are only kept apart by a store they all reach: `postgresStore()`, or your own.
 
@@ -860,7 +867,7 @@ On Vercel, Netlify or Lambda nothing stays up between requests, and two requests
   select cron.schedule('ui-calling-sweep', '* * * * *',
     $$select net.http_get(url := 'https://your.app/api/cron/sweep', headers := jsonb_build_object('Authorization', 'Bearer <CRON_SECRET>'))$$);
   ```
-- **Live screens hold a request open.** A visible `live: true` screen waits on `GET /sessions/:token/live` for up to `liveWaitMs` (an option of `uiCallingRoutes`/`uiCallingHandler`, default 25 s), and asks again. Any instance answers it, since it reads the store. Keep `liveWaitMs` under your platform's time limit; `0` makes it poll every few seconds instead.
+- **Live screens hold a request open.** A visible live screen waits on `GET /sessions/:token/live` for up to `liveWaitMs` (an option of `uiCallingRoutes`/`uiCallingHandler`, default 25 s, at most 55 s), and asks again. Any instance answers it: an update on the same instance answers at once, one from another instance is found by reading the session from the store once a second. So each screen waiting costs one store read per second (1,000 screens open at once, about 1,000 reads a second, by primary key), plus function time on serverless. Keep `liveWaitMs` under your platform's time limit; `0` makes it poll every 3 s instead. If the host cuts requests sooner anyway, `SurfaceProvider` notices (a request that failed after waiting 5 s or more), asks for shorter waits (`?wait=`) and warns once in the console with the value to set.
 - **Say something when a turn fails.** A model or tool error on a serverless turn leaves the user on read. Catch it and send "Sorry, I'm having trouble right now, try again in a minute"; the message stays in the transcript for the next turn.
 - **Try it without a phone.** Post a webhook signed with your provider's secret, exactly as it would, and log sends instead of making them (a dry-run flag): the whole loop runs on your machine.
 
@@ -955,9 +962,9 @@ The contract a product builds on is frozen for the `0.1` previews. Until `1.0`, 
 
 | Frozen | What it covers |
 |---|---|
-| `defineSurface`, `event` | Names, `input`, `data`, `events`, `files`, `verify`, `ttlSeconds`, `abandonAfterMs`, `bindToDevice`, `live`, `cta`, `describe`, `wake`, `redact`, `reasons` |
-| `implement` | `resolve(input, ctx)`, `summarize(data, moment)`, `on` handlers, and `ctx`: `subject`, `input`, `conversationId`, `locale`, `session`, `files`, `resolve`, `unchanged`, `reportError`, `eventKey` |
-| `createUiCalling` | Its options and methods: `tools`, `runTool`, `call`, `emit`, `open`, `update`, `live`, `events`, `turn`, `onEvent`, `onSilentWake`, `sweep`, `forget` |
+| `defineSurface`, `event` | Names, `input`, `data`, `events`, `files`, `verify`, `ttlSeconds`, `abandonAfterMs`, `bindToDevice`, `live`, `cta`, `describe`, `wake`, `redact`, `reasons`; `liveInput`, `LiveField`, `SurfaceUpdate` |
+| `implement` | `resolve(input, ctx)`, `summarize(data, moment)`, `on` handlers, and `ctx`: `subject`, `input`, `conversationId`, `locale`, `session`, `files`, `resolve`, `unchanged`, `reportError`, `eventKey`, `release` |
+| `createUiCalling` | Its options and methods: `tools`, `runTool`, `call`, `emit`, `open`, `update`, `events`, `turn`, `onEvent`, `onSilentWake`, `sweep`, `forget` (`waitForUpdate`, what the `/live` route calls, is the screen's transport: it may change) |
 | `useSurface`, `SurfaceProvider`, `useSurfaceSteps` | Their props and what they return |
 | HTTP routes | The paths, bodies, status codes and `error` codes in this reference |
 | What the agent reads | Event types and `kind`s, `formatEventsForAgent`'s `<ui_events>` block, tool results (`link_ready`, `error`) |
@@ -1005,8 +1012,8 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `ui.isUiTool(name)` | Whether a tool name belongs to ui-calling |
 | `ui.runTool(name, input, who, filter?)` | `{ ok: true, content, link, summary }`, `{ ok: true, silent: true, content, reason }` for `stay_silent`, or `{ ok: false, content, error }`; never throws for bad input. With `filter`, a surface it excludes is refused, even if the model calls it by name |
 | `ui.call(name, input, who)` | `{ url, sessionId, surface, locale, ctaLabel, expiresAt, summary? }` (`summary` is missing when `summarize` failed); throws on bad input |
-| `ui.update(contract, sessionId, fields)` | For `live: true` surfaces: sets some of the screen's data fields, typed by the contract, over what `resolve` returns; stored, and shown on the open screen within a moment. `{ revision }`, how many updates the screen has had. Throws `invalid_payload`, `not_found`, `expired` or `completed` |
-| `ui.live(token, after, { waitMs?, signal? })` | What a live screen calls (`GET /sessions/:token/live`): `{ revision, data }` (every field set so far) once there's a revision other than `after`, or `{ revision }` after `waitMs` with nothing new |
+| `ui.update(contract, link, fields, { release? })` | For surfaces with `live` fields: sets some of them (typed by the contract) over what `resolve` and handlers return, or hands them back (`release`); stored, and shown on the open screen within a moment. `link` is a `sessionId` or `{ conversationId }` (that conversation's newest link to the surface). `{ revision }`, how many updates the screen has had. Throws `invalid_payload`, `not_found`, `expired` or `completed` |
+| `ui.waitForUpdate(token, after, { waitMs?, signal? })` | What a live screen's request calls (`GET /sessions/:token/live`): `{ revision, data }` (every field set so far) once there's a revision other than `after`, or `{ revision }` after `waitMs` (at most 55 s) with nothing new, or when `signal` aborts. Not frozen |
 | `ui.events(conversationId, { after?, limit? })` | The conversation's events, oldest first; with `after` (an event ID), only newer ones. Throws `UnknownEventError` for an unknown `after` |
 | `ui.onEvent(handler)` | Get every event from code that imports `ui` (your agent module), like the `onEvent` option. Returns an unsubscribe function |
 | `ui.turn(conversationId, fn, { ttlMs?, waitMs? })` | What `fn` returns, after running it as the conversation's only agent turn, here and on instances sharing the store. Throws `TurnBusyError` after waiting `waitMs` (default 5 min) |
@@ -1025,10 +1032,11 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 
 | API | Fields |
 |---|---|
-| `defineSurface({ … })` | `name`, `description`, `input` (Zod object), `data` (Zod), `events`, `cta?` (label per language), `ttlSeconds?`, `bindToDevice?` (only the first device that opens the link can use it), `verify?` (a PIN or code before any data loads), `files?` (slots: `{ accept, maxBytes, maxFiles? }`), `secret?` (data fields kept from the agent), `abandonAfterMs?` (this surface's wait, or `false`), `live?` (`ui.update` can change it while it's open; needs an object `data`) |
+| `defineSurface({ … })` | `name`, `description`, `input` (Zod object), `data` (Zod), `events`, `cta?` (label per language), `ttlSeconds?`, `bindToDevice?` (only the first device that opens the link can use it), `verify?` (a PIN or code before any data loads), `files?` (slots: `{ accept, maxBytes, maxFiles? }`), `secret?` (data fields kept from the agent), `abandonAfterMs?` (this surface's wait, or `false`), `live?` (the `data` fields the agent owns: `ui.update` changes them while the screen is open; needs an object `data`) |
+| `liveInput(contract)` | The Zod schema of what `ui.update` takes for a contract (its `live` fields, all optional, nothing else): `z.toJSONSchema(liveInput(contract))` is the agent tool's `input_schema`. `SurfaceUpdate<typeof contract>` is its type |
 | `event(payload, { … })` | `describe(payload) => string`, `wake?` (default `false`), `redact?` (payload keys hidden from the log and the agent), `includePayload?` (default `true`; `false` leaves the JSON out of what the agent reads when `describe` already says it), `reasons?` (the `SurfaceError` codes its handler may throw; `SurfaceReason<typeof contract>` is their union, for the screen's messages; an unlisted code logs a warning) |
 | `implement(surface, { … })` | `resolve(input, ctx) => Promise<data>`, `summarize(data, moment) => string` (`moment.after` is the event it follows, if any; `moment.time(date)` writes a time in `timeZone`), `on?: { [event]: (payload, ctx) => Promise<data \| ctx.unchanged() \| void> }`. `resolve` and handlers must be `async` (or return a Promise) |
-| `ctx` | `{ subject, input, conversationId, locale, session, files(ids?), resolve(), unchanged(data?), reportError(err, context?), eventKey? }`; `reportError` records a failure of part of the screen for the agent (waking it once per code) without failing the load; `eventKey` (in handlers) is the key the screen sent with this action, the same on every retry: pass it to APIs that take an idempotency key; `input` is what the agent passed, typed by the contract; `files()` lists this link's uploads; `files(ids)` also accepts this user's uploads from earlier links to the same surface; `resolve()` runs `resolve` again with the link's input, for a handler to return; `unchanged(data?)` says the event changed nothing (not recorded, no wake) |
+| `ctx` | `{ subject, input, conversationId, locale, session, files(ids?), resolve(), unchanged(data?), reportError(err, context?), eventKey? }`; `reportError` records a failure of part of the screen for the agent (waking it once per code) without failing the load; `eventKey` (in handlers) is the key the screen sent with this action, the same on every retry: pass it to APIs that take an idempotency key; `input` is what the agent passed, typed by the contract; `files()` lists this link's uploads; `files(ids)` also accepts this user's uploads from earlier links to the same surface; `resolve()` runs `resolve` again with the link's input, for a handler to return; `unchanged(data?)` says the event changed nothing (not recorded, no wake); `release(...fields)` (in handlers, on `live` surfaces) hands those fields back from the agent, so `resolve`'s value shows again: call it when the user corrects one |
 | `new SurfaceError(code, message, { retryable?, refused? })` | An expected failure; `code` and `message` reach the agent, `code` reaches the screen as `reason`. `refused: true` for a business refusal (422, doesn't wake the agent) rather than an outage (502) |
 
 ### `UiEvent`
@@ -1079,8 +1087,8 @@ What `@ui-calling/server` serves under your mount point, whichever handler you u
 | Request | Success |
 |---|---|
 | `GET /sessions/:token` | `200 { surface, locale, data, expiresAt, live? }`; `live` (`{ revision, data }`: what `ui.update` set so far) only for `live` surfaces |
-| `GET /sessions/:token/live?after=<revision>` | For `live` surfaces. `200 { revision, data }` as soon as the revision isn't `after` (`data`: every field set so far, to apply over the screen's); `200 { revision }` after `liveWaitMs` (default 25 s) with nothing new. Ask again at once |
-| `POST /sessions/:token/events` with `{ type, payload, key? }` | `200 { event: { id, type }, data }`; `data` is fresh when the handler returned it, and `event` is `null` when it returned `ctx.unchanged()`. `key` (8–64 letters, digits, `-`, `_`) makes retries safe: send the same one when you retry an action, and an action that already ran answers `repeat: true` with its first event and current data, without running again. `type` is a contract event, or a lifecycle event the screen reports: `opened`, `left`, or `completed` (what `complete()` sends; it closes the link), all without a payload |
+| `GET /sessions/:token/live?after=<revision>&wait=<ms>` | For `live` surfaces. `200 { revision, data }` as soon as the revision isn't `after` (`data`: every field the agent set so far, to apply over the screen's; a field missing from it was released, so reload); `200 { revision }` after `liveWaitMs` (default 25 s), or the shorter `wait`, with nothing new. Ask again at once. A surface without `live` answers `200 { revision: 0 }` at once. `400 invalid_payload` for an `after` or `wait` that isn't a whole number ≥ 0; `403 verification_required` before the PIN; `403 other_device`; `404 not_found`; `410 expired`/`completed`, also when that happens during the wait |
+| `POST /sessions/:token/events` with `{ type, payload, key? }` | `200 { event: { id, type }, data, live? }`; `live` (`{ revision, data }`) on `live` surfaces: the agent's fields `data` was made with, so the screen keeps the newest it has; `data` is fresh when the handler returned it, and `event` is `null` when it returned `ctx.unchanged()`. `key` (8–64 letters, digits, `-`, `_`) makes retries safe: send the same one when you retry an action, and an action that already ran answers `repeat: true` with its first event and current data, without running again. `type` is a contract event, or a lifecycle event the screen reports: `opened`, `left`, or `completed` (what `complete()` sends; it closes the link), all without a payload |
 | `POST /sessions/:token/files/:slot`, multipart with a `file` field | `200 { file: { id, slot, name, type, size } }` |
 | `GET /sessions/:token/files/:id` | The file's bytes, with its type, `nosniff` and a sandboxing CSP |
 | `DELETE /sessions/:token/files/:id` | `200 { ok: true }` |

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { acceptsType, type AnySurface, type FileSlot, type LiveSurface, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
+import { acceptsType, isZodObject, liveInput, type AnySurface, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { MemoryStore, TurnBusyError, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
@@ -61,6 +61,11 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
    * there, reading `summarize`.
    */
   reportError: (err: unknown, attempted?: string) => Promise<void>;
+  /**
+   * For `live` surfaces: hand fields the agent set (`ui.update`) back to `resolve` and the handlers, e.g. in the handler
+   * that saves the user's own correction of one. The open screen shows the change like an update. No-op otherwise.
+   */
+  release: (...fields: LiveField<S>[]) => Promise<void>;
 };
 
 /** A screen's idempotency key: what `crypto.randomUUID()` makes, or anything of the same kind. */
@@ -421,9 +426,12 @@ export function createUiCalling(opts: UiCallingOptions) {
     throw new Error("A surface sets `verify: true`, but createUiCalling has no `verifier`: pass one, e.g. sqliteIdentity(store).pinVerifier()");
   }
   for (const i of opts.surfaces) {
-    if (i.surface.live && !(i.surface.data instanceof z.ZodObject)) {
-      throw new Error(`${i.surface.name} sets \`live: true\`, so ui.update can set fields of its data: its \`data\` must be a z.object(...)`);
-    }
+    const fields = i.surface.live;
+    if (fields === undefined) continue;
+    if (!Array.isArray(fields) || !fields.length) throw new Error(`${i.surface.name}: \`live\` lists the data fields the agent may set, e.g. ["invoice", "amount"]`);
+    if (!isZodObject(i.surface.data)) throw new Error(`${i.surface.name} has \`live\` fields, so its \`data\` must be a z.object(...)`);
+    const unknown = fields.filter((f) => !Object.hasOwn(i.surface.data.shape, f));
+    if (unknown.length) throw new Error(`${i.surface.name}: \`live\` names ${unknown.join(", ")}, which its data doesn't have`);
   }
   if (slots.length && !(store.putFile && store.getFile && store.listFiles && store.deleteFile)) {
     throw new Error("A surface declares `files`, but the store can't keep files: use sqliteStore(), MemoryStore, or add putFile/getFile/listFiles/deleteFile to yours");
@@ -443,17 +451,45 @@ export function createUiCalling(opts: UiCallingOptions) {
     return session;
   }
 
-  /**
-   * `data` as the screen shows it: for `live` surfaces, with what `ui.update` set over it. Pass `live` when the
-   * session was just read; otherwise it's read again, so an update made while a handler ran isn't lost.
-   */
-  async function shown<T>(session: UiSession, data: T, live?: LiveState | null): Promise<T> {
-    if (!impls.get(session.surface)?.surface.live || !data || typeof data !== "object") return data;
-    const latest = live === undefined ? (await store.getSession(session.id))?.live : live;
-    return latest ? ({ ...data, ...latest.data } as T) : data;
+  const liveFields = (surface: string) => impls.get(surface)?.surface.live;
+  /** What the agent set on a session, read again: an update made while a handler ran must not be lost. */
+  async function freshLive(session: UiSession): Promise<LiveState | undefined> {
+    return liveFields(session.surface) ? ((await store.getSession(session.id))?.live ?? { revision: 0, data: {}, at: session.createdAt }) : undefined;
+  }
+  /** `data` as the screen shows it: the agent's fields (`ui.update`) over it, only those the contract still lists. */
+  function shown<T>(session: UiSession, data: T, live: LiveState | undefined): T {
+    const fields = liveFields(session.surface);
+    if (!fields || !live || !data || typeof data !== "object") return data;
+    return { ...data, ...Object.fromEntries(Object.entries(live.data).filter(([k]) => fields.includes(k))) } as T;
+  }
+  /** The live state the screen gets with data, so it never takes an older one over a newer one. */
+  const liveForScreen = (live: LiveState | undefined) => (live ? { revision: live.revision, data: live.data } : undefined);
+
+  /** Merge `fields` into a session's live state, drop `release`, one revision up, and wake screens waiting here. */
+  async function writeLive(session: UiSession, fields: Record<string, unknown>, release: string[]) {
+    const at = new Date().toISOString();
+    const live = store.mergeLive
+      ? await store.mergeLive(session.id, fields, at, release)
+      : await (() => {
+          const write = (liveWrites.get(session.id) ?? Promise.resolve()).then(async () => {
+            const current = await store.getSession(session.id);
+            if (!current) return undefined;
+            const next = mergeLive(current.live, fields, at, release);
+            await store.updateSession(session.id, { live: next });
+            return next;
+          });
+          const tail = write.catch(() => {});
+          liveWrites.set(session.id, tail);
+          void tail.then(() => liveWrites.get(session.id) === tail && liveWrites.delete(session.id));
+          return write;
+        })();
+    if (!live) throw new UiCallingError("not_found", "Unknown session");
+    for (const wake of liveWaiters.get(session.id) ?? []) wake();
+    trace(session, { step: "screen.updated", revision: live.revision });
+    return live;
   }
 
-  // ui.live: requests waiting for a session's next update on this instance, woken at once by ui.update here.
+  // ui.waitForUpdate: requests waiting for a session's next update on this instance, woken at once by ui.update here.
   // Updates made on another instance are found by reading the store again (LIVE_CHECK_MS).
   const liveWaiters = new Map<string, Set<() => void>>();
   // ui.update without store.mergeLive: one read-then-write at a time per session, so two updates both land.
@@ -490,6 +526,11 @@ export function createUiCalling(opts: UiCallingOptions) {
       },
       resolve: () => impls.get(session.surface)!.resolve(session.input as never, ctx),
       unchanged: (data) => ({ [UNCHANGED]: true, data }) as Unchanged,
+      release: async (...fields) => {
+        const own = liveFields(session.surface) ?? [];
+        const names = (fields as string[]).filter((f) => own.includes(f));
+        if (stored && names.length) await writeLive(session, {}, names);
+      },
       reportError: async (err, attempted) => {
         if (!stored) return;
         const info = toErrorInfo(err);
@@ -822,7 +863,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       // A load failure was already recorded by open(); here it only means no snapshot.
       const state =
         t === "opened"
-          ? await impl.resolve(session.input as never, ctxOf(session)).then(async (d) => safeSummary(impl, await shown(session, d, session.live ?? null), { time }), () => undefined)
+          ? await impl.resolve(session.input as never, ctxOf(session)).then((d) => safeSummary(impl, shown(session, d, session.live), { time }), () => undefined)
           : undefined;
       const event = await record(session, {
         type: t,
@@ -854,7 +895,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (claim.status === "done") {
         const event = claim.eventId ? (await store.listEvents({ sessionId: session.id })).find((e) => e.id === claim.eventId) : undefined;
         trace(session, { step: "event.repeat", type, key: keyed, ...(event ? { eventId: event.id } : {}) });
-        return { event, data: await ctxOf(session).resolve().then((d) => shown(session, d)).catch(() => undefined), repeat: true as const };
+        const data = await ctxOf(session).resolve().catch(() => undefined);
+        const live = await freshLive(session);
+        return { event, data: shown(session, data, live), live: liveForScreen(live), repeat: true as const };
       }
     }
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
@@ -886,10 +929,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     // The handler said nothing happened (a repeat): no event, no wake, just the screen's current data.
     if (isUnchanged(data)) {
       if (keyed) await store.finishEventKey!(session.id, keyed, undefined);
-      return { event: undefined, data: await shown(session, data.data ?? (await ctxOf(session).resolve().catch(() => undefined))) };
+      const raw = data.data ?? (await ctxOf(session).resolve().catch(() => undefined));
+      const live = await freshLive(session);
+      return { event: undefined, data: shown(session, raw, live), live: liveForScreen(live) };
     }
     // What the screen will show: the handler's data, with what the agent set (ui.update) still over it.
-    const screen = data ? await shown(session, data) : undefined;
+    const live = await freshLive(session);
+    const screen = data ? shown(session, data, live) : undefined;
     // If recording fails from here on, the request fails and the key stays claimed: the screen never shows a
     // success the agent can't see, and a retry after `eventKeyStaleMs` runs the handler again with the same key.
     const event = await record(session, {
@@ -904,10 +950,12 @@ export function createUiCalling(opts: UiCallingOptions) {
     });
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     if (keyed) await store.finishEventKey!(session.id, keyed, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
-    return { event, data: screen };
+    return { event, data: screen, live: liveForScreen(live) };
   }
 
   const api = {
+    /** For tests: the requests waiting for an update on this instance, by session. Not part of the API. */
+    [Symbol.for("ui-calling.liveWaiters")]: liveWaiters,
     store,
     /** The zone times are written in for the agent (`createUiCalling`'s `timeZone`, default UTC). */
     timeZone: opts.timeZone ?? "UTC",
@@ -1062,66 +1110,70 @@ export function createUiCalling(opts: UiCallingOptions) {
           session,
         );
       }
-      // Live screens get what the agent set so far, and where to wait from for the next change (ui.live).
-      const live = impl.surface.live ? { revision: session.live?.revision ?? 0, data: session.live?.data ?? {} } : undefined;
-      data = await shown(session, data, session.live ?? null);
-      return { surface: session.surface, locale: session.locale, data, expiresAt: session.expiresAt, live };
+      // Live screens get what the agent set so far, and where to wait from for the next change (waitForUpdate).
+      const live = impl.surface.live ? (session.live ?? { revision: 0, data: {}, at: session.createdAt }) : undefined;
+      data = shown(session, data, live);
+      return { surface: session.surface, locale: session.locale, data, expiresAt: session.expiresAt, live: liveForScreen(live) };
     },
 
     /**
-     * Change what a `live` surface's open screen shows: set some of its data's top-level fields, typed and checked by
-     * the contract (`invalid_payload` otherwise). Each field you send replaces the one shown, over what `resolve`
-     * returns, until you send it again; fields you leave out stay as they are. Stored with the session, so a screen
-     * opened, reloaded or reconnected later shows the latest; an open one gets it within a moment (`ui.live`).
-     * `sessionId` is the link's (`link.sessionId` from `runTool`). Throws `expired` or `completed` once the link no
-     * longer works, `not_found` for an unknown session. Returns how many updates the screen has had.
+     * Change what a `live` surface's screen shows: set some of the fields its contract's `live` lists, typed and
+     * checked by the contract (`invalid_payload` otherwise). Each field you send stays over what `resolve` and the
+     * handlers return, on the screen and in what the agent reads (`summarize`), until you send it again or name it in
+     * `release` (handing it back to `resolve`); fields you leave out stay as they are. Stored with the session, so a
+     * screen opened, reloaded or reconnected later shows the latest; an open one gets it within a moment.
+     *
+     * `link` is the session's ID (`link.sessionId` from `runTool`), or `{ conversationId }` for the newest link to
+     * this surface in that conversation, so an agent on any instance can find it. Throws `expired` or `completed` once
+     * that link no longer works (a link finishing at the same moment may still count one more revision), `not_found`
+     * when there's none. Returns how many updates the screen has had.
      */
-    async update<S extends LiveSurface>(surface: S, sessionId: string, patch: SurfaceUpdate<S>): Promise<{ revision: number }> {
+    async update<S extends AnySurface>(
+      surface: S,
+      link: string | { conversationId: string },
+      fields: [LiveField<S>] extends [never] ? NotLive : SurfaceUpdate<S>,
+      { release = [] }: { release?: LiveField<S>[] } = {},
+    ): Promise<{ revision: number }> {
       const impl = impls.get(surface.name);
       if (!impl) throw new UiCallingError("unknown_surface", `No surface ${surface.name} in createUiCalling's surfaces`);
-      if (!impl.surface.live) throw new Error(`${surface.name} isn't live: add \`live: true\` to its contract to change it while it's open`);
-      const session = usable(await store.getSession(sessionId), "Unknown session");
+      const own = impl.surface.live;
+      if (!own?.length) throw new Error(`${surface.name} isn't live: list the fields the agent may set in its contract's \`live\``);
+      const found =
+        typeof link === "string"
+          ? await store.getSession(link)
+          : store.latestSession
+            ? await store.latestSession(link.conversationId, surface.name)
+            : store.listSessions
+              ? (await store.listSessions({})).filter((x) => x.conversationId === link.conversationId && x.surface === surface.name).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1)
+              : (() => {
+                  throw new Error("ui.update({ conversationId }) needs a store with latestSession or listSessions");
+                })();
+      const session = usable(found, typeof link === "string" ? "Unknown session" : `No ${surface.name} link in this conversation`);
       if (session.surface !== surface.name) {
-        throw atSession(new UiCallingError("invalid_payload", `Session ${sessionId} shows ${session.surface}, not ${surface.name}`), session);
+        throw atSession(new UiCallingError("invalid_payload", `Session ${session.id} shows ${session.surface}, not ${surface.name}`), session);
       }
-      const given = Object.entries((patch ?? {}) as Record<string, unknown>).filter(([, v]) => v !== undefined);
-      const parsed = (impl.surface.data as z.ZodObject).partial().strict().safeParse(Object.fromEntries(given));
+      const given = Object.entries((fields ?? {}) as Record<string, unknown>).filter(([, v]) => v !== undefined);
+      const parsed = liveInput(impl.surface).safeParse(Object.fromEntries(given));
       if (!parsed.success) throw atSession(new UiCallingError("invalid_payload", z.prettifyError(parsed.error)), session);
+      const freed = (release as string[]).filter((f) => !given.some(([k]) => k === f));
+      const notOwn = freed.filter((f) => !own.includes(f));
+      if (notOwn.length) throw atSession(new UiCallingError("invalid_payload", `Can't release ${notOwn.join(", ")}: not in ${surface.name}'s \`live\``), session);
+      if (!given.length && !freed.length) return { revision: session.live?.revision ?? 0 };
       // Only the fields given: a default in the schema must not overwrite what resolve returns.
-      const fields = Object.fromEntries(given.map(([k]) => [k, (parsed.data as Record<string, unknown>)[k]]));
-      if (!given.length) return { revision: session.live?.revision ?? 0 };
-      const at = new Date().toISOString();
-      const live = store.mergeLive
-        ? await store.mergeLive(session.id, fields, at)
-        : await (() => {
-            const write = (liveWrites.get(session.id) ?? Promise.resolve()).then(async () => {
-              const current = await store.getSession(session.id);
-              if (!current) return undefined;
-              const next = mergeLive(current.live, fields, at);
-              await store.updateSession(session.id, { live: next });
-              return next;
-            });
-            const tail = write.catch(() => {});
-            liveWrites.set(session.id, tail);
-            void tail.then(() => liveWrites.get(session.id) === tail && liveWrites.delete(session.id));
-            return write;
-          })();
-      if (!live) throw new UiCallingError("not_found", "Unknown session");
-      for (const wake of liveWaiters.get(session.id) ?? []) wake();
-      trace(session, { step: "screen.updated", revision: live.revision });
-      return { revision: live.revision };
+      const values = Object.fromEntries(given.map(([k]) => [k, (parsed.data as Record<string, unknown>)[k]]));
+      return { revision: (await writeLive(session, values, freed)).revision };
     },
 
     /**
-     * Called by an open `live` screen: the agent's changes (`ui.update`) after `after`, the revision it has. Answers at
-     * once when there's a newer one, with every field set so far (`data`, applied over the screen's); otherwise waits
-     * up to `waitMs` for one (long polling: woken at once by an update on this instance, and reading the store every
-     * second for one made on another), then answers with the same revision and no data. Ends early when `signal`
-     * aborts (the screen went away).
+     * The screen's side of `update`, served as `GET /sessions/:token/live` by `@ui-calling/server`; you don't call it.
+     * Answers at once when the session's revision isn't `after` (the one the screen has), with every field set so far;
+     * otherwise waits up to `waitMs` (at most 55 s) for one: woken at once by an update on this instance, reading the
+     * store every second for one made on another. Then answers with the same revision and no data. Ends early when
+     * `signal` aborts (the screen went away).
      */
-    async live(token: string, after: number, { waitMs = 0, signal }: { waitMs?: number; signal?: AbortSignal } = {}): Promise<{ revision: number; data?: Record<string, unknown> }> {
+    async waitForUpdate(token: string, after: number, { waitMs = 0, signal }: { waitMs?: number; signal?: AbortSignal } = {}): Promise<{ revision: number; data?: Record<string, unknown> }> {
       let session = await verifiedSession(token);
-      if (!impls.get(session.surface)!.surface.live) return { revision: 0 };
+      if (!liveFields(session.surface)) return { revision: 0 };
       const until = Date.now() + Math.max(0, Math.min(waitMs, MAX_LIVE_WAIT_MS));
       for (;;) {
         const revision = session.live?.revision ?? 0;
@@ -1372,9 +1424,12 @@ export function createUiCalling(opts: UiCallingOptions) {
 
 export type UiCalling = ReturnType<typeof createUiCalling>;
 
-/** How often a waiting `ui.live` reads the store for an update made on another instance. */
+/** What `ui.update` takes for a surface whose contract has no `live` fields: nothing fits. */
+type NotLive = { "This surface isn't live: list the fields the agent may set in its contract's `live`": never };
+
+/** How often a waiting `ui.waitForUpdate` reads the store for an update made on another instance. */
 const LIVE_CHECK_MS = 1_000;
-/** The longest `ui.live` holds a request: under the timeouts of tunnels, proxies and serverless platforms. */
+/** The longest `ui.waitForUpdate` holds a request: under the timeouts of tunnels, proxies and serverless platforms. */
 const MAX_LIVE_WAIT_MS = 55_000;
 
 const STAY_SILENT_SPEC: ToolSpec = {

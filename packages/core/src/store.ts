@@ -58,12 +58,18 @@ export interface UiStore {
   updateSessionIf?(id: string, status: SessionStatus, patch: Partial<UiSession>): Promise<boolean>;
   /**
    * Optional, and needed for several instances: merge `patch` into the session's `live.data` (a field in `patch`
-   * replaces the one stored, others stay), add one to `live.revision` (from 0) and set `live.at`, atomically, and
-   * return the new `live` (undefined when there's no such session). `ui.update` uses it so two updates at once both
-   * land. Without it, the runtime reads, then writes, one update at a time per instance. Use `mergeLive` from
-   * `@ui-calling/core` to build the new value.
+   * replaces the one stored, others stay), remove the fields named in `release`, add one to `live.revision` (from 0)
+   * and set `live.at`, atomically, and return the new `live` (undefined when there's no such session). `ui.update`
+   * uses it so two updates at once both land. Without it, the runtime reads, then writes, one update at a time per
+   * instance. Use `mergeLive` from `@ui-calling/core` to build the new value. `updateSession` must never lose it:
+   * make its read and write one atomic step too.
    */
-  mergeLive?(id: string, patch: Record<string, unknown>, at: string): Promise<LiveState | undefined>;
+  mergeLive?(id: string, patch: Record<string, unknown>, at: string, release?: string[]): Promise<LiveState | undefined>;
+  /**
+   * Optional: the newest session of `surface` in a conversation, finished or not, so `ui.update` can find a screen by
+   * `{ conversationId }`. Without it, the runtime looks through `listSessions`.
+   */
+  latestSession?(conversationId: string, surface: string): Promise<UiSession | undefined>;
   /** Events come back from `listEvents` in the order they were appended. */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */
@@ -121,9 +127,11 @@ export function matchesForget(session: UiSession, filter: ForgetFilter): boolean
   return session.expiresAt < filter.expiredBefore;
 }
 
-/** The session's `live` after one more `ui.update`: `patch`'s fields over the ones stored, the revision one up. */
-export function mergeLive(current: LiveState | undefined, patch: Record<string, unknown>, at: string): LiveState {
-  return { revision: (current?.revision ?? 0) + 1, data: { ...current?.data, ...patch }, at };
+/** The session's `live` after one more `ui.update`: `patch`'s fields over the ones stored, `release`'s gone, the revision one up. */
+export function mergeLive(current: LiveState | undefined, patch: Record<string, unknown>, at: string, release: string[] = []): LiveState {
+  const data: Record<string, unknown> = { ...current?.data, ...patch };
+  for (const k of release) delete data[k];
+  return { revision: (current?.revision ?? 0) + 1, data, at };
 }
 
 export class MemoryStore implements UiStore {
@@ -160,10 +168,10 @@ export class MemoryStore implements UiStore {
     return true;
   }
 
-  async mergeLive(id: string, patch: Record<string, unknown>, at: string) {
+  async mergeLive(id: string, patch: Record<string, unknown>, at: string, release?: string[]) {
     const s = this.sessions.get(id);
     if (!s) return undefined;
-    const live = mergeLive(s.live, patch, at);
+    const live = mergeLive(s.live, patch, at, release);
     this.sessions.set(id, { ...s, live });
     return live;
   }
@@ -230,6 +238,13 @@ export class MemoryStore implements UiStore {
 
   async releaseTurn(conversationId: string, holder: string) {
     if (this.turns.get(conversationId)?.holder === holder) this.turns.delete(conversationId);
+  }
+
+  async latestSession(conversationId: string, surface: string) {
+    let found: UiSession | undefined;
+    // Map order is insertion order: the last match is the newest.
+    for (const s of this.sessions.values()) if (s.conversationId === conversationId && s.surface === surface) found = s;
+    return found;
   }
 
   async listSessions({ status }: { status?: SessionStatus }) {

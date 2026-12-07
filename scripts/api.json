@@ -15,6 +15,8 @@
     "failureOf",
     "formatEventsForAgent",
     "implement",
+    "isZodObject",
+    "liveInput",
     "matchesCount",
     "matchesForget",
     "mergeLive",
@@ -108,7 +110,6 @@
     "file",
     "forget",
     "isUiTool",
-    "live",
     "maxUploadBytes",
     "onEvent",
     "onSilentWake",
@@ -124,6 +125,7 @@
     "turn",
     "update",
     "upload",
-    "verify"
+    "verify",
+    "waitForUpdate"
   ]
 }

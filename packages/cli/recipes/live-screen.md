@@ -6,7 +6,7 @@ Full example: the "voice agent fills in the case" check in the simulated call ([
 
 ## Contract
 
-`live: true`, and an object `data` with the fields the agent will fill in. Start them as `null`: the screen shows what's known so far.
+List in `live` the fields of `data` the agent owns. Start them as `null`: the screen shows what's known so far. Fields the user changes (here `confirmed`) stay out of `live`, so nothing the agent writes can hide what the user did.
 
 ```ts
 export const caseScreen = defineSurface({
@@ -21,41 +21,56 @@ export const caseScreen = defineSurface({
     request: z.string().nullable().describe("What the caller wants, in their words"),
     confirmed: z.boolean(),
   }),
-  events: { confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }) },
-  live: true,
+  events: {
+    confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }),
+    amount_corrected: event(z.object({ amount: z.number() }), { describe: (p) => `Corrected the amount to ${p.amount}` }),
+  },
+  live: ["invoice", "amount", "request"],
 });
 ```
 
+A name in `live` that `data` doesn't have doesn't compile.
+
 ## Server
 
-`resolve` returns what your system knows; `ui.update` sets fields over it. The agent writes through a tool of your own, whose schema comes from the contract, so it can only write fields the screen has:
+`resolve` returns what your system knows; `ui.update` sets the agent's fields over it. The agent writes through a tool of your own, whose schema is the contract's `live` fields (`liveInput`), so it can only write those:
 
 ```ts
 const noteCase = {
   name: "note_case",
   description: "Write down what the caller just told you on their case screen. Pass only the fields you learned.",
-  input_schema: z.toJSONSchema(caseScreen.data.pick({ invoice: true, amount: true, request: true }).partial()),
+  input_schema: z.toJSONSchema(liveInput(caseScreen)),
 };
-
-// When show_case runs, keep the link's session for this call:
-const run = await ui.runTool(name, input, who);
-if (run.ok && !run.silent && run.link.surface === "case") caseSession.set(who.conversationId, run.link.sessionId);
 
 // When the model calls note_case:
 async function runNoteCase(input: unknown, who: Who) {
-  const sessionId = caseSession.get(who.conversationId);
-  if (!sessionId) return JSON.stringify({ status: "error", message: "Open the case screen first (show_case)" });
   try {
-    const { revision } = await ui.update(caseScreen, sessionId, input as SurfaceUpdate<typeof caseScreen>);
+    // The conversation's newest case screen: nothing to keep between tool calls, so any instance can run it.
+    const { revision } = await ui.update(caseScreen, { conversationId: who.conversationId }, input as SurfaceUpdate<typeof caseScreen>);
     return JSON.stringify({ status: "shown", revision });
   } catch (err) {
-    // invalid_payload (a field of the wrong type), completed, expired: the model reads why and can say so.
+    // not_found (no case screen yet: open it first), invalid_payload (a field of the wrong type), completed, expired:
+    // the model reads why and can say so.
     return JSON.stringify({ status: "error", code: (err as UiCallingError).code, message: (err as Error).message });
   }
 }
 ```
 
-`ui.update` is typed by the contract: a field the data doesn't have, a wrong type, or a surface without `live: true` fails at typecheck. At runtime it's checked again with the contract's Zod schema (`invalid_payload`), since the model's input is only JSON.
+`ui.update` is typed by the contract: a field outside `live`, a wrong type, or a surface without `live` fails at typecheck. At runtime it's checked again with the same schema (`invalid_payload`), since the model's input is only JSON. You can also pass the link's `sessionId` (from `runTool`'s `link`) instead of `{ conversationId }`, to aim at one link when the conversation has several.
+
+When the user corrects a field the agent set, save their value as yours and hand the field back, so `resolve`'s value shows:
+
+```ts
+on: {
+  amount_corrected: async ({ amount }, ctx) => {
+    await saveAmount(ctx.input.case_id, amount);
+    await ctx.release("amount");
+    return ctx.resolve();
+  },
+},
+```
+
+The agent can release fields too: `ui.update(caseScreen, link, {}, { release: ["amount"] })`.
 
 ## Screen
 
@@ -77,21 +92,25 @@ return (
 
 ## How it gets there
 
-Long polling: `GET /sessions/:token/live?after=<revision>` waits for the next change (up to `liveWaitMs`, default 25 s) and answers with every field set so far. An update on the same instance answers it at once; one on another instance is found by reading the store every second. We chose it over Server-Sent Events after trying both through a cloudflared tunnel: SSE got its headers and then nothing for a minute (the tunnel buffered the stream), while each long-polled change arrived in 15–100 ms. It needs no pub/sub, works with every store, and each request ends before serverless time limits.
+Long polling: `GET /sessions/:token/live?after=<revision>` waits for the next change (up to `liveWaitMs`, default 25 s) and answers with every field set so far. An update on the same instance answers it at once; one on another instance is found by reading the session from the store every second. We chose it over Server-Sent Events after trying both through a cloudflared tunnel: SSE got its headers and then nothing for a minute (the tunnel buffered the stream), while each long-polled change arrived in 15–100 ms. It needs no pub/sub, works with every store, and each request ends before serverless time limits.
+
+Each action's answer carries the revision its data was made with, and the screen keeps only the newest: an action that finishes after an update never shows the older fields.
 
 ## Watch out
 
-- **The agent's fields win.** A field set with `ui.update` stays over what `resolve` and handlers return, until the agent sets it again: an action's answer can't roll back what the agent just wrote. So update only fields the agent owns. A field the user edits on the screen belongs in your state, saved by an event, not in `ui.update`.
-- **Keep the session with the call.** `ui.update` takes the link's `sessionId` (from `runTool`'s `link`), not the token: the token is the user's secret and the server never keeps it.
+- **What the agent reads is what the user sees.** `summarize` gets the data with the agent's fields over it, in the tool result and in every event's state. An update made while a handler runs is in that handler's answer and state too.
+- **The agent's fields win until it lets go.** A field set with `ui.update` stays over what `resolve` and handlers return until the agent sets it again or it's released. So list in `live` only fields the agent owns, and release one when the user corrects it.
 - **Updates before the screen opens are kept.** The SMS may arrive after the agent has written half the case: opening it shows everything so far. So does a reload, or the link opened again later.
-- **A finished or expired link refuses updates** (`completed`, `expired`). Tell the model, so it doesn't say "it's on your screen" when it isn't.
-- **Each visible live screen holds a request open.** On serverless that's function time while the user watches. Lower `liveWaitMs` where requests are cut sooner (`0` turns it into polling every few seconds); screens without `live: true` hold nothing.
+- **A finished or expired link refuses updates** (`completed`, `expired`). Tell the model, so it doesn't say "it's on your screen" when it isn't. The check and the write aren't one step: an update landing in the same instant the user finishes is stored, and nobody sees it.
+- **Several instances.** `{ conversationId }` finds the screen through the store, so the tool call can run anywhere. Concurrent updates all land with `sqliteStore` (processes sharing one file) and `postgresStore`; a custom store needs `mergeLive` for that (GUIDE, "Persistence").
+- **Each visible live screen holds a request open,** and while it waits, reads the session from the store once a second: 1,000 screens open at once is about 1,000 reads a second, by primary key. On serverless it's also function time while the user watches. Screens without `live` hold nothing.
+- **Hosts that cut requests sooner.** Keep `liveWaitMs` under your platform's limit (`0` turns it into polling every 3 s). If a proxy cuts them anyway, `SurfaceProvider` notices (a request that failed after 5 s or more of waiting), asks for shorter waits and warns once in the console with the value to set, instead of falling back to slow retries.
 - **An update counts as activity for abandon.** A caller watching the case fill in isn't abandoning it; the idle time starts again from the last update.
 
 ## In the ui-calling repo
 
 Not in the package; for reading if you have the repo.
 
-- `update` and `live` in [`runtime.ts`](../../../packages/core/src/runtime.ts), the route in [`server/index.ts`](../../../packages/server/src/index.ts), the long poll in `SurfaceProvider` ([`react/index.tsx`](../../../packages/react/src/index.tsx))
-- Proof: "updates made before the screen opens are kept", "concurrent updates all land" and the rest of the live checks in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts), on every store
+- `update` and `waitForUpdate` in [`runtime.ts`](../../../packages/core/src/runtime.ts), `liveInput` in [`surface.ts`](../../../packages/core/src/surface.ts), the route in [`server/index.ts`](../../../packages/server/src/index.ts), the long poll in `SurfaceProvider` ([`react/index.tsx`](../../../packages/react/src/index.tsx))
+- Proof: the live checks in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts) on every store ("concurrent updates", "the user's actions can't be hidden", "an update landing while a handler runs", "a screen that goes away mid-wait"), and "two processes on one file" for SQLite
 - The simulated call: "a voice agent fills in the case while the caller talks" in [`test-twilio.ts`](../../../scripts/test-twilio.ts)

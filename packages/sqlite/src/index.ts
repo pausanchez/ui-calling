@@ -34,6 +34,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     updateSession: lazy("updateSession"),
     updateSessionIf: lazy("updateSessionIf"),
     mergeLive: lazy("mergeLive"),
+    latestSession: lazy("latestSession"),
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
@@ -121,6 +122,7 @@ function open(path: string) {
     updateSessionIf: db.prepare("UPDATE ui_sessions SET status = ?, json = json_patch(json, ?) WHERE id = ? AND status = ?"),
     sessionsByStatus: db.prepare("SELECT json FROM ui_sessions WHERE status = ?"),
     allSessions: db.prepare("SELECT json FROM ui_sessions"),
+    latestSession: db.prepare("SELECT json FROM ui_sessions WHERE conversation_id = ? AND json_extract(json, '$.surface') = ? ORDER BY rowid DESC LIMIT 1"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
     countEvents: db.prepare(`
@@ -161,6 +163,21 @@ function open(path: string) {
     }
     return eventQueries.get(key)!;
   };
+  /**
+   * A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
+   * file can't write in between (and lose this write, or have it lose theirs); it waits up to busy_timeout.
+   */
+  const atomic = <T>(fn: () => T): T => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  };
   const one = <T>(row: unknown) => (row ? (JSON.parse((row as { json: string }).json) as T) : undefined);
   const many = <T>(rows: unknown[]) => rows.map((r) => JSON.parse((r as { json: string }).json) as T);
 
@@ -179,31 +196,27 @@ function open(path: string) {
       return one<UiSession>(q.byId.get(id));
     },
     async updateSession(id: string, patch: Partial<UiSession>) {
-      const current = one<UiSession>(q.byId.get(id));
-      if (!current) return;
-      const next = { ...current, ...patch };
-      q.updateSession.run(next.status, JSON.stringify(next), id);
+      atomic(() => {
+        const current = one<UiSession>(q.byId.get(id));
+        if (!current) return;
+        const next = { ...current, ...patch };
+        q.updateSession.run(next.status, JSON.stringify(next), id);
+      });
     },
     async updateSessionIf(id: string, status: SessionStatus, patch: Partial<UiSession>) {
       return Number(q.updateSessionIf.run(patch.status ?? status, JSON.stringify(patch), id, status).changes) > 0;
     },
-    async mergeLive(id: string, patch: Record<string, unknown>, at: string) {
-      // IMMEDIATE takes the write lock before reading: another process sharing the file can't merge in between.
-      db.exec("BEGIN IMMEDIATE");
-      try {
+    async mergeLive(id: string, patch: Record<string, unknown>, at: string, release?: string[]) {
+      return atomic(() => {
         const current = one<UiSession>(q.byId.get(id));
-        if (!current) {
-          db.exec("COMMIT");
-          return undefined;
-        }
-        const live = mergeLive(current.live, patch, at);
+        if (!current) return undefined;
+        const live = mergeLive(current.live, patch, at, release);
         q.updateSession.run(current.status, JSON.stringify({ ...current, live }), id);
-        db.exec("COMMIT");
         return live;
-      } catch (err) {
-        db.exec("ROLLBACK");
-        throw err;
-      }
+      });
+    },
+    async latestSession(conversationId: string, surface: string) {
+      return one<UiSession>(q.latestSession.get(conversationId, surface));
     },
     async appendEvent(event: UiEvent) {
       q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event));

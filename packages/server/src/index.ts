@@ -47,7 +47,11 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   app.get("/sessions/:token/live", async (c) => {
     const after = Number(c.req.query("after") ?? 0);
     if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "invalid_payload", message: "after must be a revision number" }, 400);
-    return c.json(await ui.live(c.req.param("token"), after, { waitMs: liveWaitMs, signal: c.req.raw.signal }));
+    // A screen whose requests were cut early by the host (a gateway timeout) asks for shorter waits: never longer.
+    const asked = c.req.query("wait") === undefined ? undefined : Number(c.req.query("wait"));
+    if (asked !== undefined && !(Number.isSafeInteger(asked) && asked >= 0)) return c.json({ error: "invalid_payload", message: "wait must be milliseconds" }, 400);
+    const waitMs = Math.min(liveWaitMs, asked ?? Infinity);
+    return c.json(await ui.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
   });
 
   // Development only: open a screen for a test user without an agent, and see what the agent would read.
@@ -115,10 +119,11 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     if (!body.type) return c.json({ error: "invalid_payload", message: "Missing event type" }, 400);
     if (body.key !== undefined && typeof body.key !== "string") return c.json({ error: "invalid_payload", message: "The event key must be a string" }, 400);
     const result = await ui.emit(c.req.param("token"), body.type, body.payload, { key: body.key });
-    const { event, data } = result;
+    const { event, data, live } = result;
     // No event when the handler returned ctx.unchanged(): a repeat that changed nothing.
     // `repeat`: this key already ran, so nothing ran now; `event` is the one the first try recorded.
-    return c.json({ event: event ? { id: event.id, type: event.type } : null, data, ...("repeat" in result ? { repeat: true } : {}) });
+    // `live`: the agent's fields at the revision `data` was made with, so the screen never takes older ones over newer.
+    return c.json({ event: event ? { id: event.id, type: event.type } : null, data, ...(live ? { live } : {}), ...("repeat" in result ? { repeat: true } : {}) });
     },
   );
 

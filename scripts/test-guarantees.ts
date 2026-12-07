@@ -2,15 +2,28 @@
 // scenario runs on every store, over HTTP where the screen would see the difference.
 // Run: npx tsx -C ui-calling-source scripts/test-guarantees.ts
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, implement, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
+import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
+
+// The other process of "sqlite: two processes on one file": update one screen's agent fields n times, then exit.
+if (process.argv[2] === "--live-writer") {
+  const [, , , path, sessionId, count] = process.argv;
+  const store = sqliteStore(path);
+  for (let i = 0; i < Number(count); i++) await store.mergeLive!(sessionId!, { request: `r${i}` }, new Date().toISOString());
+  process.exit(0);
+}
 
 // The steps template keeps drafts in init's store: point it at memory before it's imported.
 process.env.UI_CALLING_DB = ":memory:";
@@ -95,7 +108,7 @@ function breakable(inner: UiStore) {
   return { store, state };
 }
 
-/** A case the agent fills in while the person talks (ui.update), and the screen they confirm it on. */
+/** A case the agent fills in while the person talks (ui.update), and the screen they confirm or correct it on. */
 const caseFile = defineSurface({
   name: "case_file",
   description: "Shows the case the agent is writing down.",
@@ -108,24 +121,37 @@ const caseFile = defineSurface({
     priority: z.enum(["normal", "urgent"]).default("normal"),
     confirmed: z.boolean(),
   }),
-  events: { confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }) },
-  live: true,
+  events: {
+    confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }),
+    amount_corrected: event(z.object({ amount: z.number() }), { describe: (p) => `Corrected the amount to ${p.amount}` }),
+  },
+  // The agent owns these; `confirmed` is the user's, so nothing the agent does can hide a confirmation.
+  live: ["invoice", "amount", "request", "priority"],
 });
 
-// Typed: only live surfaces, only their data's fields, each of its type. Checked by `npm run typecheck`.
+// Typed: only the contract's `live` fields, each of its type. Checked by `npm run typecheck`.
 function typedUpdates(ui: ReturnType<typeof bootLive>["ui"]) {
-  void ui.update(caseFile, "id", { invoice: "F-1", amount: 12.5 });
+  void ui.update(caseFile, "id", { invoice: "F-1", amount: 12.5 }, { release: ["request"] });
+  void ui.update(caseFile, { conversationId: "c1" }, { request: "refund" });
   // @ts-expect-error amount is a number
   void ui.update(caseFile, "id", { amount: "12" });
   // @ts-expect-error no such field
   void ui.update(caseFile, "id", { invoce: "F-1" });
+  // @ts-expect-error confirmed is the user's, not in `live`
+  void ui.update(caseFile, "id", { confirmed: false });
+  // @ts-expect-error only `live` fields can be released
+  void ui.update(caseFile, "id", {}, { release: ["confirmed"] });
   // @ts-expect-error booking isn't live
   void ui.update(booking, "id", { booked: 1 });
+  // @ts-expect-error a typo in the contract's `live` doesn't compile
+  defineSurface({ name: "x", description: "", input: z.object({}), data: z.object({ a: z.string() }), events: {}, live: ["b"] });
 }
 void typedUpdates;
 
 function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWaitMs = 2000) {
   const confirmed = new Set<string>();
+  const corrected = new Map<string, number>();
+  const behave = { hang: undefined as Promise<void> | undefined };
   const ui = createUiCalling({
     baseUrl: "https://ui.example.com",
     store,
@@ -133,12 +159,26 @@ function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWait
     surfaces: [
       implement(caseFile, {
         // What the business already knows; the agent's fields go over it.
-        resolve: async ({ caseId }) => ({ caseId, invoice: null, amount: null, request: null, priority: "normal", confirmed: confirmed.has(caseId) }),
+        resolve: async ({ caseId }) => ({
+          caseId,
+          invoice: null,
+          amount: corrected.get(caseId) ?? null,
+          request: null,
+          priority: "normal",
+          confirmed: confirmed.has(caseId),
+        }),
         summarize: (d) => `Case ${d.caseId}: invoice ${d.invoice ?? "?"}, amount ${d.amount ?? "?"}, request ${d.request ?? "?"}${d.confirmed ? ", confirmed" : ""}.`,
         on: {
           confirmed: async (_, ctx) => {
+            if (behave.hang) await behave.hang;
             confirmed.add(ctx.input.caseId);
             return ctx.resolve(); // knows nothing of the agent's fields: the runtime keeps them on screen
+          },
+          // The user fixes the agent's amount: saved as theirs, and handed back from the agent.
+          amount_corrected: async ({ amount }, ctx) => {
+            corrected.set(ctx.input.caseId, amount);
+            await ctx.release("amount");
+            return ctx.resolve();
           },
         },
       }),
@@ -146,22 +186,24 @@ function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWait
     ...more,
   });
   const handler = uiCallingHandler(ui, { liveWaitMs });
-  const call = async (method: string, path: string, body?: unknown) => {
+  const call = async (method: string, path: string, body?: unknown, signal?: AbortSignal) => {
     const res = await handler(
       new Request(`https://ui.example.com/api/ui/sessions/${path}`, {
         method,
+        signal,
         ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
       }),
     );
     return { status: res.status, json: (await res.json()) as any };
   };
-  const link = async () => {
-    const run = await ui.runTool("show_case_file", { caseId: "K-1", locale: "en" }, who);
+  const link = async (conversationId = "c1") => {
+    const run = await ui.runTool("show_case_file", { caseId: "K-1", locale: "en" }, { ...who, conversationId });
     assert.ok(run.ok && !run.silent);
     return { token: run.link.url.split("/s/")[1], sessionId: run.link.sessionId };
   };
-  return { ui, call, link };
+  return { ui, call, link, behave };
 }
+const waitersOf = (ui: object) => (ui as Record<symbol, Map<string, Set<unknown>>>)[Symbol.for("ui-calling.liveWaiters")];
 
 /** The same store without `mergeLive`: the runtime's read-then-write fallback. */
 function withoutMergeLive(inner: UiStore): UiStore {
@@ -174,9 +216,12 @@ function withoutMergeLive(inner: UiStore): UiStore {
   });
 }
 
-async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
+/** A store, and how to reach the same data as another instance would: SQLite opens a second connection to the file. */
+type Fresh = () => Promise<{ store: UiStore; another: () => UiStore }>;
+
+async function liveScenarios(name: string, fresh: Fresh) {
   await check(`${name}: updates made before the screen opens are kept; opening, reloading and another instance show the latest`, async () => {
-    const store = await fresh();
+    const { store, another } = await fresh();
     const s = bootLive(store);
     const { token, sessionId } = await s.link();
     assert.deepEqual(await s.ui.update(caseFile, sessionId, { invoice: "F-2231" }), { revision: 1 });
@@ -184,27 +229,30 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     const opened = await s.call("GET", token);
     assert.equal(opened.status, 200);
     assert.deepEqual(opened.json.data, { caseId: "K-1", invoice: "F-2232", amount: 89.9, request: null, priority: "normal", confirmed: false });
-    assert.equal(opened.json.live.revision, 2);
-    assert.deepEqual(opened.json.live.data, { invoice: "F-2232", amount: 89.9 });
-    // A restart, or a second instance on the same store, shows the same.
-    const other = bootLive(store);
+    assert.deepEqual(opened.json.live, { revision: 2, data: { invoice: "F-2232", amount: 89.9 } });
+    // A restart, or a second instance on the same database, shows the same.
+    const other = bootLive(another());
     assert.deepEqual((await other.call("GET", token)).json.data, opened.json.data);
-    // What the agent reads on `opened` is what the user sees.
+    // What the agent reads on `opened` is what the user sees, the agent's fields included.
     await s.call("POST", `${token}/events`, { type: "opened" });
     const openedEvent = (await s.ui.events("c1")).find((e) => e.type === "opened");
     assert.match(openedEvent?.state ?? "", /invoice F-2232, amount 89.9/);
   });
 
   await check(`${name}: a screen waiting for changes gets the update at once, on this instance or another one`, async () => {
-    const store = await fresh();
+    const { store, another } = await fresh();
     const s = bootLive(store);
-    const other = bootLive(store);
+    const other = bootLive(another());
     const { token, sessionId } = await s.link();
     // Nothing new: the request is held, then answers with the same revision and no data.
     const t0 = Date.now();
     const idle = bootLive(store, {}, 150);
     assert.deepEqual((await idle.call("GET", `${token}/live?after=0`)).json, { revision: 0 });
     assert.ok(Date.now() - t0 >= 140, "held until liveWaitMs");
+    // The screen can ask for shorter waits (its host cuts requests sooner), never longer.
+    const t1 = Date.now();
+    assert.deepEqual((await s.call("GET", `${token}/live?after=0&wait=80`)).json, { revision: 0 });
+    assert.ok(Date.now() - t1 < 1000, "the shorter wait was used");
     // Same instance: woken by the update itself.
     let started = Date.now();
     const waiting = s.call("GET", `${token}/live?after=0`);
@@ -213,7 +261,7 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     const got = await waiting;
     assert.deepEqual(got.json, { revision: 1, data: { request: "refund" } });
     assert.ok(Date.now() - started < 500, `same instance answered in ${Date.now() - started} ms`);
-    // Another instance: found by reading the store again.
+    // Another instance (another connection): found by reading the store again.
     started = Date.now();
     const elsewhere = other.call("GET", `${token}/live?after=1`);
     await sleep(30);
@@ -224,21 +272,26 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.deepEqual((await s.call("GET", `${token}/live?after=0`)).json.data, { request: "refund", amount: 10 });
   });
 
-  for (const [how, wrap] of [["", (st: UiStore) => st], [" (store without mergeLive)", withoutMergeLive]] as const) {
-    await check(`${name}: concurrent updates all land, each field with its latest value${how}`, async () => {
-      const store = wrap(await fresh());
-      const a = bootLive(store);
+  // Without mergeLive, the runtime serializes a session's updates itself: within one instance only (see UiStore).
+  for (const [how, wrap, instances] of [["two instances", (st: UiStore) => st, 2], ["one instance, store without mergeLive", withoutMergeLive, 1]] as const) {
+    await check(`${name}: concurrent updates (${how}) all land, each field with its latest value`, async () => {
+      const { store, another } = await fresh();
+      const a = bootLive(wrap(store));
+      const b = instances === 2 ? bootLive(wrap(another())) : a;
       const { token, sessionId } = await a.link();
       const updates = Array.from({ length: 12 }, (_, i) => (i % 2 ? { amount: i } : { invoice: `F-${i}` }));
-      // One after another per field, all at once across them: every update counts, and none is lost.
+      // One after another per field, all at once across fields and instances: every update counts, none is lost.
       await Promise.all([
         (async () => {
           for (const u of updates.filter((u) => "amount" in u)) await a.ui.update(caseFile, sessionId, u);
         })(),
         (async () => {
-          for (const u of updates.filter((u) => "invoice" in u)) await a.ui.update(caseFile, sessionId, u);
+          for (const u of updates.filter((u) => "invoice" in u)) await b.ui.update(caseFile, sessionId, u);
         })(),
         a.ui.update(caseFile, sessionId, { request: "duplicate charge" }),
+        // Status moves and verify bookkeeping write the same session meanwhile: they must not lose an update.
+        a.call("POST", `${token}/events`, { type: "opened" }),
+        store.updateSession(sessionId, { verifyFailures: 0 }),
       ]);
       const { json } = await a.call("GET", token);
       assert.equal(json.live.revision, 13);
@@ -248,22 +301,70 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     });
   }
 
-  await check(`${name}: an action's answer keeps the agent's fields, and so does what the agent reads after it`, async () => {
-    const s = bootLive(await fresh());
+  await check(`${name}: the user's actions can't be hidden: a confirmation shows, a correction takes the field back`, async () => {
+    const s = bootLive((await fresh()).store);
     const { token, sessionId } = await s.link();
     await s.call("POST", `${token}/events`, { type: "opened" });
-    await s.ui.update(caseFile, sessionId, { invoice: "F-7", priority: "urgent" });
+    await s.ui.update(caseFile, sessionId, { invoice: "F-7", priority: "urgent", amount: 10 });
+    // The agent can't touch `confirmed`, typed or not.
+    await assert.rejects(s.ui.update(caseFile, sessionId, { confirmed: false } as never), { code: "invalid_payload" });
     const res = await s.call("POST", `${token}/events`, { type: "confirmed", payload: {}, key: "tap-live-001" });
     assert.equal(res.status, 200);
     assert.equal(res.json.data.confirmed, true);
-    assert.equal(res.json.data.invoice, "F-7");
+    assert.equal(res.json.data.invoice, "F-7", "the agent's fields stay over the handler's answer");
     assert.equal(res.json.data.priority, "urgent");
+    assert.deepEqual(res.json.live, { revision: 1, data: { invoice: "F-7", priority: "urgent", amount: 10 } }, "with the revision it was made with");
     const event = (await s.ui.events("c1")).find((e) => e.type === "confirmed");
     assert.match(event?.state ?? "", /invoice F-7.*confirmed/);
+    // The user corrects the amount: their value shows, and the agent's is released.
+    const fixed = await s.call("POST", `${token}/events`, { type: "amount_corrected", payload: { amount: 12 }, key: "tap-live-002" });
+    assert.equal(fixed.json.data.amount, 12);
+    assert.equal(fixed.json.live.revision, 2);
+    assert.equal("amount" in fixed.json.live.data, false);
+    assert.match((await s.ui.events("c1")).at(-1)?.state ?? "", /amount 12/, "the agent reads the user's amount");
+    // The agent can take it again (it heard a new figure), and give it back explicitly.
+    await s.ui.update(caseFile, sessionId, { amount: 15 });
+    assert.equal((await s.call("GET", token)).json.data.amount, 15);
+    assert.deepEqual(await s.ui.update(caseFile, sessionId, {}, { release: ["amount", "invoice"] }), { revision: 4 });
+    const after = (await s.call("GET", token)).json;
+    assert.equal(after.data.amount, 12, "resolve's value again");
+    assert.equal(after.data.invoice, null);
+    assert.deepEqual(after.live.data, { priority: "urgent" });
+    await assert.rejects(s.ui.update(caseFile, sessionId, {}, { release: ["confirmed"] } as never), { code: "invalid_payload" });
+  });
+
+  await check(`${name}: an update landing while a handler runs reaches the action's answer and what the agent reads`, async () => {
+    const s = bootLive((await fresh()).store);
+    const { token, sessionId } = await s.link();
+    await s.ui.update(caseFile, sessionId, { invoice: "F-old" });
+    let finish!: () => void;
+    s.behave.hang = new Promise((r) => (finish = r));
+    const tap = s.call("POST", `${token}/events`, { type: "confirmed", payload: {}, key: "tap-race-001" });
+    await sleep(20);
+    await s.ui.update(caseFile, sessionId, { invoice: "F-new" });
+    finish();
+    const res = await tap;
+    assert.equal(res.json.data.invoice, "F-new");
+    assert.equal(res.json.live.revision, 2);
+    assert.match((await s.ui.events("c1")).find((e) => e.type === "confirmed")?.state ?? "", /invoice F-new/);
+  });
+
+  await check(`${name}: { conversationId } finds the newest link to the surface in that conversation`, async () => {
+    const s = bootLive((await fresh()).store);
+    await assert.rejects(s.ui.update(caseFile, { conversationId: "c-none" }, { invoice: "F-1" }), { code: "not_found" });
+    const first = await s.link("c-conv");
+    await sleep(5);
+    const second = await s.link("c-conv");
+    await s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-9" });
+    assert.equal((await s.call("GET", second.token)).json.data.invoice, "F-9");
+    assert.equal((await s.call("GET", first.token)).json.data.invoice, null, "not an older link");
+    // The newest link finished: the agent hears so, instead of writing on a screen nobody has.
+    await s.call("POST", `${second.token}/events`, { type: "completed" });
+    await assert.rejects(s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-10" }), { code: "completed" });
   });
 
   await check(`${name}: bad updates change nothing; stale and finished links refuse them, and stop a waiting screen`, async () => {
-    const store = await fresh();
+    const { store } = await fresh();
     const s = bootLive(store);
     const { token, sessionId } = await s.link();
     const refused = async (fn: () => Promise<unknown>, code: string) => assert.equal(await fn().then(() => "ok", (e) => e.code), code);
@@ -286,11 +387,13 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     const second = await s.link();
     await store.updateSession(second.sessionId, { expiresAt: new Date(Date.now() - 1000).toISOString() });
     await refused(() => s.ui.update(caseFile, second.sessionId, { invoice: "F-1" }), "expired");
-    assert.equal((await s.call("GET", `${second.token}/live?after=0`)).json.error, "expired");
+    const late = await s.call("GET", `${second.token}/live?after=0`);
+    assert.equal(late.status, 410);
+    assert.equal(late.json.error, "expired");
   });
 
   await check(`${name}: a screen the agent keeps changing isn't abandoned while it does`, async () => {
-    const s = bootLive(await fresh(), { abandonAfterMs: 200 });
+    const s = bootLive((await fresh()).store, { abandonAfterMs: 200 });
     const { token, sessionId } = await s.link();
     await s.call("POST", `${token}/events`, { type: "opened" });
     await sleep(150);
@@ -299,6 +402,110 @@ async function liveScenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal((await s.ui.sweep()).abandoned, 0, "the user is watching the case take shape");
     await sleep(100);
     assert.equal((await s.ui.sweep()).abandoned, 1);
+  });
+}
+
+// Store-independent: what the /live route refuses, and a screen that goes away mid-wait.
+async function liveRoute() {
+  await check("live route: bad revisions and waits are 400; a surface that isn't live answers at once; verify and device gates hold", async () => {
+    const vault = defineSurface({ ...caseFile, name: "vault", verify: true });
+    const bound = defineSurface({ ...caseFile, name: "bound", bindToDevice: true });
+    const impl = <S extends typeof vault | typeof bound | typeof caseFile>(c: S) =>
+      implement(c as typeof caseFile, {
+        resolve: async ({ caseId }) => ({ caseId, invoice: null, amount: null, request: null, priority: "normal", confirmed: false }),
+        summarize: () => "A case.",
+      });
+    const ui = createUiCalling({
+      baseUrl: "https://ui.example.com",
+      surfaces: [
+        implement(booking, { resolve: async ({ slot }) => ({ slot, booked: 0 }), summarize: () => "A booking." }),
+        impl(vault),
+        impl(bound),
+        impl(caseFile),
+      ],
+      verifier: { kind: "pin", check: async () => false },
+      deviceClaimGraceMs: 0, // no grace for a page loading twice: the next request without the cookie is another device
+    });
+    const handler = uiCallingHandler(ui, { liveWaitMs: 2000 });
+    const get = async (path: string, headers: Record<string, string> = {}) => {
+      const res = await handler(new Request(`https://ui.example.com/api/ui/sessions/${path}`, { headers }));
+      return { status: res.status, json: (await res.json()) as any, cookie: res.headers.get("set-cookie") };
+    };
+    const tokenOf = async (tool: string, input: object) => {
+      const run = await ui.runTool(tool, { ...input, locale: "en" }, who);
+      assert.ok(run.ok && !run.silent);
+      return run.link.url.split("/s/")[1]!;
+    };
+    const live = await tokenOf("show_case_file", { caseId: "K-1" });
+    for (const q of ["after=abc", "after=-1", "after=1.5", "after=0&wait=abc", "after=0&wait=-5"]) {
+      const r = await get(`${live}/live?${q}`);
+      assert.equal(r.status, 400, q);
+      assert.equal(r.json.error, "invalid_payload");
+    }
+    assert.equal((await get(`nope-token-0000000000000/live?after=0`)).status, 404);
+    const t0 = Date.now();
+    assert.deepEqual((await get(`${await tokenOf("show_booking", { slot: "10:00" })}/live?after=0`)).json, { revision: 0 });
+    assert.ok(Date.now() - t0 < 500, "not held: nothing will ever change it");
+    const locked = await get(`${await tokenOf("show_vault", { caseId: "K-1" })}/live?after=0`);
+    assert.equal(locked.status, 403);
+    assert.equal(locked.json.error, "verification_required");
+    const b = await tokenOf("show_bound", { caseId: "K-1" });
+    const first = await get(b);
+    assert.ok(first.cookie);
+    const elsewhere = await get(`${b}/live?after=0`);
+    assert.equal(elsewhere.status, 403);
+    assert.equal(elsewhere.json.error, "other_device");
+  });
+
+  await check("live route: a screen that goes away mid-wait ends its request at once and leaves nothing waiting", async () => {
+    const s = bootLive(new MemoryStore(), {}, 20_000);
+    const { token } = await s.link();
+    // Through the fetch handler: the Request's signal.
+    const gone = new AbortController();
+    const started = Date.now();
+    const held = s.call("GET", `${token}/live?after=0`, undefined, gone.signal);
+    await sleep(50);
+    assert.equal(waitersOf(s.ui).size, 1);
+    gone.abort();
+    assert.deepEqual((await held).json, { revision: 0 });
+    assert.ok(Date.now() - started < 1000, "answered when the screen left, not after liveWaitMs");
+    assert.equal(waitersOf(s.ui).size, 0);
+    // Through the Node handler, on a real socket the browser closes.
+    const server = createServer(uiCallingNodeHandler(s.ui, { liveWaitMs: 20_000 }));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address() as AddressInfo;
+    const socketGone = new AbortController();
+    const req = fetch(`http://127.0.0.1:${port}/api/ui/sessions/${token}/live?after=0`, { signal: socketGone.signal }).catch((e) => e);
+    for (let i = 0; i < 50 && !waitersOf(s.ui).size; i++) await sleep(10);
+    assert.equal(waitersOf(s.ui).size, 1, "held on the server");
+    socketGone.abort();
+    await req;
+    for (let i = 0; i < 50 && waitersOf(s.ui).size; i++) await sleep(10);
+    assert.equal(waitersOf(s.ui).size, 0, "the server stopped waiting when the socket closed");
+    server.close();
+  });
+}
+
+/** Another process writing the same SQLite file at the same time: neither loses the other's writes. */
+async function sqliteAcrossProcesses(path: string) {
+  await check("sqlite: two processes on one file, one updating the screen and one the session, lose nothing", async () => {
+    const store = sqliteStore(path);
+    const s = bootLive(store);
+    const { sessionId } = await s.link();
+    const n = 150;
+    const child = fork(fileURLToPath(import.meta.url), ["--live-writer", path, sessionId, String(n)], { execArgv: process.execArgv });
+    const exited = new Promise<number | null>((r) => child.on("exit", r));
+    // Meanwhile, here: the session's other writes (verify bookkeeping), each a read and a write.
+    for (let i = 0; i < n; i++) {
+      await store.updateSession(sessionId, { verifyFailures: i });
+      await sleep(0);
+    }
+    assert.equal(await exited, 0);
+    const session = await store.getSession(sessionId);
+    assert.equal(session?.live?.revision, n, "every update counted, none overwritten");
+    assert.equal(Object.keys(session?.live?.data ?? {}).length, 1);
+    assert.equal(session?.live?.data.request, `r${n - 1}`);
+    assert.equal(session?.verifyFailures, n - 1);
   });
 }
 
@@ -432,22 +639,28 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
 const dir = mkdtempSync(join(tmpdir(), "ui-calling-guarantees-"));
 let n = 0;
 const pgs: PGlite[] = [];
-const stores: [string, () => Promise<UiStore>][] = [
-  ["memory", async () => new MemoryStore()],
-  ["sqlite", async () => sqliteStore(join(dir, `g${n++}.db`))],
-  [
-    "postgres",
-    async () => {
-      const pg = new PGlite();
-      pgs.push(pg);
-      return postgresStore(pg);
-    },
-  ],
+const stores: [string, Fresh][] = [
+  ["memory", async () => {
+    const store = new MemoryStore();
+    return { store, another: () => store };
+  }],
+  ["sqlite", async () => {
+    const path = join(dir, `g${n++}.db`);
+    return { store: sqliteStore(path), another: () => sqliteStore(path) };
+  }],
+  // PGlite is one connection: "another instance" shares it. Two connections need a Postgres server.
+  ["postgres", async () => {
+    const pg = new PGlite();
+    pgs.push(pg);
+    return { store: postgresStore(pg), another: () => postgresStore(pg) };
+  }],
 ];
 for (const [name, fresh] of stores) {
-  await scenarios(name, fresh);
+  await scenarios(name, async () => (await fresh()).store);
   await liveScenarios(name, fresh);
 }
+await liveRoute();
+await sqliteAcrossProcesses(join(dir, "processes.db"));
 for (const pg of pgs) await pg.close();
 
 // The steps template: a draft saved by an older version of the screen, or naming an option that's gone.

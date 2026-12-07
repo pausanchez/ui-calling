@@ -160,6 +160,19 @@ async function contract(name: string, store: UiStore) {
     assert.equal(await store.mergeLive!("nope", { a: 1 }, "2026-12-07T10:00:00.000Z"), undefined);
     await store.updateSession("s-live", { status: "opened" });
     assert.equal((await store.getSession("s-live"))?.live?.revision, 3, "a later update keeps live");
+    // Releasing removes fields (one the data doesn't have is fine), and counts as a revision.
+    const released = await store.mergeLive!("s-live", { invoice: "F-2" }, "2026-12-07T10:00:02.000Z", ["amount", "never-set"]);
+    assert.equal(released?.revision, 4);
+    assert.deepEqual(released?.data, { invoice: "F-2", note: "x" });
+  });
+  await check(`${name}: latestSession finds a conversation's newest session of a surface`, async () => {
+    const at = (s: UiSession, ms: number) => ({ ...s, createdAt: new Date(Date.parse("2026-12-07T10:00:00.000Z") + ms).toISOString() });
+    await store.createSession(at(session("s-old", "c-latest"), 0), "hash-old");
+    await store.createSession(at(session("s-new", "c-latest"), 1000), "hash-new");
+    await store.createSession({ ...at(session("s-other", "c-latest"), 2000), surface: "other" }, "hash-other");
+    assert.equal((await store.latestSession!("c-latest", "ticket"))?.id, "s-new");
+    assert.equal((await store.latestSession!("c-latest", "other"))?.id, "s-other");
+    assert.equal(await store.latestSession!("c-none", "ticket"), undefined);
   });
   await check(`${name}: countEvents counts a session's events by kind, wake and time`, async () => {
     const c = (await store.getSession("s-c"))!;
