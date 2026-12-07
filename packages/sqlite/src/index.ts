@@ -34,7 +34,6 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     updateSession: lazy("updateSession"),
     updateSessionIf: lazy("updateSessionIf"),
     mergeLive: lazy("mergeLive"),
-    latestSession: lazy("latestSession"),
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
@@ -80,6 +79,7 @@ function open(path: string) {
       json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS ui_sessions_status ON ui_sessions (status);
+    CREATE INDEX IF NOT EXISTS ui_sessions_conversation ON ui_sessions (conversation_id);
     CREATE TABLE IF NOT EXISTS ui_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -122,7 +122,7 @@ function open(path: string) {
     updateSessionIf: db.prepare("UPDATE ui_sessions SET status = ?, json = json_patch(json, ?) WHERE id = ? AND status = ?"),
     sessionsByStatus: db.prepare("SELECT json FROM ui_sessions WHERE status = ?"),
     allSessions: db.prepare("SELECT json FROM ui_sessions"),
-    latestSession: db.prepare("SELECT json FROM ui_sessions WHERE conversation_id = ? AND json_extract(json, '$.surface') = ? ORDER BY rowid DESC LIMIT 1"),
+    sessionsOfConversation: db.prepare("SELECT json FROM ui_sessions WHERE conversation_id = ?"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
     countEvents: db.prepare(`
@@ -215,9 +215,6 @@ function open(path: string) {
         return live;
       });
     },
-    async latestSession(conversationId: string, surface: string) {
-      return one<UiSession>(q.latestSession.get(conversationId, surface));
-    },
     async appendEvent(event: UiEvent) {
       q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event));
     },
@@ -246,8 +243,9 @@ function open(path: string) {
       // LIMIT -1 is SQLite for "no limit".
       return many<UiEvent>(eventQuery(filters).all(...params, from, limit ?? -1));
     },
-    async listSessions({ status }: { status?: SessionStatus }) {
-      return many<UiSession>(status ? q.sessionsByStatus.all(status) : q.allSessions.all());
+    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+      const found = many<UiSession>(conversationId ? q.sessionsOfConversation.all(conversationId) : status ? q.sessionsByStatus.all(status) : q.allSessions.all());
+      return status && conversationId ? found.filter((s) => s.status === status) : found;
     },
     // Files sit in the same database as blobs: fine for screenshots and photos on one machine.
     // For larger files or several servers, implement these four on object storage.

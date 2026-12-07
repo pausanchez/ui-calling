@@ -165,14 +165,15 @@ async function contract(name: string, store: UiStore) {
     assert.equal(released?.revision, 4);
     assert.deepEqual(released?.data, { invoice: "F-2", note: "x" });
   });
-  await check(`${name}: latestSession finds a conversation's newest session of a surface`, async () => {
+  await check(`${name}: listSessions filters by conversation, and by status with it`, async () => {
     const at = (s: UiSession, ms: number) => ({ ...s, createdAt: new Date(Date.parse("2026-12-07T10:00:00.000Z") + ms).toISOString() });
     await store.createSession(at(session("s-old", "c-latest"), 0), "hash-old");
     await store.createSession(at(session("s-new", "c-latest"), 1000), "hash-new");
     await store.createSession({ ...at(session("s-other", "c-latest"), 2000), surface: "other" }, "hash-other");
-    assert.equal((await store.latestSession!("c-latest", "ticket"))?.id, "s-new");
-    assert.equal((await store.latestSession!("c-latest", "other"))?.id, "s-other");
-    assert.equal(await store.latestSession!("c-none", "ticket"), undefined);
+    await store.updateSession("s-old", { status: "opened" });
+    assert.deepEqual((await store.listSessions!({ conversationId: "c-latest" })).map((s) => s.id).sort(), ["s-new", "s-old", "s-other"]);
+    assert.deepEqual((await store.listSessions!({ conversationId: "c-latest", status: "opened" })).map((s) => s.id), ["s-old"]);
+    assert.deepEqual(await store.listSessions!({ conversationId: "c-none" }), []);
   });
   await check(`${name}: countEvents counts a session's events by kind, wake and time`, async () => {
     const c = (await store.getSession("s-c"))!;

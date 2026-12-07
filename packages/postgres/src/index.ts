@@ -95,15 +95,11 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       );
       return r.rows[0]?.live as LiveState | undefined;
     },
-    async latestSession(conversationId: string, surface: string) {
-      const r = await q("SELECT data FROM ui_sessions WHERE conversation_id = $1 AND data->>'surface' = $2 ORDER BY data->>'createdAt' DESC LIMIT 1", [
-        conversationId,
-        surface,
+    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+      const r = await q("SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2)", [
+        status ?? null,
+        conversationId ?? null,
       ]);
-      return r.rows[0]?.data as UiSession | undefined;
-    },
-    async listSessions({ status }: { status?: SessionStatus }) {
-      const r = status ? await q("SELECT data FROM ui_sessions WHERE status = $1", [status]) : await q("SELECT data FROM ui_sessions");
       return r.rows.map((row) => row.data as UiSession);
     },
 

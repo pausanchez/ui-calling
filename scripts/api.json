@@ -125,7 +125,6 @@
     "turn",
     "update",
     "upload",
-    "verify",
-    "waitForUpdate"
+    "verify"
   ]
 }

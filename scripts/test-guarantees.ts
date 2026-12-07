@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, implement, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, implement, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteStore } from "@ui-calling/sqlite";
@@ -203,7 +203,7 @@ function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWait
   };
   return { ui, call, link, behave };
 }
-const waitersOf = (ui: object) => (ui as Record<symbol, Map<string, Set<unknown>>>)[Symbol.for("ui-calling.liveWaiters")];
+const waitersOf = (ui: object) => (ui as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!.liveWaiters;
 
 /** The same store without `mergeLive`: the runtime's read-then-write fallback. */
 function withoutMergeLive(inner: UiStore): UiStore {
@@ -349,18 +349,26 @@ async function liveScenarios(name: string, fresh: Fresh) {
     assert.match((await s.ui.events("c1")).find((e) => e.type === "confirmed")?.state ?? "", /invoice F-new/);
   });
 
-  await check(`${name}: { conversationId } finds the newest link to the surface in that conversation`, async () => {
+  await check(`${name}: { conversationId } changes every open link to the surface in that conversation, and says which`, async () => {
     const s = bootLive((await fresh()).store);
     await assert.rejects(s.ui.update(caseFile, { conversationId: "c-none" }, { invoice: "F-1" }), { code: "not_found" });
+    // The model called show_case_file twice (it sent the link again): the user may be on either.
     const first = await s.link("c-conv");
-    await sleep(5);
     const second = await s.link("c-conv");
-    await s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-9" });
+    await s.link("c-other"); // another conversation: untouched
+    const waiting = s.call("GET", `${first.token}/live?after=0`);
+    const { updated } = await s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-9" });
+    assert.deepEqual(updated.map((u) => u.sessionId).sort(), [first.sessionId, second.sessionId].sort());
+    assert.ok(updated.every((u) => u.revision === 1));
+    assert.deepEqual((await waiting).json, { revision: 1, data: { invoice: "F-9" } }, "the older link, open on the phone, got it");
     assert.equal((await s.call("GET", second.token)).json.data.invoice, "F-9");
-    assert.equal((await s.call("GET", first.token)).json.data.invoice, null, "not an older link");
-    // The newest link finished: the agent hears so, instead of writing on a screen nobody has.
+    // A finished link is left out; the others still change.
+    await s.call("POST", `${first.token}/events`, { type: "completed" });
+    const next = await s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-10" });
+    assert.deepEqual(next.updated, [{ sessionId: second.sessionId, revision: 2 }]);
+    // None left: the agent hears why (the newest finished), instead of saying it's on a screen nobody has.
     await s.call("POST", `${second.token}/events`, { type: "completed" });
-    await assert.rejects(s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-10" }), { code: "completed" });
+    await assert.rejects(s.ui.update(caseFile, { conversationId: "c-conv" }, { invoice: "F-11" }), { code: "completed" });
   });
 
   await check(`${name}: bad updates change nothing; stale and finished links refuse them, and stop a waiting screen`, async () => {

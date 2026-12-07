@@ -953,9 +953,43 @@ export function createUiCalling(opts: UiCallingOptions) {
     return { event, data: screen, live: liveForScreen(live) };
   }
 
+  /**
+   * The screen's side of `update`, served as `GET /sessions/:token/live` by `@ui-calling/server`. Internal: reached
+   * through `INTERNAL`, so it isn't part of `UiCalling` and can change.
+   * Answers at once when the session's revision isn't `after` (the one the screen has), with every field set so far;
+   * otherwise waits up to `waitMs` (at most 55 s) for one: woken at once by an update on this instance, reading the
+   * store every second for one made on another. Then answers with the same revision and no data. Ends early when
+   * `signal` aborts (the screen went away).
+   */
+  async function waitForUpdate(token: string, after: number, { waitMs = 0, signal }: { waitMs?: number; signal?: AbortSignal } = {}): Promise<{ revision: number; data?: Record<string, unknown> }> {
+    let session = await verifiedSession(token);
+    if (!liveFields(session.surface)) return { revision: 0 };
+    const until = Date.now() + Math.max(0, Math.min(waitMs, MAX_LIVE_WAIT_MS));
+    for (;;) {
+      const revision = session.live?.revision ?? 0;
+      // Behind or ahead (a store restored from a backup): either way, the screen takes what's stored.
+      if (revision !== after) return { revision, data: session.live?.data ?? {} };
+      const left = until - Date.now();
+      if (left <= 0 || signal?.aborted) return { revision };
+      await new Promise<void>((resolve) => {
+        const waiters = liveWaiters.get(session.id) ?? new Set();
+        liveWaiters.set(session.id, waiters);
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          waiters.delete(done);
+          if (!waiters.size && liveWaiters.get(session.id) === waiters) liveWaiters.delete(session.id);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.min(left, LIVE_CHECK_MS));
+        signal?.addEventListener("abort", done);
+        waiters.add(done);
+      });
+      session = usable(await store.getSession(session.id), "Unknown link");
+    }
+  }
+
   const api = {
-    /** For tests: the requests waiting for an update on this instance, by session. Not part of the API. */
-    [Symbol.for("ui-calling.liveWaiters")]: liveWaiters,
     store,
     /** The zone times are written in for the agent (`createUiCalling`'s `timeZone`, default UTC). */
     timeZone: opts.timeZone ?? "UTC",
@@ -1128,76 +1162,55 @@ export function createUiCalling(opts: UiCallingOptions) {
      * that link no longer works (a link finishing at the same moment may still count one more revision), `not_found`
      * when there's none. Returns how many updates the screen has had.
      */
-    async update<S extends AnySurface>(
+    async update<S extends AnySurface, K extends string | { conversationId: string }>(
       surface: S,
-      link: string | { conversationId: string },
+      link: K,
       fields: [LiveField<S>] extends [never] ? NotLive : SurfaceUpdate<S>,
       { release = [] }: { release?: LiveField<S>[] } = {},
-    ): Promise<{ revision: number }> {
+    ): Promise<K extends string ? { revision: number } : { updated: { sessionId: string; revision: number }[] }> {
+      type Out = K extends string ? { revision: number } : { updated: { sessionId: string; revision: number }[] };
       const impl = impls.get(surface.name);
       if (!impl) throw new UiCallingError("unknown_surface", `No surface ${surface.name} in createUiCalling's surfaces`);
       const own = impl.surface.live;
       if (!own?.length) throw new Error(`${surface.name} isn't live: list the fields the agent may set in its contract's \`live\``);
-      const found =
-        typeof link === "string"
-          ? await store.getSession(link)
-          : store.latestSession
-            ? await store.latestSession(link.conversationId, surface.name)
-            : store.listSessions
-              ? (await store.listSessions({})).filter((x) => x.conversationId === link.conversationId && x.surface === surface.name).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1)
-              : (() => {
-                  throw new Error("ui.update({ conversationId }) needs a store with latestSession or listSessions");
-                })();
-      const session = usable(found, typeof link === "string" ? "Unknown session" : `No ${surface.name} link in this conversation`);
-      if (session.surface !== surface.name) {
-        throw atSession(new UiCallingError("invalid_payload", `Session ${session.id} shows ${session.surface}, not ${surface.name}`), session);
+      // The screens to change: one link, or every one of this surface in the conversation that can still show it.
+      let sessions: UiSession[];
+      if (typeof link === "string") {
+        const session = usable(await store.getSession(link), "Unknown session");
+        if (session.surface !== surface.name) {
+          throw atSession(new UiCallingError("invalid_payload", `Session ${session.id} shows ${session.surface}, not ${surface.name}`), session);
+        }
+        sessions = [session];
+      } else {
+        if (!store.listSessions) throw new Error("ui.update(contract, { conversationId }) needs a store with listSessions");
+        const { conversationId } = link as { conversationId: string };
+        // The model often sends a link again: the user may be looking at any of them, so all get the change.
+        const all = (await store.listSessions({ conversationId }))
+          .filter((x) => x.conversationId === conversationId && x.surface === surface.name)
+          .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+        sessions = all.filter((x) => Date.parse(x.expiresAt) >= Date.now() && x.status !== "completed");
+        // None left: say why, from the newest (completed or expired), so the agent doesn't say it's on screen.
+        if (!sessions.length) usable(all.at(-1), `No ${surface.name} link in this conversation: open one first`);
       }
+      const at = sessions.at(-1)!;
       const given = Object.entries((fields ?? {}) as Record<string, unknown>).filter(([, v]) => v !== undefined);
       const parsed = liveInput(impl.surface).safeParse(Object.fromEntries(given));
-      if (!parsed.success) throw atSession(new UiCallingError("invalid_payload", z.prettifyError(parsed.error)), session);
+      if (!parsed.success) throw atSession(new UiCallingError("invalid_payload", z.prettifyError(parsed.error)), at);
       const freed = (release as string[]).filter((f) => !given.some(([k]) => k === f));
       const notOwn = freed.filter((f) => !own.includes(f));
-      if (notOwn.length) throw atSession(new UiCallingError("invalid_payload", `Can't release ${notOwn.join(", ")}: not in ${surface.name}'s \`live\``), session);
-      if (!given.length && !freed.length) return { revision: session.live?.revision ?? 0 };
+      if (notOwn.length) throw atSession(new UiCallingError("invalid_payload", `Can't release ${notOwn.join(", ")}: not in ${surface.name}'s \`live\``), at);
       // Only the fields given: a default in the schema must not overwrite what resolve returns.
       const values = Object.fromEntries(given.map(([k]) => [k, (parsed.data as Record<string, unknown>)[k]]));
-      return { revision: (await writeLive(session, values, freed)).revision };
+      const updated = await Promise.all(
+        sessions.map(async (session) => ({
+          sessionId: session.id,
+          // Nothing to set: no revision used up.
+          revision: !given.length && !freed.length ? (session.live?.revision ?? 0) : (await writeLive(session, values, freed)).revision,
+        })),
+      );
+      return (typeof link === "string" ? { revision: updated[0]!.revision } : { updated }) as Out;
     },
 
-    /**
-     * The screen's side of `update`, served as `GET /sessions/:token/live` by `@ui-calling/server`; you don't call it.
-     * Answers at once when the session's revision isn't `after` (the one the screen has), with every field set so far;
-     * otherwise waits up to `waitMs` (at most 55 s) for one: woken at once by an update on this instance, reading the
-     * store every second for one made on another. Then answers with the same revision and no data. Ends early when
-     * `signal` aborts (the screen went away).
-     */
-    async waitForUpdate(token: string, after: number, { waitMs = 0, signal }: { waitMs?: number; signal?: AbortSignal } = {}): Promise<{ revision: number; data?: Record<string, unknown> }> {
-      let session = await verifiedSession(token);
-      if (!liveFields(session.surface)) return { revision: 0 };
-      const until = Date.now() + Math.max(0, Math.min(waitMs, MAX_LIVE_WAIT_MS));
-      for (;;) {
-        const revision = session.live?.revision ?? 0;
-        // Behind or ahead (a store restored from a backup): either way, the screen takes what's stored.
-        if (revision !== after) return { revision, data: session.live?.data ?? {} };
-        const left = until - Date.now();
-        if (left <= 0 || signal?.aborted) return { revision };
-        await new Promise<void>((resolve) => {
-          const waiters = liveWaiters.get(session.id) ?? new Set();
-          liveWaiters.set(session.id, waiters);
-          const done = () => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", done);
-            waiters.delete(done);
-            if (!waiters.size && liveWaiters.get(session.id) === waiters) liveWaiters.delete(session.id);
-            resolve();
-          };
-          const timer = setTimeout(done, Math.min(left, LIVE_CHECK_MS));
-          signal?.addEventListener("abort", done);
-          waiters.add(done);
-        });
-        session = usable(await store.getSession(session.id), "Unknown link");
-      }
-    },
 
     /** Record an event coming from the screen, run its handler, return fresh data if any. */
     /**
@@ -1419,8 +1432,22 @@ export function createUiCalling(opts: UiCallingOptions) {
       }
     },
   };
+  // What @ui-calling/server and the repo's tests need that isn't the API: not enumerable, not on the UiCalling type.
+  Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters } satisfies UiCallingInternal });
   return api;
 }
+
+/** Where a runtime keeps what its own packages use but isn't the API (`Symbol.for`, so every copy of core agrees). */
+const INTERNAL = Symbol.for("ui-calling.internal");
+/**
+ * Not part of the stable API: the screen transport behind `GET /sessions/:token/live`, and a hook for tests. Read it
+ * as `(ui as any)[Symbol.for("ui-calling.internal")]`; only @ui-calling/server and the repo's tests do.
+ */
+export type UiCallingInternal = {
+  waitForUpdate(token: string, after: number, opts?: { waitMs?: number; signal?: AbortSignal }): Promise<{ revision: number; data?: Record<string, unknown> }>;
+  /** Requests waiting for an update on this instance, by session. */
+  liveWaiters: Map<string, Set<() => void>>;
+};
 
 export type UiCalling = ReturnType<typeof createUiCalling>;
 

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mock } from "node:test";
 import { z } from "zod";
-import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type SurfaceUpdate, type TraceStep, type UiEvent } from "@ui-calling/core";
+import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type SurfaceUpdate, type TraceStep, type UiCallingInternal, type UiEvent } from "@ui-calling/core";
 import { TwilioError, phoneSubject, validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
 import {
   callSubject,
@@ -1114,10 +1114,10 @@ await check("a voice agent fills in the case while the caller talks: the open sc
     input_schema: z.toJSONSchema(liveInput(caseScreen)),
   };
   assert.deepEqual(Object.keys((noteCase.input_schema as { properties: object }).properties), ["invoice", "amount", "request"]);
-  const runNoteCase = (input: unknown, callSid: string): Promise<{ status: string; revision?: number; code?: string; message?: string }> =>
-    // No session kept anywhere: the call's newest case screen, on whichever instance gets the tool call.
+  const runNoteCase = (input: unknown, callSid: string): Promise<{ status: string; screens?: number; code?: string; message?: string }> =>
+    // No session kept anywhere: every case screen of this call, on whichever instance gets the tool call.
     ui.update(caseScreen, { conversationId: callSid }, input as SurfaceUpdate<typeof caseScreen>).then(
-      ({ revision }) => ({ status: "shown", revision }),
+      ({ updated }) => ({ status: "shown", screens: updated.length }),
       (err) => ({ status: "error", code: err.code, message: err.message }),
     );
 
@@ -1133,7 +1133,7 @@ await check("a voice agent fills in the case while the caller talks: the open sc
   const seen: unknown[] = [];
   const screen = (async () => {
     for (let after = 0; after < 2; ) {
-      const next = await ui.waitForUpdate(token, after, { waitMs: 2000 });
+      const next = await (ui as unknown as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!.waitForUpdate(token, after, { waitMs: 2000 });
       if (next.data) seen.push({ ...(opened.data as object), ...next.data });
       after = next.revision;
     }
@@ -1148,7 +1148,7 @@ await check("a voice agent fills in the case while the caller talks: the open sc
     call.twilio({ type: "prompt", voicePrompt: t.said, last: true });
     const r = call.relay.reply();
     r.write(t.reply[0] + " ");
-    assert.deepEqual(await runNoteCase(t.note, "CA7"), { status: "shown", revision: turns.indexOf(t) + 1 });
+    assert.deepEqual(await runNoteCase(t.note, "CA7"), { status: "shown", screens: 1 });
     r.write(t.reply[1]);
     r.end();
     call.playAll();

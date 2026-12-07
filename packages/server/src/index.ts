@@ -1,7 +1,7 @@
 import { Hono, type Context, type Next } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { bodyLimit } from "hono/body-limit";
-import { UiCallingError, formatEventsForAgent, type UiCalling } from "@ui-calling/core";
+import { UiCallingError, formatEventsForAgent, type UiCalling, type UiCallingInternal } from "@ui-calling/core";
 
 /**
  * Routes the screen talks to (session, events, and files for surfaces that declare them). Mount them under any prefix:
@@ -44,6 +44,8 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   // waits for the next one (long polling). Plain JSON, so it passes tunnels and proxies that buffer streams, and
   // each request ends before serverless time limits; any instance answers it, since it reads the store.
   const liveWaitMs = opts.liveWaitMs ?? 25_000;
+  // The runtime's internal side (not on the UiCalling type, so it can change with the screen transport).
+  const internal = (ui as unknown as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!;
   app.get("/sessions/:token/live", async (c) => {
     const after = Number(c.req.query("after") ?? 0);
     if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "invalid_payload", message: "after must be a revision number" }, 400);
@@ -51,7 +53,7 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     const asked = c.req.query("wait") === undefined ? undefined : Number(c.req.query("wait"));
     if (asked !== undefined && !(Number.isSafeInteger(asked) && asked >= 0)) return c.json({ error: "invalid_payload", message: "wait must be milliseconds" }, 400);
     const waitMs = Math.min(liveWaitMs, asked ?? Infinity);
-    return c.json(await ui.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
+    return c.json(await internal.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
   });
 
   // Development only: open a screen for a test user without an agent, and see what the agent would read.

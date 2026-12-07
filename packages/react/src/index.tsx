@@ -343,8 +343,21 @@ export function SurfaceProvider(props: {
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("online", onOnline);
-    // Set once the host has cut a held request: ask the server to answer before that.
+    // Set once a host is seen cutting held requests: ask the server to answer before that. Only on a gateway's answer
+    // (502/503/504 after a long hold) or two network cuts at about the same duration: a flaky phone network or a
+    // deploy restart isn't a host limit. Doubled back after clean holds, so a one-off doesn't stick for the page's life.
     let waitMs: number | undefined;
+    let lastCut: number | undefined;
+    let clean = 0;
+    const shorten = (held: number) => {
+      const shorter = Math.max(2000, Math.floor(held * 0.6));
+      if (waitMs === undefined) {
+        console.warn(`[ui-calling] A live screen's request was cut after ${Math.round(held / 1000)} s: asking for ${Math.round(shorter / 1000)} s waits. Set \`liveWaitMs\` (uiCallingRoutes, uiCallingHandler) below your host's request timeout.`);
+      }
+      waitMs = Math.min(waitMs ?? Infinity, shorter);
+      clean = 0;
+      lastCut = undefined;
+    };
     void (async () => {
       while (!stopped) {
         if (hidden()) {
@@ -354,40 +367,49 @@ export function SurfaceProvider(props: {
         const from = live.current?.revision ?? 0;
         const started = Date.now();
         request = new AbortController();
-        try {
-          const url = `${base}/live?after=${from}${waitMs === undefined ? "" : `&wait=${waitMs}`}`;
-          const json = (await send(url, { signal: request.signal })) as { revision: number; data?: Record<string, unknown> };
+        const url = `${base}/live?after=${from}${waitMs === undefined ? "" : `&wait=${waitMs}`}`;
+        const res = await fetch(url, { signal: request.signal }).catch(() => undefined);
+        if (stopped) return;
+        const held = Date.now() - started;
+        const json = res ? await res.json().catch(() => ({})) : {};
+        if (res?.ok) {
           failures = 0;
-          if (stopped) return;
+          lastCut = undefined;
           if (json.data) {
             const released = takeLive({ revision: json.revision, data: json.data }, json.revision < from);
             if (released?.length) await reload().catch(() => {}); // what resolve says for them: only the server knows
             else if (released) setState((st) => (st.status === "ready" ? { ...st, data: withLive(st.data) } : st));
           }
+          // Held the whole wait: the host let it through. A few of those and the wait doubles back toward the server's.
+          else if (waitMs !== undefined && held >= waitMs - 500 && ++clean >= 3) {
+            waitMs = waitMs * 2 >= 25_000 ? undefined : waitMs * 2;
+            clean = 0;
+          }
           // A server that doesn't hold the request (liveWaitMs: 0) answers at once: ask every few seconds instead.
-          else if (Date.now() - started < 1000) await nap(3000);
-        } catch (err) {
-          if (stopped) return;
-          const code = (err as SurfaceActionError).code;
-          // `completed` already switched the screen in send(); an expired link can't change any more.
-          if (code === "expired") setState((st) => ({ status: "expired", locale: st.locale }));
-          // Only an answer about the link itself is final; a proxy's timeout or a server restart is worth another try.
-          if (code && ["expired", "completed", "not_found", "other_device", "verification_required"].includes(code)) return;
-          if (hidden()) continue; // dropped on purpose
-          const held = Date.now() - started;
-          // Held a while, then failed: a host or gateway that cuts requests sooner than the server waits. Ask for
-          // shorter waits from now on, at once, instead of backing off into updates that come half a minute late.
-          if (held >= 5000 && (waitMs === undefined || held < waitMs + 2000)) {
-            const shorter = Math.max(2000, Math.floor(held * 0.6));
-            if (waitMs === undefined) {
-              console.warn(`[ui-calling] A live screen's request was cut after ${Math.round(held / 1000)} s: asking for ${Math.round(shorter / 1000)} s waits. Set \`liveWaitMs\` (uiCallingRoutes, uiCallingHandler) below your host's request timeout.`);
-            }
-            waitMs = Math.min(waitMs ?? Infinity, shorter);
+          if (!json.data && held < 1000) await nap(3000);
+          continue;
+        }
+        if (!res && hidden()) continue; // dropped on purpose
+        const code = json.error as string | undefined;
+        // An answer about the link itself is final.
+        if (code === "completed") return setState((st) => ({ status: "completed", locale: st.locale }));
+        if (code === "expired") return setState((st) => ({ status: "expired", locale: st.locale }));
+        if (code && ["not_found", "other_device", "verification_required"].includes(code)) return;
+        if (held >= 5000) {
+          // A gateway timing out the held request, or a cut at the same length as the last one: a host limit.
+          if (res && [502, 503, 504].includes(res.status)) {
+            shorten(held);
             continue;
           }
-          failures++;
-          await nap(Math.min(30_000, 1000 * 2 ** failures));
+          if (!res && lastCut !== undefined && Math.abs(held - lastCut) <= Math.max(1000, lastCut * 0.2)) {
+            shorten(held);
+            continue;
+          }
+          if (!res) lastCut = held;
         }
+        // A restart, a dropped connection: try again, waiting longer each time.
+        failures++;
+        await nap(Math.min(30_000, 1000 * 2 ** failures));
       }
     })();
     return () => {
@@ -397,7 +419,7 @@ export function SurfaceProvider(props: {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
     };
-  }, [state.status, state.live, base, send, withLive, takeLive, reload]);
+  }, [state.status, state.live, base, withLive, takeLive, reload]);
 
   useEffect(() => {
     if (state.status !== "ready") return;

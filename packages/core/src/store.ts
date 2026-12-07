@@ -65,11 +65,6 @@ export interface UiStore {
    * make its read and write one atomic step too.
    */
   mergeLive?(id: string, patch: Record<string, unknown>, at: string, release?: string[]): Promise<LiveState | undefined>;
-  /**
-   * Optional: the newest session of `surface` in a conversation, finished or not, so `ui.update` can find a screen by
-   * `{ conversationId }`. Without it, the runtime looks through `listSessions`.
-   */
-  latestSession?(conversationId: string, surface: string): Promise<UiSession | undefined>;
   /** Events come back from `listEvents` in the order they were appended. */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */
@@ -86,8 +81,12 @@ export interface UiStore {
   claimEventKey?(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim>;
   finishEventKey?(sessionId: string, key: string, eventId: string | undefined): Promise<void>;
   releaseEventKey?(sessionId: string, key: string): Promise<void>;
-  /** Optional. Lets the runtime re-arm abandon timers for screens left open across a restart, and `ui.sweep()` find them. */
-  listSessions?(query: { status?: SessionStatus }): Promise<UiSession[]>;
+  /**
+   * Optional. Lets the runtime re-arm abandon timers for screens left open across a restart, `ui.sweep()` find them,
+   * and `ui.update(contract, { conversationId })` find a conversation's screens. Honor `conversationId` so that last
+   * one doesn't read every session (the runtime filters again, so a store that ignores it still works).
+   */
+  listSessions?(query: { status?: SessionStatus; conversationId?: string }): Promise<UiSession[]>;
   /**
    * Optional, all four together: needed only by surfaces that declare `files`. Bytes can live elsewhere
    * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order.
@@ -240,15 +239,8 @@ export class MemoryStore implements UiStore {
     if (this.turns.get(conversationId)?.holder === holder) this.turns.delete(conversationId);
   }
 
-  async latestSession(conversationId: string, surface: string) {
-    let found: UiSession | undefined;
-    // Map order is insertion order: the last match is the newest.
-    for (const s of this.sessions.values()) if (s.conversationId === conversationId && s.surface === surface) found = s;
-    return found;
-  }
-
-  async listSessions({ status }: { status?: SessionStatus }) {
-    return [...this.sessions.values()].filter((s) => !status || s.status === status);
+  async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+    return [...this.sessions.values()].filter((s) => (!status || s.status === status) && (!conversationId || s.conversationId === conversationId));
   }
 
   async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {
