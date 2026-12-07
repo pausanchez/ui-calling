@@ -547,11 +547,11 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   /** Hand one step to `onTrace`. Tracing never fails or slows the request. */
-  function trace(session: UiSession, step: Omit<TraceStep, "at" | "sessionId" | "conversationId" | "surface">) {
+  function trace(session: UiSession, step: Omit<TraceStep, "at" | "sessionId" | "conversationId" | "surface">, at = new Date()) {
     if (!opts.onTrace) return;
     try {
       const out = {
-        at: new Date().toISOString(),
+        at: at.toISOString(),
         sessionId: session.id,
         conversationId: session.conversationId,
         surface: session.surface,
@@ -901,17 +901,23 @@ export function createUiCalling(opts: UiCallingOptions) {
     /**
      * Report that the reply to a screen event reached the user, so `onTrace` gets a `reply.delivered` step for that
      * event's link with how long it took: the time from the tap to the agent's answer, the latency people feel.
-     * `speakScreenEvents` from `@ui-calling/twilio/voice` calls it for you. Never throws.
+     * `at` is when it reached them (default now): the step's time, where its span ends. `speakScreenEvents` from
+     * `@ui-calling/twilio/voice` calls it for you. Never throws.
      */
-    traceReply(event: UiEvent, timing: Partial<ReplyTiming> = {}) {
+    traceReply(event: UiEvent, timing: Partial<ReplyTiming> = {}, at: number | Date = Date.now()) {
       const session = { id: event.sessionId, conversationId: event.conversationId, surface: event.surface, traceparent: event.traceparent };
-      trace(session as UiSession, {
-        step: "reply.delivered",
-        type: event.type,
-        eventId: event.id,
-        ...timing,
-        ms: timing.ms ?? Math.max(0, Date.now() - Date.parse(event.at)),
-      });
+      const when = new Date(at);
+      trace(
+        session as UiSession,
+        {
+          step: "reply.delivered",
+          type: event.type,
+          eventId: event.id,
+          ...timing,
+          ms: timing.ms ?? Math.max(0, when.getTime() - Date.parse(event.at)),
+        },
+        when,
+      );
     },
     /** Like the `onSilentWake` option, from code that imports `ui`. Returns a function that unsubscribes. */
     onSilentWake(handler: (silent: SilentWake) => void | Promise<void>) {

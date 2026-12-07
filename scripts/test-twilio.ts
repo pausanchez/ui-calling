@@ -28,10 +28,12 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number } = {}) {
   const sent: any[] = [];
   const prompts: string[] = [];
   const interrupts: { heard: string; reply?: RelayReply }[] = [];
+  const preempted: { heard: string; reply: RelayReply }[] = [];
   const relay = conversationRelay({
     send: (json) => sent.push(JSON.parse(json)),
     onPrompt: (text) => prompts.push(text),
     onInterrupt: (heard, reply) => interrupts.push({ heard, reply }),
+    onPreempted: (heard, reply) => preempted.push({ heard, reply }),
     quietMs: opts.quietMs ?? 0,
     audioTimeoutMs: opts.audioTimeoutMs,
   });
@@ -40,7 +42,7 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number } = {}) {
   const tokens = () => sent.filter((m) => m.type === "text").map((m) => m.token + (m.last ? "|" : ""));
   // Twilio reports what it just played, many times per reply; one that ends a sentence marks the end of it.
   const played = (text: string) => twilio({ type: "info", name: "tokensPlayed", value: text });
-  return { relay, sent, prompts, interrupts, twilio, speaking, tokens, played };
+  return { relay, sent, prompts, interrupts, preempted, twilio, speaking, tokens, played };
 }
 
 await check("twiml: ConversationRelay with speaker events on by default, escaped, with parameters", () => {
@@ -169,7 +171,7 @@ await check("say: cutIn replaces what the agent is saying; close() resolves pend
   assert.ok(!c.tokens().includes("Nunca llega."));
 });
 
-await check("say preempt: replaces the rest of the reply at the end of the sentence playing, never mid-sentence", async () => {
+await check("say preempt: closes the reply's message, then replaces its rest at the end of the sentence playing", async () => {
   const c = fakeCall();
   const r = c.relay.reply();
   r.write("Tengo tu caso. Laura te llamará en seis minutos. Mientras tanto, revisa tu correo. ");
@@ -178,62 +180,58 @@ await check("say preempt: replaces the rest of the reply at the end of the sente
   c.played("Laura te"); // the second sentence is playing
   let sent = false;
   const p = c.relay.say("Ya veo la factura en la pantalla.", { preempt: true }).then((ok) => (sent = ok));
-  assert.equal(r.stopped, true, "the model stops now: nothing more goes out after the sentence we let finish");
-  assert.equal(r.heard, "Tengo tu caso. Laura te llamará en seis minutos. —", "what the caller will have heard");
+  assert.equal(r.stopped, true, "the model stops now: nothing more goes out");
+  // `last: true` ends the reply's message, so the comment is a new one, which is what `preemptible` lets replace it.
+  assert.deepEqual(c.tokens(), ["Tengo tu caso.", "Laura te llamará en seis minutos.", "Mientras tanto, revisa tu correo.", "|"]);
   r.write("Y otra cosa. ");
   await tick();
   assert.equal(sent, false, "waits for the sentence playing to end");
+  assert.equal(r.heard, undefined, "not known yet");
   c.played("Laura te llamará en seis minutos.");
   await p;
-  assert.deepEqual(c.tokens(), [
-    "Tengo tu caso.",
-    "Laura te llamará en seis minutos.",
-    "Mientras tanto, revisa tu correo.",
-    "Ya veo la factura en la pantalla.",
-    "|",
-  ]);
-  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible), "Twilio replaces the queued rest with it");
+  assert.deepEqual(c.tokens().slice(4), ["Ya veo la factura en la pantalla.", "|"]);
+  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible));
+  assert.equal(r.heard, "Tengo tu caso. Laura te llamará en seis minutos. —", "the rest never played");
+  assert.deepEqual(c.preempted, [{ heard: r.heard, reply: r }], "onPreempted: correct the history");
 });
 
-await check("say preempt: waits while the caller speaks (Twilio drops text sent then), and before any audio just stops the model", async () => {
-  const c = fakeCall();
-  c.speaking("client", true);
-  const p = c.relay.say("Ha llegado tu factura.", { preempt: true });
-  c.played("x."); // a sentence end doesn't matter while they speak
-  await tick();
-  assert.deepEqual(c.tokens(), []);
-  c.speaking("client", false);
-  await p;
-  assert.deepEqual(c.tokens(), ["Ha llegado tu factura.", "|"]);
-
-  const d = fakeCall();
-  const r = d.relay.reply(); // the model is still writing its first sentence
-  r.write("Déjame mir");
-  assert.equal(await d.relay.say("Ya la veo.", { preempt: true }), true);
-  assert.equal(r.stopped, true);
-  assert.equal(r.heard, "", "nothing of it was heard");
-  assert.deepEqual(d.tokens(), ["Ya la veo.", "|"]);
-});
-
-await check("say preempt: without tokensPlayed text it can't see sentence ends, so it waits for the agent to finish", async () => {
+await check("say preempt: a reply whose audio hasn't started goes first; so does all of it without tokensPlayed text", async () => {
+  // The model is still writing its first sentence: the caller's answer isn't dropped.
   const c = fakeCall();
   const r = c.relay.reply();
-  r.write("Uno. Dos. ");
+  r.write("Déjame mir");
+  const p = c.relay.say("Ya la veo.", { preempt: true });
+  assert.equal(r.stopped, false);
+  r.write("arlo. ");
   r.end();
   c.speaking("agent", true);
-  const p = c.relay.say("Tres.", { preempt: true });
-  assert.equal(r.heard, "Uno. Dos.", "all of it plays");
-  await tick();
-  assert.equal(c.tokens().length, 3);
   c.speaking("agent", false);
   await p;
-  assert.deepEqual(c.tokens().slice(3), ["Tres.", "|"]);
+  assert.deepEqual(c.tokens(), ["Déjame mirarlo.", "|", "Ya la veo.", "|"]);
+  assert.equal(c.preempted.length, 0);
+
+  // No tokensPlayed text yet on this call: no sentence ends to wait for, so it never cuts.
+  const d = fakeCall();
+  const s = d.relay.reply();
+  s.write("Su pedido llega mañana. ");
+  d.speaking("agent", true);
+  const q = d.relay.say("Veo la foto.", { preempt: true });
+  s.write("Y el reembolso es de veinte euros. ");
+  s.end();
+  assert.equal(s.stopped, false);
+  await tick();
+  d.speaking("agent", false);
+  await q;
+  assert.deepEqual(d.tokens(), ["Su pedido llega mañana.", "Y el reembolso es de veinte euros.", "|", "Veo la foto.", "|"]);
 });
 
-await check("say preempt: a reply to something the caller said afterwards is answered first", async () => {
+await check("say preempt: waits while the caller speaks (Twilio drops text sent then); their next question is answered first", async () => {
   const c = fakeCall({ quietMs: 30 });
   c.speaking("client", true);
   const p = c.relay.say("Ya tengo tu factura.", { preempt: true });
+  c.played("x."); // a sentence end doesn't matter while they speak
+  await tick();
+  assert.deepEqual(c.tokens(), []);
   c.speaking("client", false);
   const r = c.relay.reply(); // their question, within quietMs
   r.write("Son cuarenta euros. ");
@@ -248,15 +246,56 @@ await check("say preempt: a reply to something the caller said afterwards is ans
   assert.deepEqual(c.tokens().slice(-2), ["Ya tengo tu factura.", "|"]);
 });
 
-await check("say onPlay: when Twilio reports the audio started", async () => {
+await check("say preempt: a second comment waits behind the first instead of replacing it", async () => {
   const c = fakeCall();
-  let at = 0;
+  const r = c.relay.reply();
+  r.write("Uno. Dos. Tres. ");
+  r.end();
+  c.speaking("agent", true);
+  c.played("Un");
+  const results: boolean[] = [];
+  const a = c.relay.say("Comentario A.", { preempt: true }).then((ok) => results.push(ok));
+  const b = c.relay.say("Comentario B.", { preempt: true }).then((ok) => results.push(ok));
+  c.played("Uno.");
+  await a;
+  assert.deepEqual(c.tokens().slice(4), ["Comentario A.", "|"], "A replaces Dos and Tres; B isn't sent with it");
+  assert.equal(r.heard, "Uno. —");
+  c.played("Comentario A.");
+  await tick();
+  assert.equal(c.tokens().length, 6, "A isn't replaced");
+  c.speaking("agent", false);
+  await b;
+  assert.deepEqual(c.tokens().slice(6), ["Comentario B.", "|"]);
+  assert.deepEqual(results, [true, true]);
+});
+
+await check("say preempt: if the caller cuts in before the sentence ends, that's what they heard", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno. Dos. ");
+  r.end();
+  c.speaking("agent", true);
+  c.played("Un");
+  const p = c.relay.say("Comentario.", { preempt: true });
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno" });
+  assert.equal(r.heard, "Uno —");
+  assert.equal(c.interrupts[0]!.reply, r);
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await p;
+  assert.deepEqual(c.tokens().slice(-2), ["Comentario.", "|"]);
+  assert.equal(c.preempted.length, 0);
+});
+
+await check("say onPlay: when Twilio reports the audio started, or undefined after audioTimeoutMs", async () => {
+  const c = fakeCall();
+  let at: number | undefined = 0;
   await c.relay.say("Hola.", { onPlay: (t) => (at = t) });
   assert.equal(at, 0);
   c.speaking("agent", true);
-  assert.ok(at > 0);
+  assert.ok(at! > 0);
   // While the agent was already speaking (a preempt), its tokensPlayed says when ours started.
-  let at2 = 0;
+  let at2: number | undefined = 0;
   const r = c.relay.reply();
   r.write("Algo largo. Y más. ");
   c.played("Hola.");
@@ -264,7 +303,13 @@ await check("say onPlay: when Twilio reports the audio started", async () => {
   c.played("Algo largo.");
   await p;
   c.played("La foto se");
-  assert.ok(at2 > 0);
+  assert.ok(at2! > 0);
+
+  const d = fakeCall({ audioTimeoutMs: 20 });
+  let at3: number | undefined = 0;
+  await d.relay.say("Nadie lo oye.", { onPlay: (t) => (at3 = t) });
+  await tick(30);
+  assert.equal(at3, undefined);
 });
 
 await check("a new reply stops the previous one; end() sends handoff data", () => {
@@ -449,6 +494,8 @@ await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken,
   assert.equal(delivered.channel, "voice");
   assert.ok(delivered.turnMs! >= 4 && delivered.waitMs! >= 0 && delivered.audioMs! >= 0);
   assert.ok(delivered.ms! >= delivered.turnMs! + delivered.waitMs!, "tap to voice covers the model and the wait");
+  const tapped = t!.events.at(-1)!;
+  assert.equal(Date.parse(delivered.at) - Date.parse(tapped.at), delivered.ms, "the step's time is when the voice started");
   c.speaking("agent", false);
 
   // Another call's events, and a turn that stays silent, say nothing.

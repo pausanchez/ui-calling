@@ -39,14 +39,26 @@ const ui = createUiCalling({ surfaces, baseUrl, store, deliverLinks: "sms" });
 
 wss.on("connection", (ws) => {
   const history = [];
+  /** Each reply's entry in the history, to correct it to what the caller heard. */
+  const entries = new Map();
   let who;
   const relay = conversationRelay({
     send: (json) => ws.send(json),
     onSetup: (setup) => (who = { conversationId: setup.callSid, subject: callSubject(setup) }),
-    onPrompt: (text) => answer(text),
+    // One turn at a time, with the screen's comments too (below): they never write to the history at once.
+    onPrompt: (text) => ui.turn(who.conversationId, () => answer(text)).catch(console.error),
+    // The caller cut in, or a comment from the screen replaced the end of a reply, maybe after its turn ended:
+    // keep only what they heard.
+    onInterrupt: (heard, reply) => keepHeard(reply, heard),
+    onPreempted: (heard, reply) => keepHeard(reply, heard),
   });
   ws.on("message", (data) => relay.receive(String(data)));
   ws.on("close", () => relay.close());
+
+  function keepHeard(reply, heard) {
+    const entry = reply && entries.get(reply);
+    if (entry) entry.content = heard;
+  }
 
   async function answer(text) {
     history.push({ role: "user", content: text });
@@ -55,9 +67,10 @@ wss.on("connection", (ws) => {
     stream.on("text", (delta) => (reply.stopped ? stream.abort() : reply.write(delta)));
     const message = await stream.finalMessage().catch(() => null); // aborted when the caller cut in
     reply.end();
-    // Keep what the caller heard: after an interrupt that's `reply.heard`, not what the model wrote.
-    const said = reply.stopped ? reply.heard : reply.text;
-    if (said) history.push({ role: "assistant", content: said });
+    // What the caller heard, if they already cut in; otherwise what was said, corrected later by keepHeard.
+    const entry = { role: "assistant", content: reply.heard ?? reply.text };
+    if (entry.content) history.push(entry);
+    entries.set(reply, entry);
     // Tool calls: run them, text the link, and let the model say it's on its way.
     for (const block of message?.content ?? []) {
       if (block.type !== "tool_use") continue;
@@ -99,15 +112,16 @@ const stop = speakScreenEvents(ui, relay, {
 ws.on("close", () => (stop(), relay.close()));
 ```
 
-Run the caller's own turns in `ui.turn(setup.callSid, …)` too, so a tap and a question never write to the history at once.
+`answer()` above already runs in `ui.turn`, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
 
 When the comment goes out:
 
 - **The caller is speaking:** it waits. Twilio drops text sent while they speak, without a word.
-- **The agent is speaking:** the reply stops (`reply.stopped`, so abort the stream as after an interrupt) and the comment goes out when the sentence playing ends, in place of the rest. `reply.heard` is what the caller will have heard: keep it in your history. Pass `preempt: false` to wait until the agent has finished instead.
-- **The caller asked something after the tap:** their answer goes first, then the comment.
+- **The agent's reply is playing:** the model stops (`reply.stopped`, so a stream still running aborts), the reply's message is closed, and the comment goes out when the sentence playing ends, in place of the rest. `onPreempted(heard, reply)` then says what the caller heard: `keepHeard` corrects the history, as after an interrupt. Pass `preempt: false` to wait until the agent has finished instead.
+- **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, whole, then the comment.
+- **A second comment** waits behind the first rather than replacing it.
 
-It finds where sentences end from Twilio's `tokensPlayed` events, on by default in `conversationRelayTwiml`. Without them it waits for the agent to finish. `relay.say(text, { preempt: true })` does the same for text you write yourself.
+It finds where sentences end from the text in Twilio's `tokensPlayed` events, on by default in `conversationRelayTwiml`. Until it has seen some on the call, it never replaces anything: the comment waits for the agent to finish. `relay.say(text, { preempt: true })` does the same for text you write yourself.
 
 The prompt for the voice turn differs from the chat one: in a chat, a success the screen already showed gets `stay_silent`; on a call the caller waits in silence, so hearing the agent notice what they did is the point. It asks for words to be spoken: no URLs, lists or IDs. What `turn` returns is also cleaned (`cleanReply`, markdown removed) before it's said.
 
