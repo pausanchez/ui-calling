@@ -348,8 +348,11 @@ export function SurfaceProvider(props: {
     // deploy restart isn't a host limit. Doubled back after clean holds, so a one-off doesn't stick for the page's life.
     let waitMs: number | undefined;
     let lastCut: number | undefined;
+    // How long the host let the last cut request run: a wait growing back stays under it, or it would cut again.
+    let cutAt: number | undefined;
     let clean = 0;
     const shorten = (held: number) => {
+      cutAt = held;
       const shorter = Math.max(2000, Math.floor(held * 0.6));
       if (waitMs === undefined) {
         console.warn(`[ui-calling] A live screen's request was cut after ${Math.round(held / 1000)} s: asking for ${Math.round(shorter / 1000)} s waits. Set \`liveWaitMs\` (uiCallingRoutes, uiCallingHandler) below your host's request timeout.`);
@@ -382,7 +385,10 @@ export function SurfaceProvider(props: {
           }
           // Held the whole wait: the host let it through. A few of those and the wait doubles back toward the server's.
           else if (waitMs !== undefined && held >= waitMs - 500 && ++clean >= 3) {
-            waitMs = waitMs * 2 >= 25_000 ? undefined : waitMs * 2;
+            const ceiling = Math.floor((cutAt ?? Infinity) * 0.9);
+            const next = Math.min(waitMs * 2, ceiling);
+            if (next >= 25_000) waitMs = undefined; // the host lets the server's own wait through
+            else if (next > waitMs) waitMs = next;
             clean = 0;
           }
           // A server that doesn't hold the request (liveWaitMs: 0) answers at once: ask every few seconds instead.

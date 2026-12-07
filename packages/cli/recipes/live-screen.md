@@ -57,7 +57,7 @@ async function runNoteCase(input: unknown, who: Who) {
 }
 ```
 
-`ui.update` is typed by the contract: a field outside `live`, a wrong type, or a surface without `live` fails at typecheck. At runtime it's checked again with the same schema (`invalid_payload`), since the model's input is only JSON. With none open it throws, so the model doesn't say "it's on your screen" when it isn't. To aim at one link, pass its `sessionId` (from `runTool`'s `link`) instead of `{ conversationId }`.
+`ui.update` is typed by the contract: a field outside `live`, a wrong type, or a surface without `live` fails at typecheck. At runtime it's checked again with the same schema (`invalid_payload`), since the model's input is only JSON. With none open it throws, so the model doesn't say "it's on your screen" when it isn't. Across several links it isn't all-or-nothing: if the store fails midway, links already written keep the change, so on an error retry the same call. To aim at one link, pass its `sessionId` (from `runTool`'s `link`) instead of `{ conversationId }`.
 
 When the user corrects a field the agent set, save their value as yours and hand the field back, so `resolve`'s value shows:
 
@@ -105,7 +105,7 @@ Each action's answer carries the revision its data was made with, and the screen
 - **A finished or expired link refuses updates** (`completed`, `expired`). Tell the model, so it doesn't say "it's on your screen" when it isn't. The check and the write aren't one step: an update landing in the same instant the user finishes is stored, and nobody sees it.
 - **Several instances.** `{ conversationId }` finds the screens through the store, so the tool call can run anywhere. Concurrent updates all land with `sqliteStore` (processes sharing one file) and `postgresStore`; a custom store needs `mergeLive` for that (GUIDE, "Persistence").
 - **Each visible live screen holds a request open,** and while it waits, reads the session from the store once a second: 1,000 screens open at once is about 1,000 reads a second, by primary key. On serverless it's also function time while the user watches. Screens without `live` hold nothing.
-- **Hosts that cut requests sooner.** Keep `liveWaitMs` under your platform's limit (`0` turns it into polling every 3 s). If a proxy cuts them anyway (a 502/503/504 after 5 s or more of waiting, or two cuts at about the same length), `SurfaceProvider` asks for shorter waits at once and warns once in the console with the value to set, instead of falling back to slow retries. A flaky network or a restart only retries with backoff, and after three full waits the wait grows back.
+- **Hosts that cut requests sooner.** Keep `liveWaitMs` under your platform's limit (`0` turns it into polling every 3 s). If a proxy cuts them anyway (a 502/503/504 after 5 s or more of waiting, or two cuts at about the same length), `SurfaceProvider` asks for shorter waits at once and warns once in the console with the value to set, instead of falling back to slow retries. A flaky network or a restart only retries with backoff, and after three full waits the wait grows back, staying under 90% of the length the host cut at.
 - **An update counts as activity for abandon.** A caller watching the case fill in isn't abandoning it; the idle time starts again from the last update.
 
 ## In the ui-calling repo
