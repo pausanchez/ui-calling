@@ -35,6 +35,7 @@ const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
  *   ends and the rest is dropped, and in a pause the segment that hadn't started is dropped whole;
  * - `stall()` holds the reports (one stopped for 7 s), and `stall(false)` sends them as one, batched;
  * - text sent while the caller speaks, or before an interrupt, is gone.
+ * Its events have no times, so the relay keeps two sentences at Twilio (`aheadSentences`), not 2.5 s of audio.
  */
 function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitMs?: number; greeting?: boolean; gaps?: boolean } = {}) {
   const sent: any[] = [];
@@ -77,6 +78,7 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitM
     quietMs: opts.quietMs ?? 0,
     audioTimeoutMs: opts.audioTimeoutMs,
     answerWaitMs: opts.answerWaitMs ?? 0,
+    aheadSentences: 2,
   });
   const twilio = (msg: any) => {
     if (msg.type === "interrupt") (audio.length = 0), (agentOn = false), (pause = false);
@@ -147,7 +149,9 @@ async function timedCall(sentences: string[]): Promise<number[]> {
   const starts: number[] = [];
   const ends: number[] = [];
   let r!: RelayReply;
+  // Twenty times faster than any voice, so the audio estimate can't time it: two sentences at Twilio instead.
   const relay = conversationRelay({
+    aheadSentences: 2,
     send: (json) => {
       const m = JSON.parse(json);
       if (m.type === "text" && m.token) queue.push({ text: m.token, at: performance.now() });
@@ -692,38 +696,41 @@ function replayCall(
   }
 }
 
-await check("pacing, replayed from a real call: two sentences at Twilio, through late, early and stalled reports", () => {
+/** The pacing these calls ran with: two sentences at Twilio. */
+const TWO = { opts: { aheadSentences: 2 } };
+
+await check("aheadSentences, replayed from a real call: two sentences at Twilio, through late, early and stalled reports", () => {
   let comment: number | undefined = 0;
   const { problems, tokens } = replayCall(CALL_A, 57100, {
     30000: (relay) => void relay.say("Ya veo la foto.", { onPlay: (t) => (comment = t) }),
-  });
+  }, TWO);
   assert.deepEqual(problems, []);
   // The batched report at 53361 matched, so Frase cinco's at 57000 did too, and the say() behind it started then.
   assert.equal(comment, 57000);
   assert.deepEqual(tokens, [...CALL_A.sentences, "|", "Ya veo la foto.", "|"], "all five went, each once, Frase cinco during the 9 s with no report");
 });
 
-await check("pacing, replayed from a real call: the tap at 33272 goes right behind Frase uno and Frase dos", () => {
+await check("aheadSentences, replayed from a real call: the tap at 33272 goes right behind Frase uno and Frase dos", () => {
   const { problems, tokens } = replayCall(CALL_A, 45000, {
     33250: (relay) => void relay.say("Ya veo la foto en la pantalla.", { preempt: true }),
-  });
+  }, TWO);
   assert.deepEqual(problems, []);
   assert.deepEqual(tokens, [CALL_A.sentences[0], CALL_A.sentences[1], "|", "Ya veo la foto en la pantalla.", "|"]);
 });
 
-await check("pacing, replayed from the paced call: the tap at 243491 goes behind uno and dos; nothing more piles up", () => {
+await check("aheadSentences, replayed from the paced call: the tap at 243491 goes behind uno and dos; nothing more piles up", () => {
   const comment = "Comentario de la pantalla: ya veo que has subido la factura.";
-  const tapped = replayCall(CALL_A_PACED, 254000, { 243500: (relay) => void relay.say(comment, { preempt: true }) });
+  const tapped = replayCall(CALL_A_PACED, 254000, { 243500: (relay) => void relay.say(comment, { preempt: true }) }, TWO);
   assert.deepEqual(tapped.problems, []);
   assert.deepEqual(tapped.tokens, [LONG_REPLY[0], LONG_REPLY[1], "|", comment, "|"]);
   // Without the tap: Frase tres goes once uno is reported, cuatro once dos is, never three ahead.
-  const plain = replayCall(CALL_A_PACED, 250500);
+  const plain = replayCall(CALL_A_PACED, 250500, {}, TWO);
   assert.deepEqual(plain.problems, []);
   assert.deepEqual(plain.tokens, LONG_REPLY.slice(0, 4));
 });
 
-await check("aheadMs, replayed from both calls: about 2.5 s of audio at Twilio, never dry", () => {
-  const ahead = { opts: { aheadMs: 2500 } };
+await check("default pacing (aheadMs 2500), replayed from both calls: about 2.5 s of audio at Twilio, never dry", () => {
+  const ahead = {};
   assert.deepEqual(replayCall(CALL_A_PACED, 250500, {}, ahead).problems, [], "paced call A");
   // Call 1 spoke slower than the estimate (1.8 s after a comma) and some reports came before their audio, so for
   // a few seconds Twilio held three. Slow speech only makes a comment wait longer; nothing is cut or left silent.
@@ -735,14 +742,14 @@ await check("aheadMs, replayed from both calls: about 2.5 s of audio at Twilio, 
   // A tap early in Frase dos: Frase tres wasn't at Twilio yet, so the comment follows dos. With two sentences it was.
   const tap = { 245200: (relay: ReturnType<typeof conversationRelay>) => void relay.say("Ya veo la foto.", { preempt: true }) };
   assert.deepEqual(replayCall(CALL_A_PACED, 246000, tap, ahead).tokens, [LONG_REPLY[0], LONG_REPLY[1], "|", "Ya veo la foto.", "|"]);
-  assert.deepEqual(replayCall(CALL_A_PACED, 246000, tap).tokens, [...LONG_REPLY.slice(0, 3), "|", "Ya veo la foto.", "|"]);
+  assert.deepEqual(replayCall(CALL_A_PACED, 246000, tap, TWO).tokens, [...LONG_REPLY.slice(0, 3), "|", "Ya veo la foto.", "|"]);
 });
 
-await check("aheadMs: a short sentence playing doesn't hold the next back (test D: its onset stalled 0.5–1.7 s)", async () => {
+await check("default pacing: a short sentence playing doesn't hold the next back (test D: its onset stalled 0.5–1.7 s)", async () => {
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
   try {
     const sent: string[] = [];
-    const relay = conversationRelay({ aheadMs: 2500, quietMs: 0, send: (j) => void (JSON.parse(j).token && sent.push(JSON.parse(j).token.trim())) });
+    const relay = conversationRelay({ quietMs: 0, send: (j) => void (JSON.parse(j).token && sent.push(JSON.parse(j).token.trim())) });
     relay.receive(JSON.stringify({ type: "info", name: "tokensPlayed", value: "Hola." }));
     await relay.say("Versión tres.");
     const r = relay.reply();
@@ -830,7 +837,7 @@ await check("pacing: follows reports by letters, one character at a time (İ, Σ
   assert.equal(a.heard, undefined);
 });
 
-await check("pacing: no gap between sentences on a timed Twilio, unless a sentence is shorter than its text to speech", async () => {
+await check("aheadSentences: no gap between sentences on a timed Twilio, unless a sentence is shorter than its text to speech", async () => {
   // Scaled 1/20: 3.5 ms per character spoken (~14 a second), 18 ms from text to audio (~350 ms).
   const gaps = await timedCall([
     "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
