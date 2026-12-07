@@ -69,6 +69,20 @@ export function otelTrace(options: OtelTraceOptions = {}) {
         span.end();
         return;
       }
+      case "reply.delivered": {
+        // From the tap to the agent's answer reaching the user: on a call, the latency the caller feels.
+        const end = Date.parse(s.at);
+        const ms = s.ms ?? 0;
+        const span = start(`ui-calling reply ${s.type}`, s, {
+          "ui_calling.reply.ms": ms,
+          ...(s.turnMs !== undefined ? { "ui_calling.reply.turn_ms": s.turnMs } : {}),
+          ...(s.waitMs !== undefined ? { "ui_calling.reply.wait_ms": s.waitMs } : {}),
+          ...(s.audioMs !== undefined ? { "ui_calling.reply.audio_ms": s.audioMs } : {}),
+          ...(s.channel ? { "ui_calling.reply.channel": s.channel } : {}),
+        }, undefined, end - ms);
+        span.end(end);
+        return;
+      }
       case "event.recorded":
       case "event.repeat":
       case "event.failed": {

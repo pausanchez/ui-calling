@@ -1,8 +1,8 @@
 # @ui-calling/twilio
 
-A voice agent on Twilio opens ui-calling screens the way a chat agent does. The caller gets the link by SMS while the agent keeps talking. What they do on the screen comes back to the agent, and the agent says it out loud, once nobody is talking.
+A voice agent on Twilio opens ui-calling screens the way a chat agent does. The caller gets the link by SMS while the agent keeps talking. What they do on the screen comes back to the agent, and the agent says it out loud: after the caller stops talking, and in place of the rest of its own reply if it was speaking (`speakScreenEvents`).
 
-No dependencies: the Twilio REST calls are plain `fetch`.
+No Twilio SDK: the REST calls are plain `fetch`. Its only dependency is `@ui-calling/core`.
 
 ## When to use it
 
@@ -19,7 +19,7 @@ npm install @ui-calling/twilio
 
 | Entry | What |
 |---|---|
-| `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted once nobody is talking; after an interrupt, `heard` is what the caller actually heard. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
+| `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted, never over the caller and queued behind the agent's reply, or with `preempt` in place of what the reply hadn't said yet, never mid-sentence; after an interrupt or a preempt, `heard` is what the caller actually heard. `speakScreenEvents()` turns screen events into spoken comments. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
 | `@ui-calling/twilio/sms` | `sendSms()`: the screen's link, to the caller's phone |
 | `@ui-calling/twilio` | `validateTwilioSignature()` for webhooks and the WebSocket, `phoneSubject()`, `TwilioError`, and the `TwilioCredentials` type (API key or Auth Token) |
 
