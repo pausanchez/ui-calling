@@ -203,7 +203,35 @@ export type RelayReply = {
   readonly stopped: boolean;
 };
 
-export type ConversationRelayOptions = {
+export type ConversationRelayOptions = ConversationRelayBaseOptions & RelayPacing;
+
+/**
+ * How much of a reply the relay keeps at Twilio; the rest waits on your server, so a `say(…, { preempt: true })` can
+ * go in its place. One or the other, never both. Pacing needs `tokens-played` events with text (on by default in
+ * `conversationRelayTwiml`): without them all of a reply goes at once.
+ */
+export type RelayPacing =
+  | {
+      /**
+       * About this much of a reply's estimated audio (ms), plus the rest of the sentence that crosses it; more when
+       * the voice is slower than the estimate, which is tuned to Twilio's Spanish voice. Text to speech needs about 2 s
+       * from receiving a sentence before it can play all of it: with less, Twilio says the sentence's first words and
+       * then stops while it makes the rest. Default 2500.
+       */
+      aheadMs?: number;
+      aheadSentences?: never;
+    }
+  | {
+      aheadMs?: never;
+      /**
+       * This many sentences, the one playing included, whatever their length: for a voice much slower or faster than
+       * the `aheadMs` estimate. At least 1. 2 never clipped a sentence's start on calls, though a comment can wait for
+       * two long sentences; 1 did, by up to 1.7 s, and leaves a gap between sentences.
+       */
+      aheadSentences: number;
+    };
+
+export type ConversationRelayBaseOptions = {
   /** Sends one message to Twilio: `(json) => ws.send(json)`. */
   send: (json: string) => void;
   onSetup?: (setup: RelaySetup) => void;
@@ -239,20 +267,6 @@ export type ConversationRelayOptions = {
    * prompt comes about 600 ms after they stop. Once it has come, the `say()` waits for your `reply()`. Default 1500 ms.
    */
   answerWaitMs?: number;
-  /**
-   * How much of a reply's audio to keep at Twilio (estimated, in ms); the rest waits here, so a
-   * `say(…, { preempt: true })` waits for that plus the sentence after it, at most. Text to speech needs about 2 s
-   * from receiving a sentence before it can play all of it: with less, Twilio says the sentence's first words and
-   * then stops while it makes the rest. The estimate is tuned to Twilio's Spanish voice. Needs `tokens-played` events
-   * with text. Default 2500.
-   */
-  aheadMs?: number;
-  /**
-   * Instead of `aheadMs`, keep this many sentences at Twilio (the one playing counts), whatever their length: for a
-   * voice much slower or faster than the estimate. 2 never clipped an onset on calls, but a comment can wait for two
-   * long sentences.
-   */
-  aheadSentences?: number;
 };
 
 export type SayOptions = {
@@ -278,8 +292,9 @@ export type ConversationRelay = {
    *   answer to them: after they speak it waits `answerWaitMs` for their prompt and, once that comes, for `reply()`
    *   (10 s at most). Answer prompts with `reply()`, not `say()`, or that's a 10 s silence;
    * - `preempt: true`: still waits for the caller. If the agent's reply is playing, it stops the model (the reply is
-   *   `stopped`; abort your stream), drops the sentences it hadn't sent and goes next. Twilio has about 2.5 s of
-   *   the reply's audio (`aheadMs`) and the sentence it ends in, which play whole, then this: never mid-sentence.
+   *   `stopped`; abort your stream), drops the sentences it hadn't sent and goes next. What Twilio has of it
+   *   (`RelayPacing`: by default about 2.5 s of audio and the sentence that crosses it) plays whole, then this:
+   *   never mid-sentence. A reply that ended but is still playing counts too.
    *   `onPreempted` says what the caller heard. Otherwise it goes as by default: a reply that hasn't started
    *   playing (the model is still writing it) or that answers something the caller says later goes first, and a
    *   second comment waits behind the first. Holding sentences back needs `tokens-played` events with text (on by
@@ -328,6 +343,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
    * needs about 2 s from receiving a sentence before it can play all of it.
    */
   const AHEAD_MS = 2500;
+  // Read once: a relay paces one way for the whole call.
+  const aheadSentences = opts.aheadSentences;
+  const aheadMs = opts.aheadMs ?? AHEAD_MS;
+  if (aheadSentences !== undefined && !(aheadSentences >= 1)) throw new RangeError("aheadSentences must be at least 1");
+  if (aheadSentences !== undefined && opts.aheadMs !== undefined) throw new TypeError("aheadMs and aheadSentences: pass one");
   /** Twilio's Spanish voice on calls, a little fast so the estimate errs towards sending early. */
   const speechMs = (text: string) =>
     [...text].filter((c) => WORD.test(c)).length * 55 + (text.match(/[,:;]["»)]?\s/g) ?? []).length * 400;
@@ -462,6 +482,9 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   /**
    * When the audio at Twilio is estimated to end. The sentence playing counts from the last report
    * inside it, or from when it started; each one after it follows a short gap, or starts once it has been made.
+   * Reports come 0.4–1.4 s after their audio, so this runs that much late, and Twilio has that much less than
+   * `aheadMs` left when the next sentence goes. `speechMs` estimating fast (0.4 s at a comma, against up to 1.8 s on
+   * calls) is what makes up for it; a voice with short pauses leaves less margin.
    */
   function queuedUntil(): number | undefined {
     let end: number | undefined;
@@ -536,13 +559,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         }
         // Only replies wait their turn: a comment may drop what one hasn't sent, never what a say() hasn't.
         if (l.owner && segmentsSeen) {
-          // Read when used, so a call can compare settings between replies.
-          if (opts.aheadSentences !== undefined) {
-            if (waiting >= opts.aheadSentences) return void stalled();
+          if (aheadSentences !== undefined) {
+            if (waiting >= aheadSentences) return void stalled();
           } else {
-            const ahead = opts.aheadMs ?? AHEAD_MS;
             const left = (queuedUntil() ?? 0) - Date.now();
-            if (left >= ahead) return void (timer = setTimeout(pump, left - ahead + 1));
+            if (left >= aheadMs) return void (timer = setTimeout(pump, left - aheadMs + 1));
           }
         }
         sendSentence(l, l.held.shift()!);
@@ -762,10 +783,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     say(s, sayOpts = {}) {
       if (closed) return Promise.resolve(false);
       return new Promise((done) => {
-        const r = current;
-        const playing = r && lines.find((l) => l.owner === r)?.msg?.started;
-        // In place of what the reply hasn't sent yet: Twilio plays what it has (about 2.5 s), then this.
-        if (sayOpts.cutIn || (sayOpts.preempt && segmentsSeen && playing)) r?.stop();
+        // The reply playing: the newest one, or one that ended and still has sentences here (a newer reply, not
+        // playing yet, goes first, as by default).
+        const playing = lines.find((l) => l.owner && l.msg?.started)?.owner;
+        // In place of what it hasn't sent yet: Twilio plays what it has, then this.
+        if (sayOpts.preempt && segmentsSeen && playing) playing.stop();
+        if (sayOpts.cutIn) playing?.stop(), current?.stop();
         const line: Line = { said: s, held: sentences(s), closed: true, urgent: sayOpts.cutIn, done, onPlay: sayOpts.onPlay };
         if (sayOpts.cutIn) {
           const i = lines.findIndex((l) => !l.msg);

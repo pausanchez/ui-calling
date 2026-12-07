@@ -13,6 +13,7 @@ import {
   heardText,
   speakScreenEvents,
   startCall,
+  type RelayPacing,
   type RelayReply,
   type ScreenEventsTurn,
 } from "@ui-calling/twilio/voice";
@@ -35,9 +36,12 @@ const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
  *   ends and the rest is dropped, and in a pause the segment that hadn't started is dropped whole;
  * - `stall()` holds the reports (one stopped for 7 s), and `stall(false)` sends them as one, batched;
  * - text sent while the caller speaks, or before an interrupt, is gone.
- * Its events have no times, so the relay keeps two sentences at Twilio (`aheadSentences`), not 2.5 s of audio.
+ * Its events have no times, so the relay keeps two sentences at Twilio (`aheadSentences`) unless `pacing` says
+ * otherwise; the default pacing needs `mock.timers` and a tick between events.
  */
-function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitMs?: number; greeting?: boolean; gaps?: boolean } = {}) {
+function fakeCall(
+  opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitMs?: number; greeting?: boolean; gaps?: boolean; pacing?: RelayPacing } = {},
+) {
   const sent: any[] = [];
   const prompts: string[] = [];
   const interrupts: { heard: string; reply?: RelayReply }[] = [];
@@ -78,7 +82,7 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitM
     quietMs: opts.quietMs ?? 0,
     audioTimeoutMs: opts.audioTimeoutMs,
     answerWaitMs: opts.answerWaitMs ?? 0,
-    aheadSentences: 2,
+    ...(opts.pacing ?? { aheadSentences: 2 }),
   });
   const twilio = (msg: any) => {
     if (msg.type === "interrupt") (audio.length = 0), (agentOn = false), (pause = false);
@@ -767,6 +771,101 @@ await check("default pacing: a short sentence playing doesn't hold the next back
   } finally {
     mock.timers.reset();
   }
+});
+
+/** Runs `fn` on a mocked clock; `play(c)` moves Twilio's audio on by a segment, 1.5 s later. */
+async function onClock(fn: (play: (c: ReturnType<typeof fakeCall>, times?: number) => void) => Promise<void> | void) {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  try {
+    await fn((c, times = 1) => {
+      for (let i = 0; i < times; i++) mock.timers.tick(1500), c.next();
+    });
+  } finally {
+    mock.timers.reset();
+  }
+}
+const longReply = (c: ReturnType<typeof fakeCall>) => {
+  const r = c.relay.reply();
+  for (const x of LONG_REPLY) r.write(x + " ");
+  r.end();
+  return r;
+};
+const longSent = (c: ReturnType<typeof fakeCall>) => c.tokens().filter((t) => LONG_REPLY.includes(t));
+
+await check("default pacing: a preempt stops the reply; what Twilio has plays whole, then the comment; nothing after", () =>
+  onClock(async (play) => {
+    const c = fakeCall({ pacing: {} });
+    const r = longReply(c);
+    play(c, 2); // the audio starts; "Frase uno:" played
+    const had = longSent(c);
+    assert.ok(had.length >= 1 && had.length < LONG_REPLY.length, "the rest waits here");
+    await c.relay.say("Ya veo la foto.", { preempt: true });
+    assert.equal(r.stopped, true);
+    assert.equal(c.preempted.length, 1);
+    assert.equal(c.preempted[0]!.reply, r);
+    assert.equal(c.preempted[0]!.heard, heardText(had.join(" ")));
+    assert.deepEqual(c.tokens(), [...had, "|", "Ya veo la foto.", "|"]);
+    // A pacing timer still pending sends nothing once the reply has stopped.
+    mock.timers.tick(30_000);
+    c.playAll();
+    assert.deepEqual(c.tokens(), [...had, "|", "Ya veo la foto.", "|"]);
+    assert.ok(c.heard.at(-1) === "Ya veo la foto.");
+  }),
+);
+
+await check("default pacing: an interrupt keeps what the caller heard; the pacing timer sends nothing after it or after close()", () =>
+  onClock(async (play) => {
+    const c = fakeCall({ pacing: {} });
+    const r = longReply(c);
+    play(c, 2);
+    const had = longSent(c).length;
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Frase uno: hoy vamos a", durationUntilInterruptMs: 2000 });
+    assert.equal(r.stopped, true);
+    assert.equal(c.interrupts[0]!.heard, "Frase uno: hoy vamos a —");
+    mock.timers.tick(30_000);
+    assert.equal(longSent(c).length, had, "nothing more of the reply");
+
+    const d = fakeCall({ pacing: {} });
+    longReply(d);
+    play(d);
+    const sent = d.sent.length;
+    d.relay.close();
+    mock.timers.tick(30_000);
+    assert.equal(d.sent.length, sent, "nothing after close()");
+    assert.equal(await d.relay.say("Una cosa más."), false);
+  }),
+);
+
+for (const [name, pacing] of [["default pacing", {}], ["aheadSentences 2", { aheadSentences: 2 }]] as const) {
+  await check(`${name}: a preempt stops the reply playing even when a newer one has started (review finding 1)`, () =>
+    onClock(async (play) => {
+      const c = fakeCall({ pacing });
+      const r1 = longReply(c);
+      play(c, 2);
+      const had = longSent(c);
+      assert.ok(had.length < LONG_REPLY.length);
+      // The follow-up after a tool call: it waits behind the first, which still has sentences here.
+      const r2 = c.relay.reply();
+      r2.write("Y otra cosa más. ");
+      let said = false;
+      const p = c.relay.say("Ya veo la foto.", { preempt: true }).then((ok) => (said = ok));
+      assert.equal(r1.stopped, true, "the reply playing stops");
+      assert.equal(c.preempted[0]?.reply, r1);
+      assert.equal(r2.stopped, false, "the newer one, not playing yet, goes first, as by default");
+      r2.end();
+      for (let i = 0; i < 20 && !said; i++) play(c), await Promise.resolve();
+      await p;
+      assert.deepEqual(c.tokens(), [...had, "|", "Y otra cosa más.", "|", "Ya veo la foto.", "|"]);
+    }),
+  );
+}
+
+await check("pacing options: aheadSentences below 1, or both, are refused", () => {
+  const send = () => {};
+  assert.throws(() => conversationRelay({ send, aheadSentences: 0 }), RangeError);
+  // @ts-expect-error: one or the other, never both.
+  assert.throws(() => conversationRelay({ send, aheadMs: 2500, aheadSentences: 2 }), TypeError);
+  assert.doesNotThrow(() => conversationRelay({ send, aheadSentences: 1 }));
 });
 
 await check("pacing: a message queued behind ours counts its audio timeout from the front, not from the send", () => {
