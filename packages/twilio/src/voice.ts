@@ -189,14 +189,17 @@ function takeSentences(buf: string): [string[], string] {
 
 /** The answer to what the caller just said, streamed in as the model writes it. */
 export type RelayReply = {
-  /** Add model output. Each finished sentence goes out at once, so the caller hears the first while the rest is written. */
+  /**
+   * Add model output. Each finished sentence goes out at once, so the caller hears the first while the rest is
+   * written; once Twilio has two that haven't played, the rest waits here (see `say`'s `preempt`).
+   */
   write(text: string): void;
   /** Send what's left and end the agent's turn. */
   end(): void;
   /** What was sent so far. After an interrupt, `heard` is what the caller actually heard: keep that in your history. */
   readonly text: string;
   readonly heard: string | undefined;
-  /** The caller cut in, or a newer reply replaced this one: writes are dropped. Abort your model stream. */
+  /** The caller cut in, a comment replaced the rest, or a newer reply started while this one was being written: writes are dropped. Abort your model stream. */
   readonly stopped: boolean;
 };
 
@@ -212,10 +215,10 @@ export type ConversationRelayOptions = {
    */
   onInterrupt?: (heard: string, reply: RelayReply | undefined) => void;
   /**
-   * Twilio dropped the end of `reply` for something sent after it: a `say(…, { preempt: true })`, or a newer
-   * `reply()` (a follow-up after a tool call) while it was still playing. The caller heard only `heard` (also on the
-   * reply). Like `onInterrupt`, correct your history with it. It comes once the next message is playing, usually
-   * after your turn ended.
+   * The end of `reply` will never be said: a `say(…, { preempt: true })` or `cutIn` replaced it, or a newer `reply()`
+   * started while it was still being written. The caller hears only `heard` (also on the reply): what was already
+   * at Twilio, whole sentences. Like `onInterrupt`, correct your history with it: it may come after your turn saved
+   * the reply.
    */
   onPreempted?: (heard: string, reply: RelayReply) => void;
   onDtmf?: (digit: string) => void;
@@ -239,24 +242,26 @@ export type ConversationRelay = {
   /** Hand it each WebSocket message, as received. */
   receive(data: string): void;
   /**
-   * Start the answer to the caller's prompt. A previous reply still being written stops. One still playing loses
-   * what it hasn't played once this one's text arrives (Twilio drops it after the segment playing); `onPreempted`
-   * says what the caller heard.
+   * Start the answer to the caller's prompt. A previous reply still being written stops (`onPreempted`); one that has
+   * ended plays out first, so a follow-up after a tool call never cuts the sentence before it.
    */
   reply(): RelayReply;
   /**
    * Speak without the caller having asked: an event from the screen, a status update. Resolves when sent; `false` if
    * the call ended first. When it goes out:
-   * - by default, once neither the caller nor the agent is speaking, so it never talks over anyone. With `tokensPlayed`
-   *   it goes as the agent's last segment plays, to follow it without a gap;
+   * - by default, after the agent's reply: Twilio queues it behind what it has, so it follows without a gap. With
+   *   nothing of ours playing, once both sides have been quiet for `quietMs`. Never over the caller;
    * - `preempt: true`: still waits for the caller. If the agent's reply is playing, it stops the model (the reply is
-   *   `stopped`; abort your stream) and goes out while the segment playing is the last of a sentence: Twilio
-   *   finishes that segment and plays this instead of the rest. Then `onPreempted` says what the caller heard.
-   *   Otherwise it goes as by default: a reply that hasn't started playing (the model is still writing it) or that
-   *   answers something the caller says later goes first, and a second comment waits behind the first. Needs
-   *   `tokens-played` events with text (on by default in `conversationRelayTwiml`) to follow the audio: until it
-   *   has seen some, it goes as by default;
-   * - `cutIn: true`: now, cutting the agent off mid-sentence. For what can't wait.
+   *   `stopped`; abort your stream), drops the sentences it hadn't sent and goes next. Twilio has at most two
+   *   sentences of the reply (the one playing and the next), which play whole, then this: never mid-sentence.
+   *   `onPreempted` says what the caller heard. Otherwise it goes as by default: a reply that hasn't started
+   *   playing (the model is still writing it) or that answers something the caller says later goes first, and a
+   *   second comment waits behind the first. Holding sentences back needs `tokens-played` events with text (on by
+   *   default in `conversationRelayTwiml`): without them all of the reply is at Twilio, and this follows it;
+   * - `cutIn: true`: like `preempt`, without waiting for a quiet moment. Twilio can't stop a sentence it has without
+   *   cutting a word, so none can cut in sooner.
+   *
+   * If the caller cuts in before it starts playing, Twilio drops it: it goes again once they're done.
    */
   say(text: string, opts?: SayOptions): Promise<boolean>;
   /** End the ConversationRelay session. `handoffData` reaches your `<Connect action>` URL (a handoff to a person). */
@@ -289,47 +294,43 @@ export type ConversationRelay = {
 export function conversationRelay(opts: ConversationRelayOptions): ConversationRelay {
   const quietMs = opts.quietMs ?? 400;
   const audioTimeoutMs = opts.audioTimeoutMs ?? 5000;
-
-  type Reply = RelayReply & {
-    stop(heard?: string): void;
-    setHeard(heard: string): void;
-    open: boolean;
-    /** A preempting comment stopped it while the model was still writing. */
-    cutWhileOpen?: boolean;
-  };
   /**
-   * One Twilio message (a talk cycle): the tokens sent until `last: true`, as Twilio joins them, and how far into
-   * them its `tokensPlayed` reports have got. Twilio plays them in order; a newer message drops the unplayed rest of
-   * an older one once the segment playing ends (every message is `preemptible`).
+   * Sentences at Twilio that haven't played: the one playing and the next. The rest waits here. Twilio can't replace
+   * part of a message at a sentence end (a `preemptible` one is cut within ~120 ms, mid-word), so nothing is
+   * preemptible: a comment queues behind what Twilio has, and holding the rest here keeps that short.
    */
-  type Msg = {
+  const AHEAD = 2;
+
+  type Reply = RelayReply & { stop(heard?: string): void; setHeard(heard: string): void; open: boolean };
+  /**
+   * Something to say, in order: a reply or a `say()`, one Twilio message each. `held`: its sentences not sent yet.
+   * `closed`: no more will come (the model finished, or it was stopped).
+   */
+  type Line = {
     owner?: Reply;
-    /** For a `say()`: its text, to say again if Twilio drops it before a word of it played. */
     said?: string;
-    text: string;
-    pos: number;
+    held: string[];
     closed: boolean;
-    sentAt: number;
-    started: boolean;
+    /** Goes as soon as it can, without waiting for a quiet moment (`cutIn`). */
+    urgent?: boolean;
+    msg?: Msg;
+    done?: (sent: boolean) => void;
     onPlay?: (at: number | undefined) => void;
-    timer?: ReturnType<typeof setTimeout>;
   };
-  /** `target`: the reply a preempting comment replaces the rest of; set while it may still do so. */
-  type Pending = { text: string; done: (sent: boolean) => void; target?: Reply; onPlay?: (at: number | undefined) => void };
+  /** A message sent: its text as Twilio joins it, where each sentence ends, and how far its audio has been reported. */
+  type Msg = { line: Line; text: string; ends: number[]; pos: number; sentAt: number; started: boolean; timer?: ReturnType<typeof setTimeout> };
 
   let setup: RelaySetup | undefined;
   let callerSpeaking = false;
   let agentSpeaking = false;
-  /** Text sent whose audio hasn't started yet: the agent is about to speak. */
-  let awaitingAudioSince = 0;
   let quietSince = Date.now();
   let current: Reply | undefined;
-  const queue: Pending[] = [];
+  let lines: Line[] = [];
+  /** Messages whose audio hasn't been seen to finish, oldest first. */
+  let msgs: Msg[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
-  /** Messages sent whose audio hasn't been seen to finish, oldest first. */
-  let msgs: Msg[] = [];
-  /** Twilio sends `tokensPlayed` with text on this call, so we can follow where its audio is. */
+  /** Twilio sends `tokensPlayed` with text on this call: we can follow its audio, so we can pace what we send. */
   let segmentsSeen = false;
   /** When the last `tokensPlayed` arrived: about when the segment it reports ended. */
   let lastSegmentAt = 0;
@@ -339,145 +340,82 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     opts.onMessage?.(msg, "out");
     opts.send(JSON.stringify(msg));
   };
-  // Preemptible: a later message (a comment from the screen, `cutIn`) replaces what's still queued instead of
-  // waiting behind it. Twilio finishes the segment playing (up to a comma or a sentence end) and drops the rest.
-  const text = (token: string, last: boolean, owner?: Reply) => {
-    let m = msgs.at(-1);
-    if (token && (!m || m.closed)) msgs.push((m = { owner, text: "", pos: 0, closed: false, sentAt: Date.now(), started: false }));
-    if (m && !m.closed && m.owner === owner) {
-      m.text += token.normalize("NFC");
-      if (last) m.closed = true;
-    }
-    if (token) awaitingAudioSince = Date.now();
-    out({ type: "text", token, last, interruptible: true, preemptible: true });
-    return m;
-  };
-  const speak = (s: string, onPlay?: (at: number | undefined) => void) => {
-    const [sentences, rest] = takeSentences(s + " ");
-    let m: Msg | undefined;
-    for (const x of [...sentences.map((x) => x + " "), rest.trim()].filter(Boolean)) m = text(x, false);
-    text("", true);
-    if (m) m.said = s;
-    if (m && onPlay) {
-      m.onPlay = onPlay;
-      m.timer = setTimeout(() => notify(m, undefined), audioTimeoutMs);
-    }
-  };
 
-  /** Calls a message's `onPlay`, once. */
-  function notify(m: Msg, at: number | undefined) {
-    clearTimeout(m.timer);
-    const onPlay = m.onPlay;
-    m.onPlay = undefined;
+  function sendSentence(l: Line, sentence: string) {
+    if (!l.msg) {
+      l.msg = { line: l, text: "", ends: [], pos: 0, sentAt: Date.now(), started: false };
+      msgs.push(l.msg);
+      if (l.onPlay) l.msg.timer = setTimeout(() => notify(l), audioTimeoutMs);
+    }
+    // With the space, Twilio's audio splits at the sentence end: "pantalla.Frase dos:" played as one segment.
+    const token = sentence + " ";
+    l.msg.text += token.normalize("NFC");
+    l.msg.ends.push(l.msg.text.trimEnd().length);
+    out({ type: "text", token, last: false, interruptible: true, preemptible: false });
+  }
+
+  /** Calls a line's `onPlay`, once: when its audio starts, or `undefined` if it never does. */
+  function notify(l: Line, at?: number) {
+    clearTimeout(l.msg?.timer);
+    const onPlay = l.onPlay;
+    l.onPlay = undefined;
     onPlay?.(at);
   }
   function begin(m: Msg, at: number) {
     if (m.started) return;
     m.started = true;
-    if (m === msgs.at(-1)) awaitingAudioSince = 0;
-    notify(m, at);
+    notify(m.line, at);
   }
 
-  /**
-   * The message's audio is over: Twilio dropped its rest for a newer one, or it all played. Its reply learns what
-   * the caller heard, if that's less than it said: `onPreempted` corrects the history.
-   */
-  function settle(m: Msg) {
-    if (unsaid(m)) return;
-    notify(m, undefined);
-    const r = m.owner;
-    if (!r || r.heard !== undefined) return;
-    const left = WORD.test(m.text.slice(m.pos));
-    if (!left && !r.cutWhileOpen) return;
-    const heard = heardText(m.text.slice(0, left ? m.pos : undefined).trim());
-    r.setHeard(heard);
-    opts.onPreempted?.(heard, r);
+  /** Sentences sent that haven't finished playing. Speech that never started within `audioTimeoutMs` doesn't count. */
+  function unplayed() {
+    const now = Date.now();
+    let n = 0;
+    for (const m of msgs) {
+      if (!m.started && now - m.sentAt > audioTimeoutMs) m.pos = m.text.length;
+      n += m.ends.filter((e) => e > m.pos).length;
+    }
+    return n;
   }
 
-  /**
-   * A `say()` Twilio dropped before any of it played (the caller cut in, or a newer reply came): it goes again, first
-   * in line, when there's a moment.
-   */
-  function unsaid(m: Msg) {
-    if (m.said === undefined || m.started || closed) return false;
-    clearTimeout(m.timer);
-    queue.unshift({ text: m.said, done: () => {}, onPlay: m.onPlay });
-    m.onPlay = undefined;
-    return true;
-  }
-
-  /**
-   * Whether a comment can replace the rest of `m` now. Twilio cuts at the end of the segment playing, and splits
-   * segments where punctuation meets a space: "now" when that segment ends a sentence, "wait" when it ends at a
-   * comma or colon (the next report comes when it does), "none" when nothing comes after it.
-   */
-  function boundary(m: Msg): "now" | "wait" | "none" {
-    const rest = m.text.slice(m.pos);
-    const from = rest.search(WORD);
-    if (from < 0) return "none";
-    const split = /[,:;.!?…]+["»)]?\s+/g;
-    split.lastIndex = from;
-    const hit = split.exec(rest);
-    if (!hit || !WORD.test(rest.slice(hit.index + hit[0].length))) return "none";
-    return /[.!?…]/.test(hit[0]) ? "now" : "wait";
-  }
-
-  function send(next: Pending) {
-    queue.shift();
-    speak(next.text, next.onPlay);
-    next.done(true);
-    flush(); // busy now until its audio plays; this arms the timeout
-  }
-
-  function flush() {
+  /** Sends what can go now, in order; sets a timer when only time will tell. */
+  function pump() {
     clearTimeout(timer);
     timer = undefined;
-    if (closed || !queue.length) return;
-    const next = queue[0]!;
-    if (next.target) {
-      const m = msgs.find((x) => x.owner === next.target);
-      const at = m ? boundary(m) : "none";
-      // Never while the caller speaks: Twilio drops text sent then. Otherwise, at "wait", the next report flushes.
-      if (at === "now" && !callerSpeaking) return send(next);
-      if (at !== "none") return;
-      next.target = undefined; // nothing left to replace: it goes when the agent is done
+    while (!closed && lines.length) {
+      const l = lines[0]!;
+      // Twilio drops text sent while the caller speaks.
+      if (callerSpeaking) return;
+      const waiting = unplayed();
+      if (l.held.length) {
+        if (!l.msg && l.said !== undefined && !l.urgent && !waiting) {
+          // Something nobody asked for, with none of ours playing: only after a quiet moment, never over unknown audio.
+          if (agentSpeaking) return;
+          const wait = quietSince + quietMs - Date.now();
+          if (wait > 0) return void (timer = setTimeout(pump, wait));
+        }
+        // Only replies wait their turn: a comment may drop what one hasn't sent, never what a say() hasn't.
+        if (l.owner && segmentsSeen && waiting >= AHEAD) {
+          // Wait for a report; and if the audio never starts, for the timeout.
+          const oldest = msgs.find((m) => !m.started);
+          if (oldest) timer = setTimeout(pump, oldest.sentAt + audioTimeoutMs + 1 - Date.now());
+          return;
+        }
+        sendSentence(l, l.held.shift()!);
+        continue;
+      }
+      if (!l.closed) return; // the model is still writing
+      if (l.msg) out({ type: "text", token: "", last: true, interruptible: true, preemptible: false });
+      lines.shift();
+      l.done?.(true);
+      if (!l.msg) notify(l);
     }
-    // The agent's last message is on its last segment: Twilio finishes it and plays this next, with no gap. Don't
-    // wait for agentSpeaking "off": it only comes once Twilio's queue is empty, which back-to-back messages delay.
-    const last = msgs[0];
-    if (agentSpeaking && !callerSpeaking && !current?.open && msgs.length === 1 && last!.started && last!.closed && boundary(last!) === "none") {
-      return send(next);
-    }
-    if (busy()) {
-      // Nothing else wakes us if the audio we're waiting for never starts.
-      if (awaitingAudioSince) timer = setTimeout(flush, awaitingAudioSince + audioTimeoutMs + 1 - Date.now());
-      return;
-    }
-    const wait = quietSince + quietMs - Date.now();
-    if (wait > 0) {
-      timer = setTimeout(flush, wait);
-      return;
-    }
-    send(next);
-  }
-
-  function busy() {
-    if (awaitingAudioSince && Date.now() - awaitingAudioSince > audioTimeoutMs) awaitingAudioSince = 0;
-    return callerSpeaking || agentSpeaking || awaitingAudioSince > 0 || !!current?.open;
   }
 
   const quiet = () => {
     quietSince = Date.now();
-    flush();
+    pump();
   };
-
-  /** The reply a preempting comment may replace the rest of: the one playing, with more of it to come. */
-  function preemptable() {
-    const r = current;
-    const m = msgs[0];
-    if (!r || r.stopped || queue.length || !segmentsSeen || !agentSpeaking || m?.owner !== r || !m.started) return undefined;
-    return r.open || boundary(m) !== "none" ? r : undefined;
-  }
 
   /**
    * A `tokensPlayed` report: the segment that just finished, as Twilio cut it ("Frase uno:", " hoy… pantalla.Frase
@@ -493,8 +431,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     segmentsSeen = true;
     const k = msgs.findIndex((m) => advance(m, words, endsInMark) !== undefined);
     if (k < 0) return; // not ours: the welcome greeting
-    // Older messages were dropped for this one: what they played is all the caller heard.
-    for (const old of msgs.splice(0, k)) settle(old);
+    // Older messages are over, whatever we missed of them.
+    for (const old of msgs.splice(0, k)) (old.pos = old.text.length), begin(old, at || old.sentAt);
     let rest = words;
     while (rest.length && msgs.length) {
       const m = msgs[0]!;
@@ -504,14 +442,18 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       begin(m, Math.max(m.sentAt, at || m.sentAt));
       m.pos = step.end;
       rest = rest.slice(step.used);
-      if (!m.closed || WORD.test(m.text.slice(m.pos))) break;
+      if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
       msgs.shift();
-      settle(m);
       // The next message, already at Twilio, follows without a gap.
       if (msgs[0]) begin(msgs[0], now);
     }
-    flush();
+    pump();
   }
+
+  const sentences = (s: string) => {
+    const [done, rest] = takeSentences(s + " ");
+    return [...done, rest.trim()].filter(Boolean);
+  };
 
   const relay: ConversationRelay = {
     receive(data) {
@@ -533,18 +475,25 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         case "interrupt": {
           const heard = heardText(msg.utteranceUntilInterrupt ?? "");
           // Twilio drops everything it had: the message playing is what the caller cut into.
-          const head = msgs[0];
-          const reply = head ? head.owner : current;
+          const reply = msgs[0] ? msgs[0].line.owner : current;
           const gone = msgs;
           msgs = [];
-          for (const m of gone.reverse()) if (!unsaid(m)) notify(m, undefined);
+          agentSpeaking = false;
+          // Replies are over. A say() whose audio hadn't started goes again, whole, first, when there's a moment.
+          const again: Line[] = [];
+          for (const m of gone) {
+            const l = m.line;
+            if (l.said === undefined || m.started) notify(l);
+            else {
+              clearTimeout(m.timer);
+              again.push({ said: l.said, held: sentences(l.said), closed: true, done: lines.includes(l) ? l.done : undefined, onPlay: l.onPlay });
+            }
+          }
+          lines = [...again, ...lines.filter((l) => !l.owner && !l.msg)];
           if (reply?.stopped) reply.setHeard(heard);
           else reply?.stop(heard);
           // A newer reply still being written: none of it will play.
           if (current && current !== reply) current.stop("");
-          for (const q of queue) q.target = undefined;
-          agentSpeaking = false;
-          awaitingAudioSince = 0;
           opts.onInterrupt?.(heard, reply);
           break;
         }
@@ -562,16 +511,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           } else if (msg.name === "agentSpeaking") {
             agentSpeaking = on;
             if (on) {
-              awaitingAudioSince = 0;
               if (msgs[0]) begin(msgs[0], Date.now());
             } else {
-              // Twilio played all it was going to. Messages a newer one replaced lost their rest; the newest one
-              // played out, unless the model is still writing it (it ran ahead of the model) or it hasn't started.
-              const last = msgs.at(-1);
-              for (const m of msgs.slice(0, -1)) settle(m);
-              msgs = last && (!last.started || !last.closed) ? [last] : [];
-              if (last && last.started) last.pos = last.text.length;
-              if (last && !msgs.length) settle(last);
+              // Twilio played all it had.
+              for (const m of msgs) if (m.started) m.pos = m.text.length;
+              msgs = msgs.filter((m) => !m.started || lines.includes(m.line));
               quiet();
             }
           } else if (msg.name === "tokensPlayed") {
@@ -588,20 +532,17 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     },
 
     reply() {
-      // A reply still being written stops. One that has ended isn't marked stopped, but Twilio drops what it hasn't
-      // played of it once this one's text arrives: `onPreempted` says what the caller heard.
+      // A reply still being written stops; one that has ended plays out first.
       if (current?.open) current.stop();
-      // The caller said something since a comment was queued to replace the end of a reply: answer them first,
-      // then the comment.
-      for (const q of queue) q.target = undefined;
-      let sent = "";
+      let written = "";
       let buf = "";
       let heard: string | undefined;
       let stopped = false;
+      const line: Line = { held: [], closed: false };
       const r: Reply = {
         open: true,
         get text() {
-          return sent;
+          return written;
         },
         get heard() {
           return heard;
@@ -611,57 +552,66 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         },
         write(delta: string) {
           if (stopped || !r.open) return;
-          const [sentences, rest] = takeSentences(buf + delta);
+          const [done, rest] = takeSentences(buf + delta);
           buf = rest;
-          for (const s of sentences) {
-            sent += (sent ? " " : "") + s;
-            // With the space, Twilio's segments end at the sentence: "pantalla.Frase dos:" played as one.
-            text(s + " ", false, r);
+          for (const s of done) {
+            written += (written ? " " : "") + s;
+            line.held.push(s);
           }
+          pump();
         },
         end() {
           if (stopped || !r.open) return;
           r.open = false;
           const rest = buf.trim();
-          if (rest) sent += (sent ? " " : "") + rest;
-          text(rest, true, r);
-          flush();
+          if (rest) {
+            written += (written ? " " : "") + rest;
+            line.held.push(rest);
+          }
+          line.closed = true;
+          pump();
         },
         stop(h?: string) {
           if (stopped) return;
           stopped = true;
-          // Close its message, so what's sent next is a new one: what `preemptible` lets replace the rest.
-          const m = msgs.at(-1);
-          if (r.open && m?.owner === r && !m.closed) text("", true, r);
+          const cut = r.open || line.held.length > 0;
           r.open = false;
-          if (h !== undefined) heard = h;
+          line.held = [];
+          line.closed = true;
           if (current === r) current = undefined;
-          flush();
+          if (h !== undefined) heard = h;
+          else if (cut && !closed) {
+            // What Twilio has of it plays; what was still here never will.
+            heard = heardText(line.msg?.text.trim() ?? "");
+            opts.onPreempted?.(heard, r);
+          }
+          pump();
         },
         setHeard(h: string) {
           heard = h;
         },
       };
+      line.owner = r;
       current = r;
+      // The answer to the caller goes before comments still waiting for their moment.
+      const i = lines.findIndex((l) => l.said !== undefined && !l.msg && !l.urgent);
+      lines.splice(i < 0 ? lines.length : i, 0, line);
       return r;
     },
 
     say(s, sayOpts = {}) {
       if (closed) return Promise.resolve(false);
-      if (sayOpts.cutIn) {
-        current?.stop();
-        speak(s, sayOpts.onPlay);
-        return Promise.resolve(true);
-      }
       return new Promise((done) => {
-        const target = sayOpts.preempt ? preemptable() : undefined;
-        if (target) {
-          target.cutWhileOpen = target.open;
-          // Stop the model, so nothing more is sent, and close its message so the comment starts a new one.
-          target.stop();
-        }
-        queue.push({ text: s, done, target, onPlay: sayOpts.onPlay });
-        flush();
+        const r = current;
+        const playing = r && lines.find((l) => l.owner === r)?.msg?.started;
+        // In place of what the reply hasn't sent yet: Twilio plays what it has (at most two sentences), then this.
+        if (sayOpts.cutIn || (sayOpts.preempt && segmentsSeen && playing)) r?.stop();
+        const line: Line = { said: s, held: sentences(s), closed: true, urgent: sayOpts.cutIn, done, onPlay: sayOpts.onPlay };
+        if (sayOpts.cutIn) {
+          const i = lines.findIndex((l) => !l.msg);
+          lines.splice(i < 0 ? lines.length : i, 0, line);
+        } else lines.push(line);
+        pump();
       });
     },
 
@@ -673,8 +623,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       closed = true;
       clearTimeout(timer);
       current?.stop();
-      for (const q of queue.splice(0)) q.done(false);
-      for (const m of msgs) notify(m, undefined);
+      for (const l of lines.splice(0)) {
+        l.done?.(false);
+        notify(l);
+      }
+      for (const m of msgs) notify(m.line);
     },
 
     get setup() {

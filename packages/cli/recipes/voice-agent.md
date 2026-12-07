@@ -120,14 +120,14 @@ ws.on("close", () => (stop(), relay.close()));
 When the comment goes out:
 
 - **The caller is speaking:** it waits. Twilio drops text sent while they speak, without a word.
-- **The agent's reply is playing:** the model stops (`reply.stopped`, so a stream still running aborts), the reply's message is closed, and the comment replaces the rest at the end of a sentence. `onPreempted(heard, reply)` then says what the caller heard: `keepHeard` corrects the history, as after an interrupt. Pass `preempt: false` to wait until the agent has finished instead.
+- **The agent's reply is playing:** the model stops (`reply.stopped`, so a stream still running aborts), the sentences it hadn't sent are dropped, and the comment plays after the ones Twilio already has: the sentence playing and at most one more, whole. `onPreempted(heard, reply)` says what the caller heard: `keepHeard` corrects the history, as after an interrupt. Pass `preempt: false` to wait until the agent has finished instead.
 - **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, then the comment.
 - **A second comment** waits behind the first rather than replacing it.
 - **The caller cuts in just after it was sent:** Twilio drops it with the rest, and it goes again once they're done.
 
-How it finds the end of a sentence: Twilio plays text in segments, split where a comma, colon or sentence end meets a space, and reports each one in a `tokensPlayed` event as it ends (on by default in `conversationRelayTwiml`). A message sent while a segment plays makes Twilio finish that segment and drop the rest. So the comment goes out while the segment playing is the last of its sentence, and the reports say how far the reply got. Until it has seen a report on the call, it never replaces anything: the comment waits for the agent to finish. `relay.say(text, { preempt: true })` does the same for text you write yourself.
+How: Twilio can't replace part of a message at a sentence end. A `preemptible` message is cut about 120 ms after the next one arrives, mid-word. So nothing is sent preemptible, and the relay paces the reply instead: Twilio gets the sentence playing and the next, and the rest waits on your server until a `tokensPlayed` report (on by default in `conversationRelayTwiml`) shows one has played. A comment goes in place of what's waiting. The pacing costs nothing between sentences of normal length (the next is already at Twilio); after a very short one ("Vale.") there can be a gap of a fraction of a second. Without reports on the call, all of the reply goes at once and the comment follows it. `relay.say(text, { preempt: true })` does the same for text you write yourself.
 
-A newer `reply()` while the previous one still plays (the follow-up after a tool call) does the same to it: Twilio drops what it hadn't played, and `onPreempted` says so.
+A newer `reply()` while the previous one still plays (the follow-up after a tool call) queues behind it, so the agent never cuts its own sentence.
 
 The prompt for the voice turn differs from the chat one: in a chat, a success the screen already showed gets `stay_silent`; on a call the caller waits in silence, so hearing the agent notice what they did is the point. It asks for words to be spoken: no URLs, lists or IDs. What `turn` returns is also cleaned (`cleanReply`, markdown removed) before it's said.
 
@@ -139,7 +139,7 @@ The prompt for the voice turn differs from the chat one: in a chat, a success th
 npx tsx -C ui-calling-source scripts/test-twilio.ts
 ```
 
-It plays Twilio's side of a call as real calls did: segments split at commas and sentence ends, a newer message dropping the rest of an older one, the `tokensPlayed` strings from a real call. The caller speaks while a screen event waits, a tap replaces the rest of the agent's reply at the end of a sentence, the agent is cut off mid-sentence, and a fake REST API takes the SMS.
+It plays Twilio's side of a call as real calls did: segments split at commas and sentence ends, reported as they end, messages queued behind each other, the `tokensPlayed` strings from a real call, and a timed run that measures the silence between sentences. The caller speaks while a screen event waits, a tap replaces the rest of the agent's reply at the end of a sentence, the agent is cut off mid-sentence, and a fake REST API takes the SMS.
 
 On a real call, log the time from the last `prompt` to the next `agentSpeaking: on`. Under 1.5 s feels like a conversation.
 
@@ -149,8 +149,10 @@ On a real call, log the time from the last `prompt` to the next `agentSpeaking: 
 - **Sentences arrived glued together.** `utteranceUntilInterrupt` joins what was played ("el importe.Se lo"); `heardText` puts the spaces back.
 - **Latency.** The larger models took over 2 s to the first word with thinking on. A fast model with thinking off and low effort, streamed sentence by sentence, got about 1 s.
 - **Backchannel.** An "ok, ok" while the agent spoke cut it off. `conversationRelayTwiml` turns on Twilio's `ignoreBackchannel`; on a recorded call, five nods in Spanish during the greeting no longer stopped it. Pass `interruptSensitivity: "medium"` or `"low"` if callers still cut it off too easily.
-- **`preemptible` cuts mid-sentence.** A message sent while a preemptible one plays replaces the rest of it, and on a first call it sounded abrupt. `say` with `preempt` sends the comment only while the segment playing ends a sentence. Text sent while the caller speaks is dropped by Twilio, so it waits for them too.
-- **The comment never went out.** `tokensPlayed` reports segments, not sentences: "Frase uno:", then " hoy… pantalla.Frase dos:". Twilio joins tokens exactly as sent, and with no space after the period it didn't split there, so no report ended a sentence. `reply()` now sends each sentence with a trailing space, and the relay follows the reports through the text it sent, comparing letters only. Also, `agentSpeaking` stays "on" while messages play back to back and only goes "off" once Twilio has nothing left: a comment waiting for the agent to finish now goes out once the last message is on its last segment, so it follows with no gap instead of waiting for an "off" that may come late.
+- **`preemptible` cuts mid-word.** A message sent while a preemptible one plays cuts it about 120 ms later, wherever it is: "…un comentario de —", then the comment. Waiting for a report to time it doesn't help, since a report comes only after its segment has played. The relay sends nothing preemptible and paces the reply instead (above).
+- **`tokensPlayed` reports segments, not sentences.** "Frase uno:", then " hoy… pantalla.Frase dos:": Twilio joins tokens exactly as sent and, with no space after the period, didn't split there. `reply()` sends each sentence with a trailing space, and the relay follows the reports through the text it sent, comparing letters only.
+- **`agentSpeaking` stays "on" while messages play back to back.** It goes "off" only once Twilio has nothing left, so don't wait for it to send what comes next: with nothing preemptible, Twilio queues it.
+- **Text sent while the caller speaks is dropped**, even during a "vale" that doesn't interrupt. The relay holds sentences and comments until they're done.
 - **Echo filtering ate real answers.** With `echoPromptFiltering` on, "¿no sabes lo que ha pasado?" said over the agent's "no tengo acceso… a lo que haya pasado" was dropped as echo: the agent talked on and never heard it. A phone on speaker recorded no echo at all (phones cancel their own), so it stays off; turn it on only if your callers' devices do echo.
 
 ## Watch out

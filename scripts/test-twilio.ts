@@ -35,7 +35,7 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; greeting?: 
   const interrupts: { heard: string; reply?: RelayReply }[] = [];
   const preempted: { heard: string; reply: RelayReply }[] = [];
   /** Twilio's messages: their text, segments played, and how many it will play once a newer one dropped the rest. */
-  const audio: { text: string; closed: boolean; done: number; limit?: number }[] = [];
+  const audio: { text: string; closed: boolean; done: number; limit?: number; preemptible?: boolean }[] = [];
   let agentOn = false;
   let clientOn = false;
   const segments = (m: (typeof audio)[number]) => {
@@ -50,8 +50,9 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; greeting?: 
     if (!m || m.closed) {
       if (!msg.token) return;
       // Every message is preemptible: the one playing finishes its segment, the rest of the older ones is dropped.
-      for (const o of audio) o.limit = o === audio[0] && agentOn ? o.done + 1 : o.done;
-      audio.push((m = { text: "", closed: false, done: 0 }));
+      // A preemptible message lets a new one replace it within ~120 ms; ours aren't, so the new one queues.
+      if (audio.at(-1)?.preemptible) for (const o of audio) o.limit = o === audio[0] && agentOn ? o.done + 1 : o.done;
+      audio.push((m = { text: "", closed: false, done: 0, preemptible: !!msg.preemptible }));
     }
     m.text += msg.token;
     if (msg.last) m.closed = true;
@@ -110,6 +111,47 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number; greeting?: 
   return { relay, sent, prompts, interrupts, preempted, twilio, speaking, tokens, played, next, playAll, heard };
 }
 
+/**
+ * A reply on a Twilio that takes time: each segment plays for 3.5 ms a character, starts no sooner than 18 ms after
+ * its text arrived, and is reported as it ends. Returns the silence before each sentence started.
+ */
+async function timedCall(sentences: string[]): Promise<number[]> {
+  const queue: { text: string; at: number }[] = [];
+  let end = 0;
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let r!: RelayReply;
+  const relay = conversationRelay({
+    send: (json) => {
+      const m = JSON.parse(json);
+      if (m.type === "text" && m.token) queue.push({ text: m.token, at: performance.now() });
+    },
+  });
+  relay.receive(JSON.stringify({ type: "info", name: "tokensPlayed", value: "Hola." }));
+  r = relay.reply();
+  for (const s of sentences) r.write(s + " ");
+  r.end();
+  const t0 = performance.now();
+  end = t0;
+  for (let i = 0; i < sentences.length; i++) {
+    while (!queue[i]) await tick(1);
+    const q = queue[i]!;
+    const start = Math.max(end, q.at + 18);
+    starts.push(start);
+    // Its segments, reported as each ends.
+    let at = start;
+    for (const seg of q.text.split(/(?<=[,:;.!?…])(?=\s)/).filter((x) => x.trim())) {
+      at += seg.length * 3.5;
+      while (performance.now() < at) await tick(1);
+      relay.receive(JSON.stringify({ type: "info", name: "tokensPlayed", value: seg }));
+    }
+    end = at;
+    ends.push(end);
+  }
+  relay.close();
+  return starts.map((s, i) => (i ? s - ends[i - 1]! : 0));
+}
+
 await check("twiml: ConversationRelay with speaker events on by default, escaped, with parameters", () => {
   const xml = conversationRelayTwiml({
     url: "wss://x.example.com/ws",
@@ -130,7 +172,7 @@ await check("twiml: ConversationRelay with speaker events on by default, escaped
   assert.match(tuned, /ignoreBackchannel="false" echoPromptFiltering="true" interruptSensitivity="medium"/);
 });
 
-await check("reply: each sentence goes out as soon as it's written, preemptible, then last", () => {
+await check("reply: each sentence goes out as soon as it's written, not preemptible, then last", () => {
   const c = fakeCall();
   c.twilio({ type: "setup", callSid: "CA1", from: "+34600000001", to: "+15550000000", sessionId: "VX1" });
   c.twilio({ type: "prompt", voicePrompt: "Me han cobrado dos veces", last: false });
@@ -143,11 +185,57 @@ await check("reply: each sentence goes out as soon as it's written, preemptible,
   assert.deepEqual(c.tokens(), ["Vaya, lo siento."]);
   r.write(" era?");
   r.end();
-  assert.deepEqual(c.tokens(), ["Vaya, lo siento.", "¿De qué importe era?|"]);
-  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible === true && m.interruptible === true));
+  assert.deepEqual(c.tokens(), ["Vaya, lo siento.", "¿De qué importe era?", "|"]);
+  // Twilio cuts a preemptible message within ~120 ms of the next one, mid-word: ours queue instead.
+  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible === false && m.interruptible === true));
   assert.equal(r.text, "Vaya, lo siento. ¿De qué importe era?");
   // A space after each sentence: Twilio joins tokens as sent, and only splits its audio where a space follows.
   assert.equal(c.sent[0].token, "Vaya, lo siento. ");
+});
+
+await check("reply: paced, at most two sentences at Twilio; the next goes when one has played", () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno, dos. Tres. Cuatro. Cinco. ");
+  r.end();
+  assert.deepEqual(c.tokens(), ["Uno, dos.", "Tres."], "the rest waits here");
+  c.next(); // the audio starts
+  c.next(); // "Uno," played: the sentence isn't over
+  assert.equal(c.tokens().length, 2);
+  c.next(); // " dos." played
+  assert.deepEqual(c.tokens().at(-1), "Cuatro.");
+  c.playAll();
+  assert.deepEqual(c.tokens(), ["Uno, dos.", "Tres.", "Cuatro.", "Cinco.", "|"]);
+  assert.deepEqual(c.heard, ["Uno,", " dos.", " Tres.", " Cuatro.", " Cinco."]);
+
+  // On a real call's reports (call CA3fd1…): segments run across sentences, and pacing follows them by letters.
+  const LONG = [
+    "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
+    "Frase dos: esta frase debería oírse entera, hasta el punto final.",
+    "Frase tres: si oyes esta frase, la cola no se ha descartado.",
+    "Frase cuatro: esta tampoco debería oírse cuando llega un comentario.",
+  ];
+  const d = fakeCall();
+  const long = d.relay.reply();
+  for (const s of LONG) long.write(s + " ");
+  long.end();
+  d.speaking("agent", true);
+  assert.equal(d.tokens().length, 2);
+  d.played("Frase uno:");
+  assert.equal(d.tokens().length, 2);
+  d.played(" hoy vamos a probar cómo suena un comentario de la pantalla.Frase dos:");
+  assert.equal(d.tokens().at(-1), LONG[2], "Frase uno played: Frase tres goes");
+  d.played(" esta frase debería oírse entera, ");
+  assert.equal(d.tokens().length, 3);
+  d.played("hasta el punto final.Frase tres:");
+  assert.deepEqual(d.tokens().slice(-2), [LONG[3], "|"]);
+
+  // Without tokensPlayed text on the call it can't follow the audio: everything goes at once.
+  const e = fakeCall({ greeting: false });
+  const s = e.relay.reply();
+  s.write("Uno. Dos. Tres. ");
+  s.end();
+  assert.deepEqual(e.tokens(), ["Uno.", "Dos.", "Tres.", "|"]);
 });
 
 await check("interrupt: the reply stops and keeps what the caller heard, re-spaced, with a dash", () => {
@@ -181,7 +269,7 @@ await check("say: waits while the caller speaks, then goes out", async () => {
   assert.deepEqual(c.tokens(), ["Ya veo en la pantalla que has subido la factura.", "|"]);
 });
 
-await check("say: never cuts the agent's reply; goes after its audio ends", async () => {
+await check("say: never cuts the agent's reply; queues behind it once it's written", async () => {
   const c = fakeCall();
   const r = c.relay.reply();
   r.write("Perfecto, apuntado. ");
@@ -189,23 +277,19 @@ await check("say: never cuts the agent's reply; goes after its audio ends", asyn
   await tick();
   assert.deepEqual(c.tokens(), ["Perfecto, apuntado."], "the reply is still being written");
   r.end();
-  await tick();
-  assert.equal(c.tokens().length, 2, "sent but not yet heard: still waits");
-  c.speaking("agent", true);
-  await tick();
-  assert.equal(c.tokens().length, 2);
-  c.speaking("agent", false);
   await p;
-  assert.deepEqual(c.tokens(), ["Perfecto, apuntado.", "|", "Ha llegado tu factura.", "|"]);
+  assert.deepEqual(c.tokens(), ["Perfecto, apuntado.", "|", "Ha llegado tu factura.", "|"], "at Twilio, behind it");
+  c.playAll();
+  assert.deepEqual(c.heard, ["Perfecto,", " apuntado.", "Ha llegado tu factura."]);
 });
 
-await check("say: waits for both sides to stay quiet for quietMs (the gap between sentences)", async () => {
+await check("say: waits for both sides to stay quiet for quietMs when the audio isn't ours", async () => {
   const c = fakeCall({ quietMs: 40 });
   c.speaking("agent", true);
   const p = c.relay.say("Una cosa más.");
   c.speaking("agent", false);
   await tick(10);
-  c.speaking("agent", true); // the next sentence started
+  c.speaking("agent", true);
   await tick(50);
   assert.deepEqual(c.tokens(), []);
   c.speaking("agent", false);
@@ -213,125 +297,59 @@ await check("say: waits for both sides to stay quiet for quietMs (the gap betwee
   assert.deepEqual(c.tokens(), ["Una cosa más.", "|"]);
 });
 
-await check("say: if sent speech never starts playing, stops waiting after audioTimeoutMs", async () => {
+await check("reply: if sent speech never starts playing, pacing stops waiting after audioTimeoutMs", async () => {
   const c = fakeCall({ audioTimeoutMs: 30 });
   const r = c.relay.reply();
-  r.write("Hola. ");
+  r.write("Hola. Sigo aquí. Una más. ");
   r.end(); // Twilio never reports agentSpeaking (a TTS error)
-  const p = c.relay.say("Sigo aquí.");
   await tick(5);
   assert.equal(c.tokens().length, 2);
-  await p;
-  assert.deepEqual(c.tokens().slice(2), ["Sigo aquí.", "|"]);
+  await tick(40);
+  assert.deepEqual(c.tokens(), ["Hola.", "Sigo aquí.", "Una más.", "|"]);
 });
 
-await check("say: cutIn replaces what the agent is saying; close() resolves pending says with false", async () => {
+await check("say: cutIn drops what the reply hasn't sent and goes next; close() resolves pending says with false", async () => {
   const c = fakeCall();
   const r = c.relay.reply();
-  r.write("Una frase larga que se va a cortar. ");
+  r.write("Una frase larga. Otra más. Y otra. ");
+  c.next();
   assert.equal(await c.relay.say("Corto.", { cutIn: true }), true);
   assert.equal(r.stopped, true);
-  c.speaking("agent", true);
-  const pending = c.relay.say("Nunca llega.");
-  c.relay.close();
+  assert.deepEqual(c.tokens(), ["Una frase larga.", "Otra más.", "|", "Corto.", "|"]);
+  const d = fakeCall();
+  d.speaking("client", true);
+  const pending = d.relay.say("Nunca llega.");
+  d.relay.close();
   assert.equal(await pending, false);
-  assert.ok(!c.tokens().includes("Nunca llega."));
+  assert.ok(!d.tokens().includes("Nunca llega."));
 });
 
-await check("say preempt: closes the reply's message, then replaces its rest after the segment ending a sentence", async () => {
+await check("say preempt: stops the reply, drops what it hadn't sent, and queues behind what Twilio has", async () => {
   const c = fakeCall();
   const r = c.relay.reply();
-  r.write("Tengo tu caso. Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. ");
-  c.next(2); // the audio starts; "Tengo tu caso." played
-  assert.deepEqual(c.heard, ["Tengo tu caso."]);
-  let sent = false;
-  const p = c.relay.say("Ya veo la factura en la pantalla.", { preempt: true }).then((ok) => (sent = ok));
+  r.write("Tengo tu caso. Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. Y otra cosa. ");
+  c.next(2); // the audio starts; "Tengo tu caso." played, so the third sentence went
+  assert.equal(c.tokens().length, 3);
+  const p = c.relay.say("Ya veo la factura en la pantalla.", { preempt: true });
   assert.equal(r.stopped, true, "the model stops now: nothing more goes out");
-  // `last: true` ends the reply's message, so the comment is a new one, which is what `preemptible` lets replace it.
-  assert.deepEqual(c.tokens(), ["Tengo tu caso.", "Laura, la de facturación, te llamará hoy.", "Mientras tanto, revisa tu correo.", "|"]);
-  r.write("Y otra cosa. ");
-  await tick();
-  assert.equal(sent, false, '" Laura," is playing: going now would cut the sentence at its comma');
-  c.next();
-  await tick();
-  assert.equal(sent, false, '" la de facturación," is playing');
-  c.next();
-  await p;
-  assert.equal(sent, true, '" te llamará hoy." is playing: Twilio finishes it, then the comment');
-  assert.deepEqual(c.tokens().slice(4), ["Ya veo la factura en la pantalla.", "|"]);
-  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible));
-  assert.equal(r.heard, undefined, "not known until the comment plays");
-  c.playAll();
-  assert.deepEqual(c.heard.slice(3), [" te llamará hoy.", "Ya veo la factura en la pantalla."], "the rest never played");
-  assert.equal(r.heard, "Tengo tu caso. Laura, la de facturación, te llamará hoy. —");
+  assert.equal(r.heard, "Tengo tu caso. Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. —");
   assert.deepEqual(c.preempted, [{ heard: r.heard, reply: r }], "onPreempted: correct the history");
-});
-
-await check("say preempt: on a real call's tokensPlayed (glued sentences, a cut segment with no period)", async () => {
-  // Call CA3fd1…: the tokens had no space after the period, so Twilio played "pantalla.Frase dos:" as one segment.
-  const LONG = [
-    "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
-    "Frase dos: esta frase debería oírse entera, hasta el punto final.",
-    "Frase tres: si oyes esta frase, la cola no se ha descartado.",
-    "Frase cuatro: esta tampoco debería oírse cuando llega un comentario.",
-    "Frase cinco: y esta es la última de la respuesta larga.",
-  ];
-  const c = fakeCall();
-  c.speaking("agent", true);
-  c.played("Hola. Esta es la prueba de los comentarios de la pantalla."); // the welcome greeting: not ours
-  c.played(" Cuando quieras, escribe uno, dos o tres en el terminal.");
-  c.speaking("agent", false);
-  const long = c.relay.reply();
-  for (const s of LONG) long.write(s + " ");
-  long.end();
-  assert.ok(c.sent.filter((m) => m.type === "text" && m.token).every((m) => m.token.endsWith(" ")), "now with the space");
-  c.speaking("agent", true);
-  c.played("Frase uno:");
-  // Test A: the comment 3 s in. The segment playing ends "pantalla.": it goes now (it never went on the call).
-  const comment = c.relay.say("Comentario de la pantalla: ya veo que has subido la factura.", { preempt: true });
-  assert.equal(await comment, true);
-  // Without the space Twilio would finish " hoy… pantalla.Frase dos:", so that's what was heard.
-  c.played(" hoy vamos a probar cómo suena un comentario de la pantalla.Frase dos:");
-  assert.equal(long.heard, undefined);
-  c.played("Comentario de la pantalla:");
-  assert.equal(long.heard, "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla. Frase dos: —");
-  c.played(" ya veo que has subido la factura.");
-  c.speaking("agent", false);
-
-  // Test C: a new reply while the long one plays. Twilio finished the segment playing (reported cut, without its
-  // period) and dropped the rest; the new reply followed with no gap and agentSpeaking stayed on.
-  const d = fakeCall();
-  const first = d.relay.reply();
-  for (const s of LONG) first.write(s + " ");
-  first.end();
-  d.speaking("agent", true);
-  for (const seg of ["Frase uno:", " hoy vamos a probar cómo suena un comentario de la pantalla.Frase dos:", " esta frase debería oírse entera, ", "hasta el punto final.Frase tres:", " si oyes esta frase, "]) d.played(seg);
-  const second = d.relay.reply();
-  assert.equal(first.stopped, false, "it had ended: not stopped");
-  for (const s of LONG) second.write(s + " ");
-  second.end();
-  d.played("la cola no se ha descartado");
-  d.played("Frase uno:");
-  assert.equal(first.heard, "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla. Frase dos: esta frase debería oírse entera, hasta el punto final. Frase tres: si oyes esta frase, la cola no se ha descartado —");
-  assert.deepEqual(d.preempted.map((p) => p.reply), [first]);
-  // The same, cut at a sentence end and reported glued to the next segment, with the identical reply after it.
-  const e = fakeCall();
-  const a = e.relay.reply();
-  for (const s of LONG) a.write(s + " ");
-  a.end();
-  e.speaking("agent", true);
-  for (const seg of ["Frase uno:", " hoy vamos a probar cómo suena un comentario de la pantalla.Frase dos:", " esta frase debería oírse entera, ", "hasta el punto final.Frase tres:", " si oyes esta frase, "]) e.played(seg);
-  const b = e.relay.reply();
-  for (const s of LONG) b.write(s + " ");
-  b.end();
-  e.played("la cola no se ha descartado.Frase cuatro: esta tampoco debería oírse cuando llega un comentario.");
-  e.played("Frase uno:");
-  assert.equal(a.heard, LONG.slice(0, 4).join(" ") + " —", "Frase cinco was dropped");
-  assert.equal(b.heard, undefined, "the new reply is playing");
+  r.write("Más. ");
+  await p;
+  assert.deepEqual(c.tokens(), [
+    "Tengo tu caso.",
+    "Laura, la de facturación, te llamará hoy.",
+    "Mientras tanto, revisa tu correo.",
+    "|",
+    "Ya veo la factura en la pantalla.",
+    "|",
+  ]);
+  c.playAll();
+  // Every sentence sent plays whole: nothing is cut mid-word, and nothing held ever plays.
+  assert.deepEqual(c.heard, ["Tengo tu caso.", " Laura,", " la de facturación,", " te llamará hoy.", " Mientras tanto,", " revisa tu correo.", "Ya veo la factura en la pantalla."]);
 });
 
 await check("say preempt: a reply whose audio hasn't started goes first; so does all of it without tokensPlayed text", async () => {
-  // The model is still writing its first sentence: the caller's answer isn't dropped.
   const c = fakeCall();
   const r = c.relay.reply();
   r.write("Déjame mir");
@@ -339,12 +357,11 @@ await check("say preempt: a reply whose audio hasn't started goes first; so does
   assert.equal(r.stopped, false);
   r.write("arlo. ");
   r.end();
-  c.playAll();
   await p;
-  assert.deepEqual(c.tokens(), ["Déjame mirarlo.", "|", "Ya la veo.", "|"]);
+  c.playAll();
+  assert.deepEqual(c.heard, ["Déjame mirarlo.", "Ya la veo."]);
   assert.equal(c.preempted.length, 0);
 
-  // No tokensPlayed text on this call: it can't follow the audio, so it never cuts.
   const d = fakeCall({ greeting: false });
   const s = d.relay.reply();
   s.write("Su pedido llega mañana. ");
@@ -353,8 +370,6 @@ await check("say preempt: a reply whose audio hasn't started goes first; so does
   s.write("Y el reembolso es de veinte euros. ");
   s.end();
   assert.equal(s.stopped, false);
-  await tick();
-  d.speaking("agent", false);
   await q;
   assert.deepEqual(d.tokens(), ["Su pedido llega mañana.", "Y el reembolso es de veinte euros.", "|", "Veo la foto.", "|"]);
 });
@@ -363,26 +378,28 @@ await check("say preempt: waits while the caller speaks (Twilio drops text sent 
   const c = fakeCall({ quietMs: 30 });
   c.speaking("client", true);
   const p = c.relay.say("Ya tengo tu factura.", { preempt: true });
-  c.played("x.");
   await tick();
   assert.deepEqual(c.tokens(), []);
   c.speaking("client", false);
   const r = c.relay.reply(); // their question, within quietMs
-  r.write("Son cuarenta euros. Te ");
-  c.next(); // its audio starts
-  await tick(50);
-  assert.ok(!c.tokens().includes("Ya tengo tu factura."), "the model is still writing");
-  r.write("lo cobramos mañana. ");
+  r.write("Son cuarenta euros. ");
   r.end();
-  c.next(); // "Son cuarenta euros." played: the last segment is on
   await p;
   assert.equal(r.stopped, false);
-  // Its last segment is playing: the comment follows it with no gap, without waiting for agentSpeaking "off" (on
-  // a real call it never came while messages played back to back).
-  assert.deepEqual(c.tokens().slice(-2), ["Ya tengo tu factura.", "|"]);
-  c.playAll();
-  assert.deepEqual(c.heard, ["Son cuarenta euros.", " Te lo cobramos mañana.", "Ya tengo tu factura."]);
-  assert.equal(r.heard, undefined, "all of it played");
+  assert.deepEqual(c.tokens(), ["Son cuarenta euros.", "|", "Ya tengo tu factura.", "|"]);
+});
+
+await check("reply: holds its sentences while the caller speaks over it (a backchannel), then goes on", () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno. Dos. Tres. Cuatro. ");
+  r.end();
+  c.next(2); // "Uno." played: Tres went
+  c.speaking("client", true); // "vale": no interrupt (ignoreBackchannel)
+  c.next(); // " Dos." played: Cuatro would be dropped now
+  assert.equal(c.tokens().length, 3);
+  c.speaking("client", false);
+  assert.deepEqual(c.tokens(), ["Uno.", "Dos.", "Tres.", "Cuatro.", "|"]);
 });
 
 await check("say preempt: a second comment waits behind the first instead of replacing it", async () => {
@@ -390,33 +407,23 @@ await check("say preempt: a second comment waits behind the first instead of rep
   const r = c.relay.reply();
   r.write("Uno. Dos. Tres. ");
   r.end();
-  c.next(); // "Uno." is playing
-  const results: boolean[] = [];
-  const a = c.relay.say("Comentario A.", { preempt: true }).then((ok) => results.push(ok));
-  const b = c.relay.say("Comentario B.", { preempt: true }).then((ok) => results.push(ok));
-  await a;
-  assert.deepEqual(c.tokens().slice(4), ["Comentario A.", "|"], "A replaces Dos and Tres; B isn't sent with it");
-  c.next(2);
-  assert.deepEqual(c.heard, ["Uno.", "Comentario A."]);
-  assert.equal(r.heard, "Uno. —");
-  await tick();
-  assert.equal(c.tokens().length, 8, "A played whole, then B");
-  await b;
-  assert.deepEqual(c.tokens().slice(6), ["Comentario B.", "|"]);
+  c.next();
+  const a = c.relay.say("Comentario A.", { preempt: true });
+  const b = c.relay.say("Comentario B.", { preempt: true });
+  assert.deepEqual(await Promise.all([a, b]), [true, true]);
+  assert.equal(r.heard, "Uno. Dos. —");
   c.playAll();
-  assert.deepEqual(c.heard, ["Uno.", "Comentario A.", "Comentario B."]);
-  assert.deepEqual(results, [true, true]);
+  assert.deepEqual(c.heard, ["Uno.", " Dos.", "Comentario A.", "Comentario B."]);
 });
 
 await check("say preempt: if the caller cuts in first, that's what they heard, and the comment goes after them", async () => {
   const c = fakeCall();
   const r = c.relay.reply();
-  r.write("Uno. Dos. ");
+  r.write("Uno. Dos. Tres. ");
   r.end();
-  c.next(); // "Uno." is playing
+  c.next();
   let played: number | undefined;
-  const p = c.relay.say("Comentario.", { preempt: true, onPlay: (at) => (played = at) });
-  assert.equal(await p, true, "sent: it would follow Uno.");
+  assert.equal(await c.relay.say("Comentario.", { preempt: true, onPlay: (at) => (played = at) }), true);
   c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno" }); // Twilio drops everything, the comment too
   assert.equal(r.heard, "Uno —");
   assert.equal(c.interrupts[0]!.reply, r);
@@ -427,102 +434,36 @@ await check("say preempt: if the caller cuts in first, that's what they heard, a
   assert.equal(played, undefined);
   c.next();
   assert.ok(played! > 0, "onPlay follows it");
-  assert.equal(c.preempted.length, 0);
 });
 
-await check("say preempt: a question after the tap releases it; a later interrupt stops the new reply, not the old one", async () => {
-  const c = fakeCall({ quietMs: 30 });
-  const r = c.relay.reply();
-  r.write("Uno. Dos. ");
-  r.end();
-  c.next();
-  c.speaking("client", true); // a "vale" over the agent: no interrupt (ignoreBackchannel)
-  const p = c.relay.say("Comentario.", { preempt: true });
-  c.next(); // the sentence end passes while they speak: held
-  c.next();
-  c.speaking("client", false);
-  const r2 = c.relay.reply(); // they ask something, within quietMs
-  assert.equal(r.heard, undefined, "all of it played");
-  assert.equal(c.preempted.length, 0);
-  r2.write("Son cuarenta euros. Y además ");
-  c.next();
-  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Son cuar" });
-  assert.equal(r2.stopped, true, "the reply they cut in on stops");
-  assert.equal(r2.heard, "Son cuar —");
-  assert.equal(c.interrupts[0]!.reply, r2);
-  assert.equal(r.heard, undefined, "the old reply is untouched");
-  r2.write("el envío es gratis. ");
-  assert.ok(!c.tokens().some((t) => t.includes("envío")), "nothing more goes out over the caller");
-  c.speaking("client", true);
-  c.speaking("client", false);
-  await p;
-  assert.deepEqual(c.tokens().slice(-2), ["Comentario.", "|"]);
-});
-
-await check("say preempt: a comment waiting for a sentence end, then a newer reply: the reply first, then the comment", async () => {
-  // On the call the comment never played: agentSpeaking stays on while messages play back to back, and it hung up
-  // before the newer reply ended.
+await check("reply: a newer reply queues behind the previous one; the tool follow-up doesn't cut it", async () => {
   const c = fakeCall();
   const r1 = c.relay.reply();
-  r1.write("Uno, dos, tres. Cuatro. ");
+  r1.write("Te mando el enlace. Llega en un minuto. Ya está. ");
   r1.end();
-  c.next(); // "Uno," is playing
-  const p = c.relay.say("Ya la veo.", { preempt: true });
-  await tick();
-  assert.deepEqual(c.tokens(), ["Uno, dos, tres.", "Cuatro.", "|"], "waits for a sentence end");
+  c.next();
   const r2 = c.relay.reply();
-  assert.equal(r1.stopped, true, "the comment had stopped it");
-  r2.write("Respuesta nueva. ");
-  r2.end();
-  c.next(2); // Twilio finishes "Uno," and plays the new reply, with no agentSpeaking off between them
-  assert.deepEqual(c.heard, ["Uno,", "Respuesta nueva."]);
-  assert.equal(r1.heard, "Uno, —");
-  assert.deepEqual(c.preempted.map((x) => x.reply), [r1]);
-  await p;
-  assert.deepEqual(c.tokens().slice(-2), ["Ya la veo.", "|"], "the agent went quiet: now the comment");
-  c.playAll();
-  assert.deepEqual(c.heard.at(-1), "Ya la veo.");
-});
-
-await check("reply: a newer reply drops what the previous one hadn't played; onPreempted says what was heard", async () => {
-  const c = fakeCall();
-  const r1 = c.relay.reply();
-  r1.write("Te mando el enlace. Llega en un minuto. ");
-  r1.end();
-  c.next(); // "Te mando el enlace." is playing
-  const r2 = c.relay.reply(); // the follow-up after a tool call, while r1 still plays
-  assert.equal(r1.stopped, false, "an ended reply that's still playing isn't marked stopped");
-  const p = c.relay.say("Ya la veo.", { preempt: true });
-  assert.equal(r2.stopped, false, "none of r2 is playing: it isn't cut");
   r2.write("Ya está en camino. ");
   r2.end();
   c.playAll();
-  await p;
-  assert.deepEqual(c.heard, ["Te mando el enlace.", "Ya está en camino.", "Ya la veo."], "Twilio dropped Llega en un minuto");
-  assert.equal(r1.heard, "Te mando el enlace. —");
-  assert.deepEqual(c.preempted, [{ heard: r1.heard, reply: r1 }]);
-  assert.deepEqual(c.tokens(), ["Te mando el enlace.", "Llega en un minuto.", "|", "Ya está en camino.", "|", "Ya la veo.", "|"]);
+  assert.deepEqual(c.heard, ["Te mando el enlace.", " Llega en un minuto.", " Ya está.", "Ya está en camino."]);
+  assert.equal(r1.heard, undefined);
+  assert.equal(c.preempted.length, 0);
 });
 
-await check("say preempt: heard keeps a sentence said twice when only the second copy is dropped", async () => {
-  const c = fakeCall();
-  const r = c.relay.reply();
-  r.write("Vale. Lo miro. Vale. ");
-  r.end();
-  c.next();
-  await c.relay.say("Ya está.", { preempt: true });
-  c.playAll();
-  assert.deepEqual(c.heard, ["Vale.", "Ya está."]);
-  assert.equal(r.heard, "Vale. —", "Lo miro and the second Vale were replaced");
-  const d = fakeCall();
-  const s2 = d.relay.reply();
-  s2.write("Vale. Vale. Lo miro. ");
-  s2.end();
-  d.next(2);
-  await d.relay.say("Ya está.", { preempt: true });
-  d.playAll();
-  assert.deepEqual(d.heard, ["Vale.", " Vale.", "Ya está."]);
-  assert.equal(s2.heard, "Vale. Vale. —", "both copies played; only Lo miro was replaced");
+await check("pacing: no gap between sentences on a timed Twilio, unless a sentence is shorter than its text to speech", async () => {
+  // Scaled 1/20: 3.5 ms per character spoken (~14 a second), 18 ms from text to audio (~350 ms).
+  const gaps = await timedCall([
+    "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
+    "Frase dos: esta frase debería oírse entera, hasta el punto final.",
+    "Frase tres: si oyes esta frase, la cola no se ha descartado.",
+    "Frase cuatro: esta tampoco debería oírse cuando llega un comentario.",
+    "Vale.",
+    "Ok.",
+    "Frase cinco: y esta es la última de la respuesta larga.",
+  ]);
+  console.log(`    gaps before each sentence (ms, scaled back): ${gaps.map((g) => Math.round(g * 20)).join(", ")}`);
+  assert.ok(gaps.slice(1, 5).every((g) => g < 3), "long sentences follow each other");
 });
 
 await check("say onPlay: when Twilio reports the audio started, or undefined after audioTimeoutMs", async () => {
@@ -530,17 +471,18 @@ await check("say onPlay: when Twilio reports the audio started, or undefined aft
   let at: number | undefined = 0;
   await c.relay.say("Hola.", { onPlay: (t) => (at = t) });
   assert.equal(at, 0);
-  c.speaking("agent", true);
+  c.next();
   assert.ok(at! > 0);
-  // While the agent was already speaking (a preempt), its tokensPlayed says when ours started.
+  c.playAll();
+  // Behind a reply that was playing (a preempt), its tokensPlayed says when it started.
   let at2: number | undefined = 0;
   const r = c.relay.reply();
   r.write("Algo largo. Y más. ");
-  c.played("Hola.");
-  const p = c.relay.say("La foto se ve bien.", { preempt: true, onPlay: (t) => (at2 = t) });
-  c.played("Algo largo.");
-  await p;
-  c.played("La foto se");
+  c.next();
+  await c.relay.say("La foto se ve bien.", { preempt: true, onPlay: (t) => (at2 = t) });
+  c.next(); // "Algo largo." played
+  assert.equal(at2, 0);
+  c.next(); // " Y más." played: the comment, already at Twilio, follows
   assert.ok(at2! > 0);
 
   const d = fakeCall({ audioTimeoutMs: 20 });
