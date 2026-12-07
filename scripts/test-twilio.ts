@@ -573,12 +573,22 @@ await check("pacing: a comment sent in the pause after a sentence never drops th
   assert.equal(c.preempted.length, 0);
 });
 
+const LONG_REPLY = [
+  "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
+  "Frase dos: esta frase debería oírse entera, hasta el punto final.",
+  "Frase tres: si oyes esta frase, la cola no se ha descartado.",
+  "Frase cuatro: esta tampoco debería oírse cuando llega un comentario.",
+  "Frase cinco: y esta es la última de la respuesta larga.",
+];
+type RecordedCall = { replyAt: number; sentences: string[]; audioEnds: number[]; events: [number, string, string][] };
+
 /**
  * Test A of a real call (CA3fd1…), replayed at its logged times (ms): Twilio's reports, verbatim, and when each
  * sentence's audio ended in the recording. Reports straddle sentence ends ("…pantalla.Frase dos:"), come up to 2 s
  * after the audio, one came before its audio ended (44084), and from 44084 to 53361 none came at all.
  */
-const CALL_A = {
+const CALL_A: RecordedCall = {
+  replyAt: 29950,
   sentences: [
     "Frase uno: hoy vamos a probar cómo suena un comentario de la pantalla.",
     "Frase dos: esta frase debería oírse entera, hasta el punto final.",
@@ -598,36 +608,59 @@ const CALL_A = {
     [38402, "tokensPlayed", " esta frase debería oírse entera, "],
     [42685, "tokensPlayed", "hasta el punto final.Frase tres:"],
     [44084, "tokensPlayed", " si oyes esta frase, "],
-  ] as [number, string, string][],
+  ],
 };
 
-/** Replays CALL_A until `until` ms, with `at(ms, relay)` to act at a moment; checks Twilio's queue every 50 ms. */
-function replayCallA(until: number, at: Record<number, (relay: ReturnType<typeof conversationRelay>) => void> = {}) {
-  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+/**
+ * Test A again, paced (CAdebabe…, the PR at 25c2237), sent with trailing spaces: reports split at sentence ends and
+ * came 0.4 s and 1.4 s after their audio; Twilio left 1.0 s between the two sentences queued, 0.5 s at the comma.
+ */
+const CALL_A_PACED: RecordedCall = {
+  replyAt: 240200,
+  sentences: LONG_REPLY,
+  audioEnds: [244138, 248754],
+  events: [
+    [229973, "agentSpeaking", "on"],
+    [235178, "tokensPlayed", "Hola. Esta es la prueba a. Escucha sin hablar."],
+    [235180, "agentSpeaking", "off"],
+    [240486, "agentSpeaking", "on"],
+    [241517, "tokensPlayed", "Frase uno:"],
+    [244537, "tokensPlayed", " hoy vamos a probar cómo suena un comentario de la pantalla."],
+    [250157, "tokensPlayed", " Frase dos: esta frase debería oírse entera, hasta el punto final."],
+    [251798, "tokensPlayed", "Comentario de la pantalla:"],
+    [253617, "tokensPlayed", " ya veo que has subido la factura."],
+    [253618, "agentSpeaking", "off"],
+  ],
+};
+
+/** Replays a call until `until` ms, with `at(ms, relay)` to act at a moment; checks Twilio's queue every 50 ms. */
+function replayCall(call: RecordedCall, until: number, at: Record<number, (relay: ReturnType<typeof conversationRelay>) => void> = {}) {
+  const start = Math.floor((call.events[0]![0] - 100) / 50) * 50;
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: start - 50 });
   try {
     const sent: any[] = [];
     const relay = conversationRelay({ send: (json) => sent.push(JSON.parse(json)) });
-    const reply = () => sent.filter((m) => m.type === "text" && m.token && CALL_A.sentences.includes(m.token.trim()));
-    const events = [...CALL_A.events];
+    const reply = () => sent.filter((m) => m.type === "text" && m.token && call.sentences.includes(m.token.trim()));
+    const events = [...call.events];
     const acts = Object.entries(at).map(([t, f]) => [Number(t), f] as const);
     const problems: string[] = [];
-    for (let t = 19000; t <= until; t += 50) {
+    for (let t = start; t <= until; t += 50) {
       mock.timers.tick(50);
       while (events[0] && events[0][0] <= t) {
         const [, name, value] = events.shift()!;
         relay.receive(JSON.stringify({ type: "info", name, value }));
       }
-      if (t === 29950) {
+      if (t === call.replyAt) {
         const r = relay.reply();
-        for (const x of CALL_A.sentences) r.write(x + " ");
+        for (const x of call.sentences) r.write(x + " ");
         r.end();
       }
       for (const [ta, f] of acts) if (ta === t) f(relay);
-      const ended = CALL_A.audioEnds.filter((e) => e <= t).length;
-      if (t >= 29950 && reply().length - ended > 2) problems.push(`${t}: ${reply().length - ended} sentences at Twilio`);
+      const ended = call.audioEnds.filter((e) => e <= t).length;
+      if (t >= call.replyAt && reply().length - ended > 2) problems.push(`${t}: ${reply().length - ended} sentences at Twilio`);
       // The moment a sentence ends, the next must already be at Twilio (unless the reply was cut short).
-      const next = CALL_A.audioEnds.findIndex((e) => e > t - 50 && e <= t);
-      if (next >= 0 && next + 1 < CALL_A.sentences.length && reply().length < next + 2 && !sent.some((m) => m.last)) {
+      const next = call.audioEnds.findIndex((e) => e > t - 50 && e <= t);
+      if (next >= 0 && next + 1 < call.sentences.length && reply().length < next + 2 && !sent.some((m) => m.last)) {
         problems.push(`${t}: sentence ${next + 2} wasn't at Twilio when ${next + 1} ended`);
       }
     }
@@ -639,17 +672,28 @@ function replayCallA(until: number, at: Record<number, (relay: ReturnType<typeof
 }
 
 await check("pacing, replayed from a real call: two sentences at Twilio, through late, early and stalled reports", () => {
-  const { problems, tokens } = replayCallA(52600);
+  const { problems, tokens } = replayCall(CALL_A, 52600);
   assert.deepEqual(problems, []);
   assert.deepEqual(tokens, [...CALL_A.sentences, "|"], "all five went, each once, Frase cinco during the 9 s with no report");
 });
 
 await check("pacing, replayed from a real call: the tap at 33272 goes right behind Frase uno and Frase dos", () => {
-  const { problems, tokens } = replayCallA(45000, {
+  const { problems, tokens } = replayCall(CALL_A, 45000, {
     33250: (relay) => void relay.say("Ya veo la foto en la pantalla.", { preempt: true }),
   });
   assert.deepEqual(problems, []);
   assert.deepEqual(tokens, [CALL_A.sentences[0], CALL_A.sentences[1], "|", "Ya veo la foto en la pantalla.", "|"]);
+});
+
+await check("pacing, replayed from the paced call: the tap at 243491 goes behind uno and dos; nothing more piles up", () => {
+  const comment = "Comentario de la pantalla: ya veo que has subido la factura.";
+  const tapped = replayCall(CALL_A_PACED, 254000, { 243500: (relay) => void relay.say(comment, { preempt: true }) });
+  assert.deepEqual(tapped.problems, []);
+  assert.deepEqual(tapped.tokens, [LONG_REPLY[0], LONG_REPLY[1], "|", comment, "|"]);
+  // Without the tap: Frase tres goes once uno is reported, cuatro once dos is, never three ahead.
+  const plain = replayCall(CALL_A_PACED, 250500);
+  assert.deepEqual(plain.problems, []);
+  assert.deepEqual(plain.tokens, LONG_REPLY.slice(0, 4));
 });
 
 await check("pacing: a message queued behind ours counts its audio timeout from the front, not from the send", () => {
