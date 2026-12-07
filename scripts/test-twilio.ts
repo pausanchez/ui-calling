@@ -375,6 +375,30 @@ await check("say preempt: stops the reply, drops what it hadn't sent, and queues
   assert.deepEqual(c.heard, ["Tengo tu caso.", " Laura,", " la de facturación,", " te llamará hoy.", " Mientras tanto,", " revisa tu correo.", "Ya veo la factura en la pantalla."]);
 });
 
+await check("say preempt: if the caller cuts into the sentences kept, onInterrupt corrects what onPreempted said", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Tengo tu caso. Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. Y otra cosa. ");
+  c.next(2);
+  void c.relay.say("Ya veo la factura en la pantalla.", { preempt: true });
+  assert.equal(c.preempted[0]!.heard, "Tengo tu caso. Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. —");
+  c.next(); // " Laura,"
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Tengo tu caso.Laura, la de facturación, te llam", durationUntilInterruptMs: 3000 });
+  assert.equal(c.interrupts[0]!.reply, r);
+  assert.equal(r.heard, "Tengo tu caso. Laura, la de facturación, te llam —");
+  assert.equal(c.interrupts[0]!.heard, r.heard, "the same reply, so keepHeard replaces the entry again");
+  // Cut into the comment instead: the reply was heard as onPreempted said, and stays so.
+  const d = fakeCall();
+  const q = d.relay.reply();
+  q.write("Uno es corta. Dos también. Tres también. Cuatro no se oye. ");
+  d.next(2);
+  void d.relay.say("La foto se ve bien.", { preempt: true });
+  d.next(2); // the rest of the reply; the comment is playing
+  d.twilio({ type: "interrupt", utteranceUntilInterrupt: "La foto se", durationUntilInterruptMs: 500 });
+  assert.equal(d.interrupts[0]!.reply, undefined);
+  assert.equal(q.heard, "Uno es corta. Dos también. Tres también. —");
+});
+
 await check("say preempt: a reply whose audio hasn't started goes first; so does all of it without tokensPlayed text", async () => {
   const c = fakeCall();
   const r = c.relay.reply();

@@ -218,7 +218,8 @@ export type ConversationRelayOptions = {
    * The end of `reply` will never be said: a `say(…, { preempt: true })` or `cutIn` replaced it, or a newer `reply()`
    * started while it was still being written. The caller hears only `heard` (also on the reply): what was already
    * at Twilio, whole sentences. Like `onInterrupt`, correct your history with it: it may come after your turn saved
-   * the reply.
+   * the reply. It comes at once, so the next turn already reads it, though those sentences may still be playing: if
+   * the caller cuts into them, `onInterrupt` follows for the same reply with what they really heard.
    */
   onPreempted?: (heard: string, reply: RelayReply) => void;
   onDtmf?: (digit: string) => void;
