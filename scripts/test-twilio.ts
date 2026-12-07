@@ -44,7 +44,12 @@ await check("twiml: ConversationRelay with speaker events on by default, escaped
   assert.match(xml, /url="wss:\/\/x.example.com\/ws" language="es-ES" welcomeGreeting="Hola, &quot;bienvenido&quot; &amp; gracias"/);
   assert.match(xml, /events="speaker-events tokens-played"/);
   assert.match(xml, /<Parameter name="queue" value="billing" \/>/);
-  assert.doesNotMatch(xml, /voice=|ttsProvider=/, "unset attributes are left out");
+  assert.doesNotMatch(xml, /voice=|ttsProvider=|interruptSensitivity=/, "unset attributes are left out");
+  // A "vale" shouldn't cut the agent off: on unless turned off. Echo filtering swallowed real answers: off unless asked.
+  assert.match(xml, /ignoreBackchannel="true"/);
+  assert.doesNotMatch(xml, /echoPromptFiltering/);
+  const tuned = conversationRelayTwiml({ url: "wss://x", ignoreBackchannel: false, echoPromptFiltering: true, interruptSensitivity: "medium" });
+  assert.match(tuned, /ignoreBackchannel="false" echoPromptFiltering="true" interruptSensitivity="medium"/);
 });
 
 await check("reply: each sentence goes out as soon as it's written, preemptible, then last", () => {
@@ -80,6 +85,7 @@ await check("interrupt: the reply stops and keeps what the caller heard, re-spac
   r.end();
   assert.equal(c.sent.length, before, "writes after the interrupt are dropped");
   assert.equal(heardText(""), "");
+  assert.equal(heardText("Vale, lo siento mucho.¿De qué compra o servicio es "), "Vale, lo siento mucho. ¿De qué compra o servicio es —");
 });
 
 await check("say: waits while the caller speaks, then goes out", async () => {
@@ -249,4 +255,7 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   await assert.rejects(sendSms(creds, { to: "+34600000001", body: "x" }), /`from`/);
   assert.deepEqual(await startCall(creds, { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice" }, { fetch: twilio.fetch }), { sid: "CA9" });
   assert.equal(twilio.calls[1]!.form.get("Url"), "https://x.example.com/voice");
+  assert.equal(twilio.calls[1]!.form.has("Record"), false);
+  await startCall(creds, { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice", record: true }, { fetch: twilio.fetch });
+  assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
 });
