@@ -61,6 +61,9 @@
     "target": "es2022",
     "removeNodeProtocol": false
   },
+  "dependencies": {
+    "@ui-calling/core": "^0.1.0-preview.3"
+  },
   "publishConfig": {
     "access": "public"
   }

@@ -92,6 +92,7 @@
     "conversationRelay",
     "conversationRelayTwiml",
     "heardText",
+    "speakScreenEvents",
     "startCall"
   ],
   "@ui-calling/twilio/sms": [
@@ -117,6 +118,7 @@
     "sweep",
     "timeZone",
     "tools",
+    "traceReply",
     "turn",
     "upload",
     "verify"

@@ -3,9 +3,18 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { z } from "zod";
-import { createUiCalling, defineSurface, implement } from "@ui-calling/core";
+import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, type TraceStep, type UiEvent } from "@ui-calling/core";
 import { TwilioError, phoneSubject, validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
-import { callSubject, conversationRelay, conversationRelayTwiml, heardText, startCall, type RelayReply } from "@ui-calling/twilio/voice";
+import {
+  callSubject,
+  conversationRelay,
+  conversationRelayTwiml,
+  heardText,
+  speakScreenEvents,
+  startCall,
+  type RelayReply,
+  type ScreenEventsTurn,
+} from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
 
 async function check(name: string, fn: () => Promise<void> | void) {
@@ -29,7 +38,9 @@ function fakeCall(opts: { quietMs?: number; audioTimeoutMs?: number } = {}) {
   const twilio = (msg: object) => relay.receive(JSON.stringify(msg));
   const speaking = (who: "agent" | "client", on: boolean) => twilio({ type: "info", name: `${who}Speaking`, value: on ? "on" : "off" });
   const tokens = () => sent.filter((m) => m.type === "text").map((m) => m.token + (m.last ? "|" : ""));
-  return { relay, sent, prompts, interrupts, twilio, speaking, tokens };
+  // Twilio reports what it just played, many times per reply; one that ends a sentence marks the end of it.
+  const played = (text: string) => twilio({ type: "info", name: "tokensPlayed", value: text });
+  return { relay, sent, prompts, interrupts, twilio, speaking, tokens, played };
 }
 
 await check("twiml: ConversationRelay with speaker events on by default, escaped, with parameters", () => {
@@ -158,6 +169,104 @@ await check("say: cutIn replaces what the agent is saying; close() resolves pend
   assert.ok(!c.tokens().includes("Nunca llega."));
 });
 
+await check("say preempt: replaces the rest of the reply at the end of the sentence playing, never mid-sentence", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Tengo tu caso. Laura te llamará en seis minutos. Mientras tanto, revisa tu correo. ");
+  c.speaking("agent", true);
+  c.played("Tengo tu caso.");
+  c.played("Laura te"); // the second sentence is playing
+  let sent = false;
+  const p = c.relay.say("Ya veo la factura en la pantalla.", { preempt: true }).then((ok) => (sent = ok));
+  assert.equal(r.stopped, true, "the model stops now: nothing more goes out after the sentence we let finish");
+  assert.equal(r.heard, "Tengo tu caso. Laura te llamará en seis minutos. —", "what the caller will have heard");
+  r.write("Y otra cosa. ");
+  await tick();
+  assert.equal(sent, false, "waits for the sentence playing to end");
+  c.played("Laura te llamará en seis minutos.");
+  await p;
+  assert.deepEqual(c.tokens(), [
+    "Tengo tu caso.",
+    "Laura te llamará en seis minutos.",
+    "Mientras tanto, revisa tu correo.",
+    "Ya veo la factura en la pantalla.",
+    "|",
+  ]);
+  assert.ok(c.sent.filter((m) => m.type === "text").every((m) => m.preemptible), "Twilio replaces the queued rest with it");
+});
+
+await check("say preempt: waits while the caller speaks (Twilio drops text sent then), and before any audio just stops the model", async () => {
+  const c = fakeCall();
+  c.speaking("client", true);
+  const p = c.relay.say("Ha llegado tu factura.", { preempt: true });
+  c.played("x."); // a sentence end doesn't matter while they speak
+  await tick();
+  assert.deepEqual(c.tokens(), []);
+  c.speaking("client", false);
+  await p;
+  assert.deepEqual(c.tokens(), ["Ha llegado tu factura.", "|"]);
+
+  const d = fakeCall();
+  const r = d.relay.reply(); // the model is still writing its first sentence
+  r.write("Déjame mir");
+  assert.equal(await d.relay.say("Ya la veo.", { preempt: true }), true);
+  assert.equal(r.stopped, true);
+  assert.equal(r.heard, "", "nothing of it was heard");
+  assert.deepEqual(d.tokens(), ["Ya la veo.", "|"]);
+});
+
+await check("say preempt: without tokensPlayed text it can't see sentence ends, so it waits for the agent to finish", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno. Dos. ");
+  r.end();
+  c.speaking("agent", true);
+  const p = c.relay.say("Tres.", { preempt: true });
+  assert.equal(r.heard, "Uno. Dos.", "all of it plays");
+  await tick();
+  assert.equal(c.tokens().length, 3);
+  c.speaking("agent", false);
+  await p;
+  assert.deepEqual(c.tokens().slice(3), ["Tres.", "|"]);
+});
+
+await check("say preempt: a reply to something the caller said afterwards is answered first", async () => {
+  const c = fakeCall({ quietMs: 30 });
+  c.speaking("client", true);
+  const p = c.relay.say("Ya tengo tu factura.", { preempt: true });
+  c.speaking("client", false);
+  const r = c.relay.reply(); // their question, within quietMs
+  r.write("Son cuarenta euros. ");
+  c.speaking("agent", true);
+  c.played("Son cuarenta euros.");
+  r.end();
+  await tick(50);
+  assert.equal(r.stopped, false);
+  assert.ok(!c.tokens().includes("Ya tengo tu factura."));
+  c.speaking("agent", false);
+  await p;
+  assert.deepEqual(c.tokens().slice(-2), ["Ya tengo tu factura.", "|"]);
+});
+
+await check("say onPlay: when Twilio reports the audio started", async () => {
+  const c = fakeCall();
+  let at = 0;
+  await c.relay.say("Hola.", { onPlay: (t) => (at = t) });
+  assert.equal(at, 0);
+  c.speaking("agent", true);
+  assert.ok(at > 0);
+  // While the agent was already speaking (a preempt), its tokensPlayed says when ours started.
+  let at2 = 0;
+  const r = c.relay.reply();
+  r.write("Algo largo. Y más. ");
+  c.played("Hola.");
+  const p = c.relay.say("La foto se ve bien.", { preempt: true, onPlay: (t) => (at2 = t) });
+  c.played("Algo largo.");
+  await p;
+  c.played("La foto se");
+  assert.ok(at2 > 0);
+});
+
 await check("a new reply stops the previous one; end() sends handoff data", () => {
   const c = fakeCall();
   const a = c.relay.reply();
@@ -258,4 +367,103 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   assert.equal(twilio.calls[1]!.form.has("Record"), false);
   await startCall(creds, { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice", record: true }, { fetch: twilio.fetch });
   assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
+});
+
+await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat unchanged", () => {
+  const e: UiEvent = {
+    id: "e1", sessionId: "s1", conversationId: "CA1", subject: "tel:+34600000001", surface: "case_form",
+    type: "invoice_attached", kind: "domain", payload: {}, description: "Attached the invoice", wake: true, at: new Date().toISOString(),
+  };
+  const voice = formatEventsForAgent([e], { woken: true, channel: "voice" });
+  assert.match(voice, /<ui_events[\s\S]*Attached the invoice[\s\S]*<\/ui_events>/);
+  assert.match(voice, /phone call/);
+  assert.match(voice, /spoken aloud/);
+  assert.match(voice, /one or two short sentences/);
+  assert.match(voice, /no URLs, links, buttons/);
+  const chat = formatEventsForAgent([e], { woken: true });
+  assert.equal(chat, formatEventsForAgent([e], { woken: true, channel: "chat" }));
+  assert.doesNotMatch(chat, /phone call|spoken/);
+  assert.equal(formatEventsForAgent([e], { channel: "voice" }), formatEventsForAgent([e]), "only woken turns get guidance");
+});
+
+await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken, the latency reaches onTrace", async () => {
+  const form = defineSurface({
+    name: "case_form",
+    description: "Lets the caller attach the invoice of their billing problem.",
+    input: z.object({}),
+    data: z.object({}),
+    events: {
+      invoice_attached: event(z.object({ amount: z.number() }), { describe: (p) => `Attached an invoice for ${p.amount} EUR`, wake: true }),
+      note_typed: event(z.object({}), { describe: () => "Typed a note" }),
+    },
+  });
+  const steps: TraceStep[] = [];
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    onTrace: (s) => void steps.push(s),
+    surfaces: [
+      implement(form, { resolve: async () => ({}), summarize: () => "A form to attach the invoice.", on: { invoice_attached: async () => {}, note_typed: async () => {} } }),
+    ],
+  });
+  const c = fakeCall();
+  const turns: ScreenEventsTurn[] = [];
+  const spoken: { text: string; ms: number }[] = [];
+  let answer: string | undefined = "**Perfecto**, ya veo la factura de 42 euros: https://ui.example.com/s/x";
+  const stop = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA1",
+    turn: async (t) => {
+      turns.push(t);
+      await tick(5); // the model
+      return answer;
+    },
+    onSpoken: (s) => spoken.push(s),
+  });
+  const who = { conversationId: "CA1", subject: "tel:+34600000001" };
+  const link = await ui.call("show_case_form", { locale: "es" }, who);
+  const token = new URL(link.url).pathname.split("/").pop()!;
+  await ui.emit(token, "opened");
+  await ui.emit(token, "note_typed", {});
+  await tick(20);
+  assert.equal(turns.length, 0, "quiet events don't wake it");
+
+  c.speaking("client", true); // the caller is talking when they tap
+  await ui.emit(token, "invoice_attached", { amount: 42 });
+  await tick(20);
+  assert.equal(turns.length, 1);
+  const [t] = turns;
+  assert.deepEqual(t!.who, { ...who, woken: true });
+  assert.deepEqual(t!.events.map((e) => e.type), ["opened", "note_typed", "invoice_attached"], "quiet events ride along");
+  assert.match(t!.prompt, /Attached an invoice for 42 EUR/);
+  assert.match(t!.prompt, /phone call/);
+  assert.deepEqual(c.tokens(), [], "waits for the caller");
+  c.speaking("client", false);
+  await tick();
+  assert.deepEqual(c.tokens(), ["Perfecto, ya veo la factura de 42 euros.", "|"], "words to say: no markdown, no URL");
+  c.speaking("agent", true);
+  await tick(5);
+  assert.equal(spoken.length, 1);
+  const delivered = steps.find((s) => s.step === "reply.delivered")!;
+  assert.equal(delivered.type, "invoice_attached");
+  assert.equal(delivered.sessionId, link.sessionId);
+  assert.equal(delivered.channel, "voice");
+  assert.ok(delivered.turnMs! >= 4 && delivered.waitMs! >= 0 && delivered.audioMs! >= 0);
+  assert.ok(delivered.ms! >= delivered.turnMs! + delivered.waitMs!, "tap to voice covers the model and the wait");
+  c.speaking("agent", false);
+
+  // Another call's events, and a turn that stays silent, say nothing.
+  const other = await ui.call("show_case_form", { locale: "es" }, { conversationId: "CA2", subject: "tel:+34600000002" });
+  await ui.emit(new URL(other.url).pathname.split("/").pop()!, "invoice_attached", { amount: 1 });
+  answer = undefined;
+  await ui.emit(token, "invoice_attached", { amount: 43 });
+  await tick(20);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached"], "only what's new since the last turn");
+  assert.equal(c.tokens().length, 2);
+
+  stop();
+  answer = "Nunca.";
+  await ui.emit(token, "invoice_attached", { amount: 44 });
+  await tick(20);
+  assert.equal(turns.length, 2, "stopped");
 });

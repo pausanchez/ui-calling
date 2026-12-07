@@ -105,6 +105,19 @@ const woke = (await store.listEvents({ sessionId: link.sessionId })).find((e) =>
 const resumed = trace.getSpanContext(wokenContext(woke))!;
 assert.deepEqual([resumed.traceId, resumed.spanId], [turn.traceId, turn.spanId]);
 
+// The answer to the tap reached the caller: a span from the tap to the voice, in the same trace.
+other.traceReply(woke, { ms: 1800, turnMs: 900, waitMs: 400, audioMs: 350, channel: "voice" });
+await new Promise((r) => setTimeout(r, 10));
+const reply = exporter.getFinishedSpans().find((s) => s.name === "ui-calling reply booked")!;
+assert.equal(reply.spanContext().traceId, turn.traceId);
+assert.equal(parentOf(reply), turn.spanId);
+assert.equal(reply.attributes["ui_calling.reply.ms"], 1800);
+assert.equal(reply.attributes["ui_calling.reply.audio_ms"], 350);
+assert.equal(reply.attributes["ui_calling.reply.channel"], "voice");
+assert.equal(reply.attributes["ui_calling.event.id"], woke.id);
+const lasted = (reply.endTime[0] - reply.startTime[0]) * 1000 + (reply.endTime[1] - reply.startTime[1]) / 1e6;
+assert.ok(Math.abs(lasted - 1800) < 5, `the span lasts the latency (${lasted} ms)`);
+
 // No agent span active: no traceparent, and the spans still come out on their own.
 exporter.reset();
 const bare = await ui.call("show_seat", {}, { conversationId: "c2", subject: "u2" });
@@ -113,4 +126,4 @@ const loose = exporter.getFinishedSpans();
 assert.equal(loose.length, 2);
 assert.equal(new Set(loose.map((s) => s.spanContext().traceId)).size, 2, "without a turn, each step is its own root");
 
-console.log("ok  otel: link, events and handlers land in the turn's trace, errors marked, no payloads");
+console.log("ok  otel: link, events, handlers and the reply land in the turn's trace, errors marked, no payloads");

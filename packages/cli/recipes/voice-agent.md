@@ -75,17 +75,43 @@ With `deliverLinks: "sms"` the model reads that the link is on its way by text m
 
 ## When the screen talks back
 
-An event from the screen (the caller attached the invoice) reaches the agent like in a chat (`ui.onEvent`, `formatEventsForAgent`). What's different is when it may speak: never over the caller, and never over its own reply. `relay.say(text)` waits for that:
+The caller attaches the invoice while you talk, and the agent says so on the call: that's what makes the screen and the voice one conversation. `speakScreenEvents` does it. An event that wakes the agent (`wake: true`, an error, an abandon) runs your `turn` inside `ui.turn`, like a woken turn in a chat, and what it returns is said on the call:
 
 ```ts
-ui.onEvent(async (e) => {
-  if (!e.wake || e.conversationId !== who.conversationId) return;
-  const text = await runWokenTurn(e); // your model, with the events; may decide to stay silent
-  if (text) await relay.say(text);
+import { STAY_SILENT } from "@ui-calling/core";
+import { speakScreenEvents } from "@ui-calling/twilio/voice";
+
+// In onSetup, once you know the call:
+const stop = speakScreenEvents(ui, relay, {
+  conversationId: setup.callSid,
+  turn: async ({ prompt, who }) => {
+    // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
+    history.push({ role: "user", content: prompt });
+    const tools = anthropicTools(ui, undefined, { woken: true });
+    const message = await anthropic.messages.create({ model, system, tools, messages: history, max_tokens: 300 });
+    // stay_silent: say nothing. (Run it with anthropicToolResult(ui, block, who) if you count silent wakes.)
+    if (message.content.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
+    const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
+    if (text) history.push({ role: "assistant", content: text });
+    return text;
+  },
 });
+ws.on("close", () => (stop(), relay.close()));
 ```
 
-`say` goes out once both sides have been quiet for `quietMs` (400 ms by default, longer than the gap between two sentences). `say(text, { cutIn: true })` interrupts instead, for something that can't wait.
+Run the caller's own turns in `ui.turn(setup.callSid, …)` too, so a tap and a question never write to the history at once.
+
+When the comment goes out:
+
+- **The caller is speaking:** it waits. Twilio drops text sent while they speak, without a word.
+- **The agent is speaking:** the reply stops (`reply.stopped`, so abort the stream as after an interrupt) and the comment goes out when the sentence playing ends, in place of the rest. `reply.heard` is what the caller will have heard: keep it in your history. Pass `preempt: false` to wait until the agent has finished instead.
+- **The caller asked something after the tap:** their answer goes first, then the comment.
+
+It finds where sentences end from Twilio's `tokensPlayed` events, on by default in `conversationRelayTwiml`. Without them it waits for the agent to finish. `relay.say(text, { preempt: true })` does the same for text you write yourself.
+
+The prompt for the voice turn differs from the chat one: in a chat, a success the screen already showed gets `stay_silent`; on a call the caller waits in silence, so hearing the agent notice what they did is the point. It asks for words to be spoken: no URLs, lists or IDs. What `turn` returns is also cleaned (`cleanReply`, markdown removed) before it's said.
+
+**Latency.** Each comment sends `reply.delivered` to `onTrace`, for the event that woke it: `ms` from the tap to the voice, split into `turnMs` (your model), `waitMs` (waiting for a moment to speak) and `audioMs` (Twilio's text to speech, about 310–410 ms). With `otelTrace()` it's a span, `ui-calling reply <type>`, in the trace the link started in. `onSpoken` gets the same numbers.
 
 ## Check it
 
@@ -93,7 +119,7 @@ ui.onEvent(async (e) => {
 npx tsx -C ui-calling-source scripts/test-twilio.ts
 ```
 
-It plays Twilio's side of a call: the caller speaks while a screen event waits, the agent is cut off mid-sentence, Twilio joins the heard sentences without a space, and a fake REST API takes the SMS.
+It plays Twilio's side of a call: the caller speaks while a screen event waits, a tap replaces the rest of the agent's reply at the end of a sentence, the agent is cut off mid-sentence, Twilio joins the heard sentences without a space, and a fake REST API takes the SMS.
 
 On a real call, log the time from the last `prompt` to the next `agentSpeaking: on`. Under 1.5 s feels like a conversation.
 
@@ -103,6 +129,7 @@ On a real call, log the time from the last `prompt` to the next `agentSpeaking: 
 - **Sentences arrived glued together.** `utteranceUntilInterrupt` joins what was played ("el importe.Se lo"); `heardText` puts the spaces back.
 - **Latency.** The larger models took over 2 s to the first word with thinking on. A fast model with thinking off and low effort, streamed sentence by sentence, got about 1 s.
 - **Backchannel.** An "ok, ok" while the agent spoke cut it off. `conversationRelayTwiml` turns on Twilio's `ignoreBackchannel`; on a recorded call, five nods in Spanish during the greeting no longer stopped it. Pass `interruptSensitivity: "medium"` or `"low"` if callers still cut it off too easily.
+- **`preemptible` cuts mid-sentence.** A message sent while a preemptible one plays cuts it about 130 ms later, wherever it is, and it sounded abrupt on a real call. `say` with `preempt` waits for the sentence to end, and text sent while the caller speaks is dropped by Twilio, so it waits for them too.
 - **Echo filtering ate real answers.** With `echoPromptFiltering` on, "¿no sabes lo que ha pasado?" said over the agent's "no tengo acceso… a lo que haya pasado" was dropped as echo: the agent talked on and never heard it. A phone on speaker recorded no echo at all (phones cancel their own), so it stays off; turn it on only if your callers' devices do echo.
 
 ## Watch out
