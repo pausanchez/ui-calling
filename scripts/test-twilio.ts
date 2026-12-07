@@ -645,13 +645,22 @@ const CALL_A_PACED: RecordedCall = {
   ],
 };
 
-/** Replays a call until `until` ms, with `at(ms, relay)` to act at a moment; checks Twilio's queue every 50 ms. */
-function replayCall(call: RecordedCall, until: number, at: Record<number, (relay: ReturnType<typeof conversationRelay>) => void> = {}) {
+/**
+ * Replays a call until `until` ms, with `at(ms, relay)` to act at a moment, and checks Twilio's queue every 50 ms
+ * against the recorded audio: never more than `most` sentences that haven't played, and (with `fed`) the next always
+ * there when one ends. `opts` go to the relay.
+ */
+function replayCall(
+  call: RecordedCall,
+  until: number,
+  at: Record<number, (relay: ReturnType<typeof conversationRelay>) => void> = {},
+  { opts = {}, most = 2, fed = true }: { opts?: Partial<Parameters<typeof conversationRelay>[0]>; most?: number; fed?: boolean } = {},
+) {
   const start = Math.floor((call.events[0]![0] - 100) / 50) * 50;
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: start - 50 });
   try {
     const sent: any[] = [];
-    const relay = conversationRelay({ send: (json) => sent.push(JSON.parse(json)) });
+    const relay = conversationRelay({ ...opts, send: (json) => sent.push(JSON.parse(json)) });
     const reply = () => sent.filter((m) => m.type === "text" && m.token && call.sentences.includes(m.token.trim()));
     const events = [...call.events];
     const acts = Object.entries(at).map(([t, f]) => [Number(t), f] as const);
@@ -669,10 +678,10 @@ function replayCall(call: RecordedCall, until: number, at: Record<number, (relay
       }
       for (const [ta, f] of acts) if (ta === t) f(relay);
       const ended = call.audioEnds.filter((e) => e <= t).length;
-      if (t >= call.replyAt && reply().length - ended > 2) problems.push(`${t}: ${reply().length - ended} sentences at Twilio`);
+      if (t >= call.replyAt && reply().length - ended > most) problems.push(`${t}: ${reply().length - ended} sentences at Twilio`);
       // The moment a sentence ends, the next must already be at Twilio (unless the reply was cut short).
       const next = call.audioEnds.findIndex((e) => e > t - 50 && e <= t);
-      if (next >= 0 && next + 1 < call.sentences.length && reply().length < next + 2 && !sent.some((m) => m.last)) {
+      if (fed && next >= 0 && next + 1 < call.sentences.length && reply().length < next + 2 && !sent.some((m) => m.last)) {
         problems.push(`${t}: sentence ${next + 2} wasn't at Twilio when ${next + 1} ended`);
       }
     }
@@ -711,6 +720,29 @@ await check("pacing, replayed from the paced call: the tap at 243491 goes behind
   const plain = replayCall(CALL_A_PACED, 250500);
   assert.deepEqual(plain.problems, []);
   assert.deepEqual(plain.tokens, LONG_REPLY.slice(0, 4));
+});
+
+await check("sentencesAhead 1, replayed from both calls: one sentence at Twilio, the next in the last stretch", () => {
+  const one = { opts: { sentencesAhead: 1 as const } };
+  // Tuned (sendNextEarly, the default): at most the one playing and, in its last 1.5 s, the next; never a gap.
+  for (const [call, until] of [[CALL_A, 44000], [CALL_A_PACED, 250500]] as const) {
+    const { problems } = replayCall(call, until, {}, one);
+    assert.deepEqual(problems, [], call === CALL_A ? "call A" : "paced call A");
+  }
+  // Through the 9 s with no report, one sentence ahead can leave a short silence (nothing tells when Frase cuatro
+  // started), but never more than two at Twilio, and everything still goes.
+  const stall = replayCall(CALL_A, 57100, {}, { ...one, fed: false });
+  assert.deepEqual(stall.problems, []);
+  assert.deepEqual(stall.tokens, [...LONG_REPLY, "|"]);
+  // Plain: only once the one playing is reported over, so Twilio never has two (the silence is the report's delay).
+  for (const [call, until] of [[CALL_A, 52600], [CALL_A_PACED, 250500]] as const) {
+    const { problems } = replayCall(call, until, {}, { opts: { sentencesAhead: 1, sendNextEarly: false }, most: 1, fed: false });
+    assert.deepEqual(problems, [], call === CALL_A ? "call A, plain" : "paced call A, plain");
+  }
+  // A tap early in Frase dos: with one ahead the comment follows dos; with two, Frase tres was already at Twilio.
+  const tap = { 245200: (relay: ReturnType<typeof conversationRelay>) => void relay.say("Ya veo la foto.", { preempt: true }) };
+  assert.deepEqual(replayCall(CALL_A_PACED, 246000, tap, one).tokens, [LONG_REPLY[0], LONG_REPLY[1], "|", "Ya veo la foto.", "|"]);
+  assert.deepEqual(replayCall(CALL_A_PACED, 246000, tap).tokens, [...LONG_REPLY.slice(0, 3), "|", "Ya veo la foto.", "|"]);
 });
 
 await check("pacing: a message queued behind ours counts its audio timeout from the front, not from the send", () => {

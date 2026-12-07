@@ -239,6 +239,19 @@ export type ConversationRelayOptions = {
    * prompt comes about 600 ms after they stop. Once it has come, the `say()` waits for your `reply()`. Default 1500 ms.
    */
   answerWaitMs?: number;
+  /**
+   * How many of a reply's sentences Twilio may hold that haven't played, so a `say(…, { preempt: true })` waits for
+   * them at most. 2: the one playing and the next. 1: only the one playing, and the next goes in its last stretch
+   * (see `sendNextEarly`), so the comment waits for less. Needs `tokens-played` events with text. Default 2.
+   */
+  sentencesAhead?: 1 | 2;
+  /**
+   * With `sentencesAhead: 1`, send the next sentence while the one playing is in its last stretch: once Twilio has
+   * reported all but its last segment (they end at commas, colons and sentence ends), or half its estimated time
+   * has gone. Twilio then has it queued, and the silence between sentences is Twilio's own (about 1 s). `false`
+   * waits until the sentence has played: a longer silence (the report's delay plus text to speech). Default `true`.
+   */
+  sendNextEarly?: boolean;
 };
 
 export type SayOptions = {
@@ -313,6 +326,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
    * preemptible: a comment queues behind what Twilio has, and holding the rest here keeps that short.
    */
   const AHEAD = 2;
+  // Read when used, so a call can switch them between replies.
+  const ahead = () => (opts.sentencesAhead === 1 ? 1 : AHEAD);
+  /** With `sendNextEarly`: how long before the one playing ends the next goes. Covers a report's delay (0.4–1.4 s). */
+  const LEAD_MS = 1500;
   /**
    * For when reports stall: slower than Twilio speaks, so the estimate stays behind the audio. On a real call Spanish
    * ran 50–70 ms a letter, with pauses of about 0.4 s at a colon, 1.8 s at a comma and 1.2 s after a sentence.
@@ -343,6 +360,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     ends: number[];
     /** When each sentence was sent. */
     sentAts: number[];
+    /** When the last report for it came. */
+    reportAt?: number;
+    /** About when each sentence started playing: when a report or the audio showed the one before it had ended. */
+    startAts: (number | undefined)[];
     /** How far Twilio's reports say it has played. Reports are matched from here. */
     pos: number;
     /** Where the last report for it began. */
@@ -386,7 +407,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 
   function sendSentence(l: Line, sentence: string) {
     if (!l.msg) {
-      l.msg = { line: l, text: "", ends: [], sentAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
+      l.msg = { line: l, text: "", ends: [], sentAts: [], startAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
     }
     // With the space, Twilio's audio splits at the sentence end: "pantalla.Frase dos:" played as one segment.
@@ -422,6 +443,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   function begin(m: Msg, at: number) {
     if (m.started) return;
     m.started = true;
+    m.startAts[0] ??= at;
     notify(m.line, at);
   }
 
@@ -436,13 +458,33 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   }
 
   /**
+   * With `sendNextEarly`: whether the sentence playing is in its last stretch (`true`), or when it will be. Its end
+   * is estimated from the last report inside it (or from when it started), at 60 ms a letter and 0.5 s at each comma
+   * or colon; the stretch starts `LEAD_MS` before that.
+   */
+  function lastStretch(): true | number | undefined {
+    const m = msgs.find((x) => x.ends.some((e) => e > Math.max(x.pos, x.est)));
+    if (!m) return undefined;
+    const i = m.ends.findIndex((e) => e > Math.max(m.pos, m.est));
+    const start = i ? m.ends[i - 1]! : 0;
+    const inside = m.pos > start && m.reportAt !== undefined;
+    const from = inside ? m.reportAt : m.startAts[i];
+    if (from === undefined) return undefined;
+    const text = m.text.slice(inside ? m.pos : start, m.ends[i]);
+    const letters = [...text].filter((c) => WORD.test(c)).length;
+    const pauses = (text.match(/[,:;]["»)]?\s/g) ?? []).length;
+    const at = from + letters * 60 + pauses * 500 - LEAD_MS;
+    return Date.now() >= at ? true : at;
+  }
+
+  /**
    * Reports can stall for seconds and then come batched (7 s on a real call). Rather than let Twilio run out, the
    * oldest sentence not reported counts as played once it surely has: timed from the last report, over everything
    * from where that report began (a report can come before its audio ends), at `MS_PER_LETTER` a letter,
    * `PAUSE_MS` at each comma, colon or sentence end, and a second more. It only lets the next sentence go: reports
    * are still matched from where they left off, so the next one puts pacing back on the real audio.
    */
-  function stalled() {
+  function stalled(early?: number) {
     const f = atFront();
     const m = msgs.find((x) => x.ends.some((e) => e > Math.max(x.pos, x.est)));
     if (!f || !m) return;
@@ -462,6 +504,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     let at = from + letters * MS_PER_LETTER + pauses * PAUSE_MS + 1000;
     // Speech that never starts (a TTS error): unplayed() lets it go after audioTimeoutMs.
     if (!f.started) at = Math.min(at, frontSince + audioTimeoutMs + 1);
+    // The sentence playing reaches its last stretch first: look again then.
+    if (early !== undefined && early < at) return void (timer = setTimeout(pump, early - Date.now()));
     timer = setTimeout(() => {
       m.est = Math.max(m.est, m.ends[k]!);
       pump();
@@ -489,9 +533,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           if (wait > 0) return void (timer = setTimeout(pump, wait));
         }
         // Only replies wait their turn: a comment may drop what one hasn't sent, never what a say() hasn't.
-        if (l.owner && segmentsSeen && waiting >= AHEAD) {
-          stalled();
-          return;
+        if (l.owner && segmentsSeen) {
+          const soon = ahead() === 1 && (opts.sendNextEarly ?? true) ? lastStretch() : undefined;
+          if (waiting - (soon === true ? 1 : 0) >= ahead()) {
+            stalled(typeof soon === "number" ? soon : undefined);
+            return;
+          }
         }
         sendSentence(l, l.held.shift()!);
         continue;
@@ -535,6 +582,9 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       begin(m, Math.max(m.sentAt, at || m.sentAt));
       m.reportedFrom = m.pos;
       m.pos = step.end;
+      m.reportAt = now;
+      // The sentences after the last one this report finished start about now.
+      m.ends.forEach((e, i) => e <= m.pos && i + 1 < m.ends.length && (m.startAts[i + 1] ??= now));
       rest = rest.slice(step.used);
       if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
       msgs.shift();
