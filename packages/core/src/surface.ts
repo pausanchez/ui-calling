@@ -55,6 +55,7 @@ export type SurfaceContract<
   D extends z.ZodType = z.ZodType,
   E extends Record<string, EventDef<any>> = Record<string, EventDef<any>>,
   F extends Record<string, FileSlot> = Record<string, FileSlot>,
+  L extends string = string,
 > = {
   name: N;
   /** Read by the LLM to decide when this screen is the best answer. */
@@ -96,7 +97,19 @@ export type SurfaceContract<
    * phone shows nothing. Once per link. For payslips, contracts, ID documents.
    */
   verify?: boolean;
+  /**
+   * The fields of `data` the agent owns and can change while the screen is open, e.g. `["invoice", "amount"]`:
+   * `ui.update(contract, link, { amount: 42 })` sets them (only these fields typecheck), and the open screen shows
+   * them within a moment, without a reload. They're stored, so a reload (or opening the link later) shows the latest,
+   * and what the agent reads (`summarize`) shows them too. Each one stays over what `resolve` and handlers return
+   * until the agent sets it again or releases it, so list only fields the user doesn't change on the screen. Needs
+   * an object `data`. Screens that set it keep one request open to the server while visible; others don't.
+   */
+  live?: readonly L[];
 };
+
+/** A top-level field name of the data, when it's an object. */
+type DataKey<D extends z.ZodType> = D extends z.ZodObject ? keyof z.infer<D> & string : never;
 
 /** A top-level field of the data, when the data is an object; any name otherwise (so any surface fits `AnySurface`). */
 type SecretKey<D extends z.ZodType> = D extends z.ZodObject ? DataPath<z.infer<D>> : string;
@@ -116,7 +129,8 @@ export function defineSurface<
   D extends z.ZodType,
   E extends Record<string, EventDef<any>>,
   const F extends Record<string, FileSlot> = {},
->(def: SurfaceContract<N, I, D, E, F>): SurfaceContract<N, I, D, E, F> {
+  const L extends DataKey<D> = never,
+>(def: SurfaceContract<N, I, D, E, F, L>): SurfaceContract<N, I, D, E, F, L> {
   return def;
 }
 
@@ -131,6 +145,25 @@ export type SurfaceEventPayload<S extends AnySurface, K extends SurfaceEventName
 export type SurfaceReason<S extends AnySurface, K extends SurfaceEventName<S> = SurfaceEventName<S>> = {
   [E in K]: S["events"][E] extends EventDef<any, infer R> ? (string extends R ? never : R) : never;
 }[K];
+/** The fields of a surface's data the agent owns: its contract's `live`. */
+export type LiveField<S extends AnySurface> = S extends { live?: readonly (infer K)[] } ? K & string : never;
+/** What `ui.update` takes: some of the contract's `live` fields, each of its type. */
+export type SurfaceUpdate<S extends AnySurface> = Partial<Pick<SurfaceData<S>, LiveField<S> & keyof SurfaceData<S>>>;
+
+/** Whether a schema is a `z.object`, by shape rather than `instanceof`: the app and ui-calling may load different copies of zod. */
+export function isZodObject(schema: unknown): schema is z.ZodObject {
+  return (schema as { _zod?: { def?: { type?: string } } } | undefined)?._zod?.def?.type === "object";
+}
+
+/**
+ * The Zod schema of what `ui.update` takes for a surface: its `live` fields, each optional, nothing else. Make the
+ * agent's tool from it, so the model can only write what the screen lets it: `z.toJSONSchema(liveInput(contract))`.
+ */
+export function liveInput<S extends AnySurface>(surface: S): z.ZodType<SurfaceUpdate<S>> {
+  if (!surface.live?.length || !isZodObject(surface.data)) throw new Error(`${surface.name} has no \`live\` fields`);
+  const pick = Object.fromEntries(surface.live.map((k) => [k, true as const]));
+  return surface.data.pick(pick as never).partial().strict() as unknown as z.ZodType<SurfaceUpdate<S>>;
+}
 export type SurfaceFileSlot<S extends AnySurface> = keyof NonNullable<S["files"]> & string;
 
 /** Whether a slot accepts a MIME type. SVG can carry scripts, so `image/*` doesn't cover it. */

@@ -1,4 +1,4 @@
-import type { SessionStatus, UiEvent, UiFile, UiSession } from "./types";
+import type { LiveState, SessionStatus, UiEvent, UiFile, UiSession } from "./types";
 
 /**
  * Which events `listEvents` returns. `after` is the ID of an event already read: only events appended
@@ -56,6 +56,15 @@ export interface UiStore {
    * the first `opened`, or both mark a screen `abandoned`. Without it, the runtime reads, then writes.
    */
   updateSessionIf?(id: string, status: SessionStatus, patch: Partial<UiSession>): Promise<boolean>;
+  /**
+   * Optional, and needed for several instances: merge `patch` into the session's `live.data` (a field in `patch`
+   * replaces the one stored, others stay), remove the fields named in `release`, add one to `live.revision` (from 0)
+   * and set `live.at`, atomically, and return the new `live` (undefined when there's no such session). `ui.update`
+   * uses it so two updates at once both land. Without it, the runtime reads, then writes, one update at a time per
+   * instance. Use `mergeLive` from `@ui-calling/core` to build the new value. `updateSession` must never lose it:
+   * make its read and write one atomic step too.
+   */
+  mergeLive?(id: string, patch: Record<string, unknown>, at: string, release?: string[]): Promise<LiveState | undefined>;
   /** Events come back from `listEvents` in the order they were appended. */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */
@@ -72,8 +81,12 @@ export interface UiStore {
   claimEventKey?(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim>;
   finishEventKey?(sessionId: string, key: string, eventId: string | undefined): Promise<void>;
   releaseEventKey?(sessionId: string, key: string): Promise<void>;
-  /** Optional. Lets the runtime re-arm abandon timers for screens left open across a restart, and `ui.sweep()` find them. */
-  listSessions?(query: { status?: SessionStatus }): Promise<UiSession[]>;
+  /**
+   * Optional. Lets the runtime re-arm abandon timers for screens left open across a restart, `ui.sweep()` find them,
+   * and `ui.update(contract, { conversationId })` find a conversation's screens. Honor `conversationId` so that last
+   * one doesn't read every session (the runtime filters again, so a store that ignores it still works).
+   */
+  listSessions?(query: { status?: SessionStatus; conversationId?: string }): Promise<UiSession[]>;
   /**
    * Optional, all four together: needed only by surfaces that declare `files`. Bytes can live elsewhere
    * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order.
@@ -113,6 +126,13 @@ export function matchesForget(session: UiSession, filter: ForgetFilter): boolean
   return session.expiresAt < filter.expiredBefore;
 }
 
+/** The session's `live` after one more `ui.update`: `patch`'s fields over the ones stored, `release`'s gone, the revision one up. */
+export function mergeLive(current: LiveState | undefined, patch: Record<string, unknown>, at: string, release: string[] = []): LiveState {
+  const data: Record<string, unknown> = { ...current?.data, ...patch };
+  for (const k of release) delete data[k];
+  return { revision: (current?.revision ?? 0) + 1, data, at };
+}
+
 export class MemoryStore implements UiStore {
   private sessions = new Map<string, UiSession>();
   private byToken = new Map<string, string>();
@@ -145,6 +165,14 @@ export class MemoryStore implements UiStore {
     if (s?.status !== status) return false;
     this.sessions.set(id, { ...s, ...patch });
     return true;
+  }
+
+  async mergeLive(id: string, patch: Record<string, unknown>, at: string, release?: string[]) {
+    const s = this.sessions.get(id);
+    if (!s) return undefined;
+    const live = mergeLive(s.live, patch, at, release);
+    this.sessions.set(id, { ...s, live });
+    return live;
   }
 
   async appendEvent(event: UiEvent) {
@@ -211,8 +239,8 @@ export class MemoryStore implements UiStore {
     if (this.turns.get(conversationId)?.holder === holder) this.turns.delete(conversationId);
   }
 
-  async listSessions({ status }: { status?: SessionStatus }) {
-    return [...this.sessions.values()].filter((s) => !status || s.status === status);
+  async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+    return [...this.sessions.values()].filter((s) => (!status || s.status === status) && (!conversationId || s.conversationId === conversationId));
   }
 
   async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {

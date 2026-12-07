@@ -1,7 +1,7 @@
 import { Hono, type Context, type Next } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { bodyLimit } from "hono/body-limit";
-import { UiCallingError, formatEventsForAgent, type UiCalling } from "@ui-calling/core";
+import { UiCallingError, formatEventsForAgent, type UiCalling, type UiCallingInternal } from "@ui-calling/core";
 
 /**
  * Routes the screen talks to (session, events, and files for surfaces that declare them). Mount them under any prefix:
@@ -39,6 +39,22 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   app.use("/sessions/:token/*", bindDevice);
 
   app.get("/sessions/:token", async (c) => c.json(await ui.open(c.req.param("token"))));
+
+  // Live surfaces: the screen asks for the agent's changes (ui.update) after the revision it has, and the request
+  // waits for the next one (long polling). Plain JSON, so it passes tunnels and proxies that buffer streams, and
+  // each request ends before serverless time limits; any instance answers it, since it reads the store.
+  const liveWaitMs = opts.liveWaitMs ?? 25_000;
+  // The runtime's internal side (not on the UiCalling type, so it can change with the screen transport).
+  const internal = (ui as unknown as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!;
+  app.get("/sessions/:token/live", async (c) => {
+    const after = Number(c.req.query("after") ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "invalid_payload", message: "after must be a revision number" }, 400);
+    // A screen whose requests were cut early by the host (a gateway timeout) asks for shorter waits: never longer.
+    const asked = c.req.query("wait") === undefined ? undefined : Number(c.req.query("wait"));
+    if (asked !== undefined && !(Number.isSafeInteger(asked) && asked >= 0)) return c.json({ error: "invalid_payload", message: "wait must be milliseconds" }, 400);
+    const waitMs = Math.min(liveWaitMs, asked ?? Infinity);
+    return c.json(await internal.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
+  });
 
   // Development only: open a screen for a test user without an agent, and see what the agent would read.
   // `npx ui-calling link` and `npx ui-calling events` call these. Never mounted in production.
@@ -105,10 +121,11 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     if (!body.type) return c.json({ error: "invalid_payload", message: "Missing event type" }, 400);
     if (body.key !== undefined && typeof body.key !== "string") return c.json({ error: "invalid_payload", message: "The event key must be a string" }, 400);
     const result = await ui.emit(c.req.param("token"), body.type, body.payload, { key: body.key });
-    const { event, data } = result;
+    const { event, data, live } = result;
     // No event when the handler returned ctx.unchanged(): a repeat that changed nothing.
     // `repeat`: this key already ran, so nothing ran now; `event` is the one the first try recorded.
-    return c.json({ event: event ? { id: event.id, type: event.type } : null, data, ...("repeat" in result ? { repeat: true } : {}) });
+    // `live`: the agent's fields at the revision `data` was made with, so the screen never takes older ones over newer.
+    return c.json({ event: event ? { id: event.id, type: event.type } : null, data, ...(live ? { live } : {}), ...("repeat" in result ? { repeat: true } : {}) });
     },
   );
 
@@ -168,6 +185,12 @@ export type RouteOptions = {
    * shows what the agent would read. Ignored when NODE_ENV is "production". `init` sets it for `next dev`.
    */
   dev?: boolean;
+  /**
+   * How long a live screen's request waits for the agent's next change before answering "nothing new" (the screen
+   * asks again at once). Default 25 s: under the timeouts of tunnels, proxies and most serverless platforms. Lower it
+   * where requests are cut sooner; 0 makes it plain polling (the screen asks every few seconds).
+   */
+  liveWaitMs?: number;
 };
 
 /**

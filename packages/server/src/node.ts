@@ -21,10 +21,14 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
       if (v !== undefined) for (const one of Array.isArray(v) ? v : [v]) headers.append(k, one);
     }
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    // A live screen's request waits for the next change: stop waiting when the browser goes away.
+    const gone = new AbortController();
+    res.on("close", () => !res.writableFinished && gone.abort());
     const response = await handler(
       new Request(url, {
         method: req.method,
         headers,
+        signal: gone.signal,
         body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
         // Node's fetch needs this to send a streamed body; lib.dom's RequestInit doesn't list it.
         ...(hasBody ? { duplex: "half" } : {}),

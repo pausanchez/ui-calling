@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { UnknownEventError, matchesForget, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
+import { UnknownEventError, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
 
 /**
  * Sessions and events in a SQLite file, on Node's built-in `node:sqlite`: nothing to install, nothing
@@ -33,6 +33,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     getSession: lazy("getSession"),
     updateSession: lazy("updateSession"),
     updateSessionIf: lazy("updateSessionIf"),
+    mergeLive: lazy("mergeLive"),
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
@@ -78,6 +79,7 @@ function open(path: string) {
       json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS ui_sessions_status ON ui_sessions (status);
+    CREATE INDEX IF NOT EXISTS ui_sessions_conversation ON ui_sessions (conversation_id);
     CREATE TABLE IF NOT EXISTS ui_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -120,6 +122,7 @@ function open(path: string) {
     updateSessionIf: db.prepare("UPDATE ui_sessions SET status = ?, json = json_patch(json, ?) WHERE id = ? AND status = ?"),
     sessionsByStatus: db.prepare("SELECT json FROM ui_sessions WHERE status = ?"),
     allSessions: db.prepare("SELECT json FROM ui_sessions"),
+    sessionsOfConversation: db.prepare("SELECT json FROM ui_sessions WHERE conversation_id = ?"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
     countEvents: db.prepare(`
@@ -160,6 +163,21 @@ function open(path: string) {
     }
     return eventQueries.get(key)!;
   };
+  /**
+   * A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
+   * file can't write in between (and lose this write, or have it lose theirs); it waits up to busy_timeout.
+   */
+  const atomic = <T>(fn: () => T): T => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  };
   const one = <T>(row: unknown) => (row ? (JSON.parse((row as { json: string }).json) as T) : undefined);
   const many = <T>(rows: unknown[]) => rows.map((r) => JSON.parse((r as { json: string }).json) as T);
 
@@ -178,13 +196,24 @@ function open(path: string) {
       return one<UiSession>(q.byId.get(id));
     },
     async updateSession(id: string, patch: Partial<UiSession>) {
-      const current = one<UiSession>(q.byId.get(id));
-      if (!current) return;
-      const next = { ...current, ...patch };
-      q.updateSession.run(next.status, JSON.stringify(next), id);
+      atomic(() => {
+        const current = one<UiSession>(q.byId.get(id));
+        if (!current) return;
+        const next = { ...current, ...patch };
+        q.updateSession.run(next.status, JSON.stringify(next), id);
+      });
     },
     async updateSessionIf(id: string, status: SessionStatus, patch: Partial<UiSession>) {
       return Number(q.updateSessionIf.run(patch.status ?? status, JSON.stringify(patch), id, status).changes) > 0;
+    },
+    async mergeLive(id: string, patch: Record<string, unknown>, at: string, release?: string[]) {
+      return atomic(() => {
+        const current = one<UiSession>(q.byId.get(id));
+        if (!current) return undefined;
+        const live = mergeLive(current.live, patch, at, release);
+        q.updateSession.run(current.status, JSON.stringify({ ...current, live }), id);
+        return live;
+      });
     },
     async appendEvent(event: UiEvent) {
       q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event));
@@ -214,8 +243,9 @@ function open(path: string) {
       // LIMIT -1 is SQLite for "no limit".
       return many<UiEvent>(eventQuery(filters).all(...params, from, limit ?? -1));
     },
-    async listSessions({ status }: { status?: SessionStatus }) {
-      return many<UiSession>(status ? q.sessionsByStatus.all(status) : q.allSessions.all());
+    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+      const found = many<UiSession>(conversationId ? q.sessionsOfConversation.all(conversationId) : status ? q.sessionsByStatus.all(status) : q.allSessions.all());
+      return status && conversationId ? found.filter((s) => s.status === status) : found;
     },
     // Files sit in the same database as blobs: fine for screenshots and photos on one machine.
     // For larger files or several servers, implement these four on object storage.

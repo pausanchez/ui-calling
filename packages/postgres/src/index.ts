@@ -5,6 +5,7 @@ import {
   type EventQuery,
   type ForgetFilter,
   type ForgetResult,
+  type LiveState,
   type SessionStatus,
   type UiEvent,
   type UiFile,
@@ -81,8 +82,24 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       ]);
       return changed(r) > 0;
     },
-    async listSessions({ status }: { status?: SessionStatus }) {
-      const r = status ? await q("SELECT data FROM ui_sessions WHERE status = $1", [status]) : await q("SELECT data FROM ui_sessions");
+    async mergeLive(id: string, patch: Record<string, unknown>, at: string, release: string[] = []) {
+      // One statement: the row lock makes a second update at once wait, then merge into what the first wrote.
+      // updateSession's `data || patch` touches only the keys it sets, so it never loses `live`.
+      const r = await q(
+        `UPDATE ui_sessions SET data = jsonb_set(data, '{live}', jsonb_build_object(
+           'revision', coalesce((data #>> '{live,revision}')::int, 0) + 1,
+           'data', (coalesce(data #> '{live,data}', '{}'::jsonb) || $2::jsonb) - $4::text[],
+           'at', $3::text))
+         WHERE id = $1 RETURNING data -> 'live' AS live`,
+        [id, JSON.stringify(patch), at, release],
+      );
+      return r.rows[0]?.live as LiveState | undefined;
+    },
+    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
+      const r = await q("SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2)", [
+        status ?? null,
+        conversationId ?? null,
+      ]);
       return r.rows.map((row) => row.data as UiSession);
     },
 

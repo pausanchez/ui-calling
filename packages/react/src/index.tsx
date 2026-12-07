@@ -77,6 +77,9 @@ function eventKey() {
 
 const SurfaceContext = createContext<ContextValue | null>(null);
 
+/** What the agent set on a live screen (`ui.update`): every field so far, at a revision. */
+type LiveState = { revision: number; data: Record<string, unknown> };
+
 /**
  * Loads the session behind `token` and tracks lifecycle automatically:
  * `opened` on load, `left` when the tab is hidden or closed, `opened` again on return
@@ -133,8 +136,28 @@ export function SurfaceProvider(props: {
     errorCode?: string;
     errorReason?: string;
     verify?: VerifyPrompt;
+    /** A `live` surface: the agent can change it while it's open. */
+    live?: boolean;
   }>({ status: "loading" });
   const opened = useRef(false);
+  // Live surfaces: every field the agent set so far (ui.update) and its revision. Applied over any data the screen
+  // gets, so an action's answer computed before the agent's latest change can't roll that change back.
+  const live = useRef<LiveState | undefined>(undefined);
+  const withLive = useCallback((data: unknown) => {
+    const set = live.current?.data;
+    return set && data && typeof data === "object" && !Array.isArray(data) ? { ...data, ...set } : data;
+  }, []);
+  /**
+   * Keep the newest of the agent's fields: answers to a poll, an action or a reload can arrive in any order, and an
+   * older one must never roll the screen back. `reset`: the server's revision went down (a restored store): take it.
+   * Returns the fields the agent released (handed back to `resolve`), which only a reload can show.
+   */
+  const takeLive = useCallback((next: LiveState | undefined, reset = false) => {
+    const current = live.current;
+    if (!next || (!reset && current && next.revision <= current.revision)) return undefined;
+    live.current = next;
+    return Object.keys(current?.data ?? {}).filter((k) => !(k in next.data));
+  }, []);
 
   /** Every request after the first load: turns failures into `SurfaceActionError`s, and notices a closed link. */
   const send = useCallback(async (url: string, init: RequestInit) => {
@@ -157,7 +180,7 @@ export function SurfaceProvider(props: {
     async (type: string, payload: unknown = {}) => {
       const sig = JSON.stringify([type, payload]);
       const key = unsettled.current?.sig === sig ? unsettled.current.key : eventKey();
-      let json: { data?: unknown };
+      let json: { data?: unknown; live?: LiveState };
       for (let attempt = 0; ; attempt++) {
         try {
           json = await send(`${base}/events`, {
@@ -186,11 +209,13 @@ export function SurfaceProvider(props: {
         setState((s) => ({ status: "completed", locale: s.locale }));
         return undefined;
       }
-      if (json.data !== undefined && json.data !== null) setState((s) => ({ ...s, data: json.data }));
+      // The answer was made with the agent's fields at `json.live`: keep whichever is newer, this or what the poll got.
+      takeLive(json.live);
+      if (json.data !== undefined && json.data !== null) setState((s) => ({ ...s, data: withLive(json.data) }));
       // Also returned, so the caller can show the outcome of *this* action (a new ticket number) right away.
       return json.data ?? undefined;
     },
-    [base, send],
+    [base, send, withLive, takeLive],
   );
 
   /** Upload into one of the contract's file slots. Rejections are `invalid_file`, with `reason` e.g. "file_too_large". */
@@ -213,8 +238,9 @@ export function SurfaceProvider(props: {
   /** Fetch fresh data, e.g. after a failed action when what's on screen may be stale. */
   const reload = useCallback(async () => {
     const json = await send(base, {});
-    setState((s) => ({ ...s, data: json.data }));
-  }, [base, send]);
+    takeLive(json.live);
+    setState((s) => ({ ...s, data: withLive(json.data) }));
+  }, [base, send, withLive, takeLive]);
 
   /**
    * Tell the agent something failed on the screen, e.g. a third-party API called from the browser.
@@ -237,8 +263,9 @@ export function SurfaceProvider(props: {
 
   /** The data is in: show the screen, and record `opened` once (a verify surface only gets here after the PIN). */
   const ready = useCallback(
-    (json: { surface: string; locale: string; data: unknown }) => {
-      setState({ status: "ready", surface: json.surface, locale: json.locale, data: json.data });
+    (json: { surface: string; locale: string; data: unknown; live?: LiveState }) => {
+      takeLive(json.live);
+      setState({ status: "ready", surface: json.surface, locale: json.locale, data: json.data, live: Boolean(json.live) });
       if (!opened.current) {
         opened.current = true;
         void emit("opened").catch(() => {});
@@ -285,6 +312,120 @@ export function SurfaceProvider(props: {
       cancelled = true;
     };
   }, [base, ready]);
+
+  // Live surfaces: wait for the agent's next change while the screen is visible (the server holds each request until
+  // there is one, or about 25 s), and apply it as soon as it comes. Hidden, the request is dropped; back (or back
+  // online), it starts again at once, even from a pause after errors, and catches up on every change made meanwhile.
+  useEffect(() => {
+    if (state.status !== "ready" || !state.live) return;
+    let stopped = false;
+    let request: AbortController | undefined;
+    let wake: (() => void) | undefined;
+    const hidden = () => document.visibilityState === "hidden";
+    /** Wait `ms` (forever when undefined), or until the tab comes back or the phone gets its connection back. */
+    const nap = (ms?: number) =>
+      new Promise<void>((r) => {
+        const t = ms === undefined ? undefined : setTimeout(() => r(), ms);
+        wake = () => {
+          clearTimeout(t);
+          r();
+        };
+      });
+    let failures = 0;
+    const onVisibility = () => {
+      if (hidden()) return request?.abort();
+      failures = 0;
+      wake?.();
+    };
+    const onOnline = () => {
+      failures = 0;
+      wake?.();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    // Set once a host is seen cutting held requests: ask the server to answer before that. Only on a gateway's answer
+    // (502/503/504 after a long hold) or two network cuts at about the same duration: a flaky phone network or a
+    // deploy restart isn't a host limit. Doubled back after clean holds, so a one-off doesn't stick for the page's life.
+    let waitMs: number | undefined;
+    let lastCut: number | undefined;
+    // How long the host let the last cut request run: a wait growing back stays under it, or it would cut again.
+    let cutAt: number | undefined;
+    let clean = 0;
+    const shorten = (held: number) => {
+      cutAt = held;
+      const shorter = Math.max(2000, Math.floor(held * 0.6));
+      if (waitMs === undefined) {
+        console.warn(`[ui-calling] A live screen's request was cut after ${Math.round(held / 1000)} s: asking for ${Math.round(shorter / 1000)} s waits. Set \`liveWaitMs\` (uiCallingRoutes, uiCallingHandler) below your host's request timeout.`);
+      }
+      waitMs = Math.min(waitMs ?? Infinity, shorter);
+      clean = 0;
+      lastCut = undefined;
+    };
+    void (async () => {
+      while (!stopped) {
+        if (hidden()) {
+          await nap();
+          continue;
+        }
+        const from = live.current?.revision ?? 0;
+        const started = Date.now();
+        request = new AbortController();
+        const url = `${base}/live?after=${from}${waitMs === undefined ? "" : `&wait=${waitMs}`}`;
+        const res = await fetch(url, { signal: request.signal }).catch(() => undefined);
+        if (stopped) return;
+        const held = Date.now() - started;
+        const json = res ? await res.json().catch(() => ({})) : {};
+        if (res?.ok) {
+          failures = 0;
+          lastCut = undefined;
+          if (json.data) {
+            const released = takeLive({ revision: json.revision, data: json.data }, json.revision < from);
+            if (released?.length) await reload().catch(() => {}); // what resolve says for them: only the server knows
+            else if (released) setState((st) => (st.status === "ready" ? { ...st, data: withLive(st.data) } : st));
+          }
+          // Held the whole wait: the host let it through. A few of those and the wait doubles back toward the server's.
+          else if (waitMs !== undefined && held >= waitMs - 500 && ++clean >= 3) {
+            const ceiling = Math.floor((cutAt ?? Infinity) * 0.9);
+            const next = Math.min(waitMs * 2, ceiling);
+            if (next >= 25_000) waitMs = undefined; // the host lets the server's own wait through
+            else if (next > waitMs) waitMs = next;
+            clean = 0;
+          }
+          // A server that doesn't hold the request (liveWaitMs: 0) answers at once: ask every few seconds instead.
+          if (!json.data && held < 1000) await nap(3000);
+          continue;
+        }
+        if (!res && hidden()) continue; // dropped on purpose
+        const code = json.error as string | undefined;
+        // An answer about the link itself is final.
+        if (code === "completed") return setState((st) => ({ status: "completed", locale: st.locale }));
+        if (code === "expired") return setState((st) => ({ status: "expired", locale: st.locale }));
+        if (code && ["not_found", "other_device", "verification_required"].includes(code)) return;
+        if (held >= 5000) {
+          // A gateway timing out the held request, or a cut at the same length as the last one: a host limit.
+          if (res && [502, 503, 504].includes(res.status)) {
+            shorten(held);
+            continue;
+          }
+          if (!res && lastCut !== undefined && Math.abs(held - lastCut) <= Math.max(1000, lastCut * 0.2)) {
+            shorten(held);
+            continue;
+          }
+          if (!res) lastCut = held;
+        }
+        // A restart, a dropped connection: try again, waiting longer each time.
+        failures++;
+        await nap(Math.min(30_000, 1000 * 2 ** failures));
+      }
+    })();
+    return () => {
+      stopped = true;
+      request?.abort();
+      wake?.();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [state.status, state.live, base, withLive, takeLive, reload]);
 
   useEffect(() => {
     if (state.status !== "ready") return;

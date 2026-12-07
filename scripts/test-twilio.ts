@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mock } from "node:test";
 import { z } from "zod";
-import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, type TraceStep, type UiEvent } from "@ui-calling/core";
+import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type SurfaceUpdate, type TraceStep, type UiCallingInternal, type UiEvent } from "@ui-calling/core";
 import { TwilioError, phoneSubject, validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
 import {
   callSubject,
@@ -1079,6 +1079,98 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   assert.equal(twilio.calls[1]!.form.has("Record"), false);
   await startCall(creds, { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice", record: true }, { fetch: twilio.fetch });
   assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
+});
+
+await check("a voice agent fills in the case while the caller talks: the open screen shows each field as it's said", async () => {
+  // The screen on the caller's phone: what the agent has written down so far, and a button to confirm it.
+  const caseScreen = defineSurface({
+    name: "case",
+    description: "Shows the caller their billing case as you write it down, to check it and confirm.",
+    input: z.object({}),
+    cta: { en: "See my case", es: "Ver mi caso" },
+    data: z.object({
+      invoice: z.string().nullable().describe("Invoice number, e.g. F-2231"),
+      amount: z.number().nullable().describe("Amount in dispute, in euros"),
+      request: z.string().nullable().describe("What the caller wants, in their words"),
+      confirmed: z.boolean(),
+    }),
+    events: { confirmed: event(z.object({}), { describe: () => "Confirmed the case", wake: true }) },
+    live: ["invoice", "amount", "request"],
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [
+      implement(caseScreen, {
+        resolve: async () => ({ invoice: null, amount: null, request: null, confirmed: false }),
+        summarize: (d) => `Case: invoice ${d.invoice ?? "not given yet"}, amount ${d.amount ?? "not given yet"}, request ${d.request ?? "not given yet"}.`,
+      }),
+    ],
+  });
+  // The agent's own tool, with the schema taken from the contract: only the fields the agent may set.
+  const noteCase = {
+    name: "note_case",
+    description: "Write down what the caller just told you on their case screen. Pass only the fields you learned.",
+    input_schema: z.toJSONSchema(liveInput(caseScreen)),
+  };
+  assert.deepEqual(Object.keys((noteCase.input_schema as { properties: object }).properties), ["invoice", "amount", "request"]);
+  const runNoteCase = (input: unknown, callSid: string): Promise<{ status: string; screens?: number; code?: string; message?: string }> =>
+    // No session kept anywhere: every case screen of this call, on whichever instance gets the tool call.
+    ui.update(caseScreen, { conversationId: callSid }, input as SurfaceUpdate<typeof caseScreen>).then(
+      ({ updated }) => ({ status: "shown", screens: updated.length }),
+      (err) => ({ status: "error", code: err.code, message: err.message }),
+    );
+
+  // The call: Twilio connects, the agent opens the screen (SMS), and the screen starts waiting for changes.
+  const call = fakeCall();
+  call.twilio({ type: "setup", callSid: "CA7", from: "+34600000007", to: "+15550000000", sessionId: "VX7" });
+  const who = { conversationId: "CA7", subject: "tel:+34600000007" };
+  const run = await ui.runTool("show_case", { locale: "es" }, who);
+  assert.ok(run.ok && !run.silent);
+  const token = new URL(run.link.url).pathname.split("/").pop()!;
+  const opened = await ui.open(token);
+  assert.deepEqual(opened.live, { revision: 0, data: {} });
+  const seen: unknown[] = [];
+  const screen = (async () => {
+    for (let after = 0; after < 2; ) {
+      const next = await (ui as unknown as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!.waitForUpdate(token, after, { waitMs: 2000 });
+      if (next.data) seen.push({ ...(opened.data as object), ...next.data });
+      after = next.revision;
+    }
+  })();
+
+  // Each turn: the caller says something, the model notes it while its spoken reply is already going out.
+  const turns = [
+    { said: "Es la factura F-2231, de 89,90.", note: { invoice: "F-2231", amount: 89.9 }, reply: ["Apuntado, factura F-2231.", "¿Qué quieres que hagamos?"] },
+    { said: "Que me devuelvan el cargo duplicado.", note: { request: "Que me devuelvan el cargo duplicado" }, reply: ["Lo tienes en la pantalla.", "Confírmalo cuando quieras."] },
+  ];
+  for (const t of turns) {
+    call.twilio({ type: "prompt", voicePrompt: t.said, last: true });
+    const r = call.relay.reply();
+    r.write(t.reply[0] + " ");
+    assert.deepEqual(await runNoteCase(t.note, "CA7"), { status: "shown", screens: 1 });
+    r.write(t.reply[1]);
+    r.end();
+    call.playAll();
+    await tick(20); // the caller's next sentence: the screen has shown this one by then
+  }
+  await screen;
+  assert.deepEqual(call.prompts, turns.map((t) => t.said));
+  // The voice is untouched by the screen: every sentence went out and played, in order.
+  assert.equal(call.heard.map((x) => x.trim()).join(" "), turns.flatMap((t) => t.reply).join(" "));
+  assert.deepEqual(seen, [
+    { invoice: "F-2231", amount: 89.9, request: null, confirmed: false },
+    { invoice: "F-2231", amount: 89.9, request: "Que me devuelvan el cargo duplicado", confirmed: false },
+  ]);
+  // A field the model got wrong is refused with a reason it can read, not shown; so is one that isn't the agent's.
+  const wrong = await runNoteCase({ amount: "ochenta" }, "CA7");
+  assert.equal(wrong.code, "invalid_payload");
+  assert.match(String(wrong.message), /amount/);
+  assert.equal((await runNoteCase({ confirmed: true }, "CA7")).code, "invalid_payload");
+  // No screen on another call.
+  assert.equal((await runNoteCase({ invoice: "F-1" }, "CA8")).code, "not_found");
+  // Opened again later (the SMS link tapped twice), it shows the whole case.
+  assert.deepEqual((await ui.open(token)).data, seen.at(-1));
 });
 
 await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat unchanged", () => {

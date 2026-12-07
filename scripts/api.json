@@ -15,8 +15,11 @@
     "failureOf",
     "formatEventsForAgent",
     "implement",
+    "isZodObject",
+    "liveInput",
     "matchesCount",
     "matchesForget",
+    "mergeLive",
     "pickLocalized"
   ],
   "@ui-calling/core/whatsapp": [
@@ -120,6 +123,7 @@
     "tools",
     "traceReply",
     "turn",
+    "update",
     "upload",
     "verify"
   ]
