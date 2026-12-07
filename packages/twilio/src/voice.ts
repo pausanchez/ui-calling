@@ -663,7 +663,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           } else if (msg.name === "agentSpeaking") {
             agentSpeaking = on;
             if (on) {
-              if (msgs[0]) begin(msgs[0], Date.now());
+              // Now we know when it started: with one sentence ahead, that times the next.
+              if (msgs[0]) begin(msgs[0], Date.now()), pump();
             } else {
               // Twilio played all it had.
               for (const m of msgs) if (m.started) m.pos = m.text.length;
