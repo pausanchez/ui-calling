@@ -1262,20 +1262,28 @@ export function createUiCalling(opts: UiCallingOptions) {
       const type = contentType(slot, input.type.toLowerCase(), input.bytes);
       if (!type) throw reject("file_type_mismatch", "The file's content doesn't match its type");
 
-      // Claim the key before counting: a retry of a stored upload must get its file, not `too_many_files`.
-      const keyed = input.key !== undefined && store.claimEventKey ? `file:${input.key}` : undefined;
+      // Claim the key before counting: a retry of a stored upload must get its file, not `too_many_files`. The key
+      // is per slot, and a keyed upload's file ID comes from it, so a retry finds the file even when the first try
+      // stored it and then died before recording the key as done.
+      const keyed = input.key !== undefined && store.claimEventKey ? `file:${slotName}:${input.key}` : undefined;
+      const id = keyed ? await keyedFileId(session.id, keyed) : randomId(12);
       if (keyed) {
         const claim = await store.claimEventKey!(session.id, keyed, opts.eventKeyStaleMs ?? 2 * 60_000);
         if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This upload is still being stored", 409, true), session);
+        const found = await store.getFile!(id);
+        const stored = found && found.file.sessionId === session.id && found.file.slot === slotName ? found.file : undefined;
         if (claim.status === "done") {
-          const found = claim.eventId ? await store.getFile!(claim.eventId) : undefined;
           // The user removed it since: this upload is over, and the screen already knows.
-          if (!found || found.file.sessionId !== session.id) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
-          return fileRef(found.file);
+          if (!stored) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
+          return fileRef(stored);
+        }
+        if (stored) {
+          await store.finishEventKey!(session.id, keyed, stored.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+          return fileRef(stored);
         }
       }
       const file: UiFile = {
-        id: randomId(12),
+        id,
         sessionId: session.id,
         slot: slotName,
         name: cleanFileName(input.name),
@@ -1292,8 +1300,8 @@ export function createUiCalling(opts: UiCallingOptions) {
         if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
         throw err;
       }
-      // If this fails the key stays claimed: a retry after `eventKeyStaleMs` stores the file again.
-      if (keyed) await store.finishEventKey!(session.id, keyed, file.id);
+      // The file is stored and the user gets it: a failure here only means a retry finds it by its ID.
+      if (keyed) await store.finishEventKey!(session.id, keyed, file.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
       return fileRef(file);
     },
 
@@ -1685,6 +1693,15 @@ function fileRef({ id, slot, name, type, size }: UiFile): UiFileRef {
 function cleanFileName(name: string) {
   const base = name.split(/[\\/]/).pop() ?? "";
   return base.replace(/[\u0000-\u001f\u007f"]/g, "").trim().slice(0, 120) || "file";
+}
+
+/**
+ * A keyed upload's file ID: the same for every try of one upload, so a retry can find what an earlier try stored.
+ * It hashes the session's ID with the screen's random key, so it's no easier to guess than a random ID.
+ */
+async function keyedFileId(sessionId: string, key: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${sessionId}\n${key}`)));
+  return btoa(String.fromCharCode(...digest.subarray(0, 12))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 function randomId(bytes: number) {

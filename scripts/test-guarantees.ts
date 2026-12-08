@@ -651,13 +651,13 @@ const photoSlot = defineSurface({
   input: z.object({}),
   data: z.object({}),
   events: { done: event(z.object({}), { describe: () => "Done" }) },
-  files: { photo: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 1 } },
+  files: { photo: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 1 }, receipt: { accept: ["application/pdf"], maxBytes: 10_000, maxFiles: 1 } },
 });
 // The smallest real PNG header: uploads are checked against their bytes, not their declared type.
 const pngBytes = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 
 function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
-  const behave = { fail: false, hang: undefined as Promise<void> | undefined, puts: 0 };
+  const behave = { fail: false, hang: undefined as Promise<void> | undefined, hangAfterPut: undefined as Promise<void> | undefined, failFinish: false, puts: 0 };
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       if (prop === "putFile") {
@@ -665,7 +665,14 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
           behave.puts++;
           if (behave.hang) await behave.hang;
           if (behave.fail) throw new Error("connection reset");
-          return target.putFile!(...args);
+          await target.putFile!(...args);
+          if (behave.hangAfterPut) await behave.hangAfterPut;
+        };
+      }
+      if (prop === "finishEventKey") {
+        return async (...args: Parameters<NonNullable<UiStore["finishEventKey"]>>) => {
+          if (behave.failFinish) throw new Error("connection reset");
+          return target.finishEventKey!(...args);
         };
       }
       const v = Reflect.get(target, prop, receiver);
@@ -675,11 +682,12 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
   const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, { resolve: async () => ({}), summarize: () => "A photo." })], ...more });
   const handler = uiCallingHandler(ui);
   // Through the fetch handler, or through the Node handler on a real socket when `origin` is set.
-  const upload = async (t: string, key?: string, origin?: string) => {
+  const upload = async (t: string, key?: string, origin?: string, slot: "photo" | "receipt" = "photo") => {
     const body = new FormData();
-    body.append("file", new Blob([pngBytes()], { type: "image/png" }), "photo.png");
+    if (slot === "photo") body.append("file", new Blob([pngBytes()], { type: "image/png" }), "photo.png");
+    else body.append("file", new Blob(["%PDF-1.7 receipt"], { type: "application/pdf" }), "receipt.pdf");
     if (key !== undefined) body.append("key", key);
-    const url = `${origin ?? "https://ui.example.com"}/api/ui/sessions/${t}/files/photo`;
+    const url = `${origin ?? "https://ui.example.com"}/api/ui/sessions/${t}/files/${slot}`;
     const res = origin ? await fetch(url, { method: "POST", body }) : await handler(new Request(url, { method: "POST", body }));
     return { status: res.status, json: (await res.json()) as any };
   };
@@ -753,6 +761,53 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.notEqual(fromB.json.file.id, fromA.json.file.id);
     assert.equal((await s.upload(a, "short")).json.error, "invalid_payload");
     assert.equal(s.behave.puts, 2);
+  });
+
+  await check(`${name}: the same key in another slot is another upload`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const photo = await s.upload(t, "up-both-001");
+    const receipt = await s.upload(t, "up-both-001", undefined, "receipt");
+    assert.equal(receipt.status, 200, receipt.json.reason);
+    assert.notEqual(receipt.json.file.id, photo.json.file.id);
+    assert.equal(receipt.json.file.type, "application/pdf");
+    assert.equal(await s.stored(), 2, "both are stored");
+  });
+
+  await check(`${name}: storage failing after the file is stored still confirms it, and the retry gets the same file`, async () => {
+    const s = bootUploads(await fresh(), { eventKeyStaleMs: 80 });
+    const t = await s.open();
+    s.behave.failFinish = true;
+    const log = console.error;
+    console.error = () => {}; // logged, not fatal: expected here
+    const first = await s.upload(t, "up-finish-01").finally(() => (console.error = log));
+    assert.equal(first.status, 200, "the file is stored: the screen shows it");
+    s.behave.failFinish = false;
+    // The key never became done: once it's stale, the retry finds the file by its ID instead of storing it again.
+    await sleep(120);
+    const again = await s.upload(t, "up-finish-01");
+    assert.equal(again.status, 200, again.json.reason);
+    assert.equal(again.json.file.id, first.json.file.id);
+    assert.equal(await s.stored(), 1);
+    assert.equal(s.behave.puts, 1);
+  });
+
+  await check(`${name}: a restart right after storing: the retry gets the stored file, not too_many_files`, async () => {
+    const inner = await fresh();
+    const before = bootUploads(inner, { eventKeyStaleMs: 80 });
+    const t = await before.open();
+    before.behave.hangAfterPut = new Promise(() => {}); // the instance dies here: stored, key never finished
+    void before.upload(t, "up-crash-001");
+    for (let i = 0; i < 50 && !(await before.stored()); i++) await sleep(10);
+    const after = bootUploads(inner, { eventKeyStaleMs: 80 });
+    assert.equal((await after.upload(t, "up-crash-001")).status, 409, "too soon: it may still be running");
+    await sleep(120);
+    const retried = await after.upload(t, "up-crash-001");
+    assert.equal(retried.status, 200, retried.json.reason);
+    const [file] = await inner.listFiles!((await inner.listSessions!({}))[0].id);
+    assert.equal(retried.json.file.id, file.id, "the file the first try stored");
+    assert.equal(after.behave.puts, 0, "stored once");
+    assert.equal(await after.stored(), 1);
   });
 
   await check(`${name}: the Node handler takes the key too`, async () => {

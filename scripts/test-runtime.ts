@@ -437,6 +437,11 @@ await check("files: an upload is what its bytes say, not what it's named: a rena
   const heic = new Uint8Array([0, 0, 0, 24, ...new TextEncoder().encode("ftypheic"), 0, 0, 0, 0]);
   const res2 = await put(t, as(heic, "image/heic"), "IMG_0001.HEIC");
   assert.equal(((await res2.json()) as { file: { type: string } }).file.type, "image/heic");
+  // An iPhone HEIC can name "mif1" first and "heic" among its compatible brands.
+  const mif1 = new Uint8Array([0, 0, 0, 28, ...new TextEncoder().encode("ftypmif1"), 0, 0, 0, 0, ...new TextEncoder().encode("mif1miafheic")]);
+  assert.equal(((await (await put(await claimLink(), as(mif1, "image/heic"), "IMG_0002.HEIC")).json()) as { file: { type: string } }).file.type, "image/heic");
+  const avif = new Uint8Array([0, 0, 0, 24, ...new TextEncoder().encode("ftypavif"), 0, 0, 0, 0, ...new TextEncoder().encode("mif1")]);
+  assert.equal(((await (await put(await claimLink(), as(avif, "image/avif"), "a.avif")).json()) as { file: { type: string } }).file.type, "image/avif");
 });
 
 await check("files: served only to their user's links, safely, and removable", async () => {
