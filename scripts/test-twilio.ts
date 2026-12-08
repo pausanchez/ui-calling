@@ -1098,6 +1098,46 @@ await check("interrupt into a comment: its onInterrupt gets what was heard; repl
   }
 });
 
+await check("interrupt into a comment after a reply played out whole: the reply gets no call (keepHeard would drop it)", async () => {
+  // Cut into its second sentence, before its audio, and after all of it played (nothing of ours is left).
+  for (const [utterance, steps] of [["Ya veo que has elegido hora.Queda res", 2], ["", 0], ["Ya veo que has elegido hora.Queda reservada la visita.", 3]] as const) {
+    const c = fakeCall();
+    const r = c.relay.reply();
+    r.write("Tu pedido llega mañana. ");
+    r.end();
+    c.playAll(); // played and reported whole, agentSpeaking off
+    const cut: string[] = [];
+    void c.relay.say("Ya veo que has elegido hora. Queda reservada la visita.", { onInterrupt: (h) => cut.push(h) });
+    c.next(steps);
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 3000 });
+    const heard = heardText(utterance);
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [[heard, undefined]], `${utterance || "before audio"}: one call`);
+    assert.equal(r.heard, undefined, "heard whole");
+    assert.deepEqual(cut, steps === 2 ? [heard] : [], "heard in part: the comment's hook; before audio or heard whole: none");
+  }
+});
+
+await check("interrupt into a comment while the reply before it has late reports: heard in part, so not said again", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno es corto. ");
+  r.end();
+  const cut: string[] = [];
+  let played: (number | undefined)[] = [];
+  void c.relay.say("Comentario largo de prueba.", { onInterrupt: (h) => cut.push(h), onPlay: (at) => played.push(at) });
+  c.stall(); // reports stop coming
+  c.next(3); // on, "Uno es corto.", then the comment starts playing
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno es corto.Comentario lar", durationUntilInterruptMs: 2500 });
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["Comentario lar —", undefined]]);
+  assert.deepEqual(cut, ["Comentario lar —"], "the comment's hook, though no report said it started");
+  assert.equal(played.length, 1, "onPlay still comes once");
+  const sent = c.tokens().length;
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick();
+  assert.equal(c.tokens().length, sent, "not said again");
+});
+
 await check("interrupt into a comment before its audio started: it goes again whole, with no onInterrupt of its own", async () => {
   const c = fakeCall();
   const cut: string[] = [];

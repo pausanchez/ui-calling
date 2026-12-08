@@ -272,8 +272,10 @@ export type ConversationRelayBaseOptions = {
    * The caller cut the agent off. `heard` is `heardText(…)`, also on the stopped reply. Keep `heard` in your history
    * in place of the reply's text: it may come after your turn already saved it. Called once for the reply they cut
    * into, then once with `""` for each other reply that won't play now (queued behind it, or still being written):
-   * drop those from your history. When they cut into a `say()`, `reply` is `undefined` (or `current` when nothing
-   * of ours was playing); that comment's own `onInterrupt` (`SayOptions`) gets what they heard of it.
+   * drop those from your history. A reply heard whole before the cut gets no call. When they cut into a `say()`,
+   * `reply` is `undefined` (or the reply being written when nothing of ours was playing), and that comment's own
+   * `onInterrupt` (`SayOptions`) gets what they heard of it. In order: this for the reply cut into, the comment's
+   * hook, then this with `""` for each reply that won't play.
    */
   onInterrupt?: (heard: string, reply: RelayReply | undefined) => void;
   /**
@@ -331,8 +333,9 @@ export type SayOptions = {
   onPlay?: (at: number | undefined) => void;
   /**
    * The caller cut into this text once its audio had started: `heard` is what they heard of it (`heardText`, `""`
-   * for none). Correct your history with it, as for a reply. Cut before its audio started, it goes again whole,
-   * with no call.
+   * for none). Correct your history with it, as for a reply. Started means Twilio said so, or the caller's
+   * utterance ends in its words (reports can be late). Cut before that, it goes again whole, with no call. After
+   * the relay's `onInterrupt` for the same cut.
    */
   onInterrupt?: (heard: string) => void;
 };
@@ -724,14 +727,18 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           // come late, so the oldest one may have finished playing without our knowing.
           const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "");
           const heard = heardText(into?.heard ?? msg.utteranceUntilInterrupt ?? "");
-          const reply = into ? into.msg.line.owner : current;
+          // With nothing of ours at Twilio, the reply still here (being written, or held), not one that played out.
+          const reply = into ? into.msg.line.owner : lines.find((l) => l.owner === current)?.owner;
           const gone = msgs;
-          // Replies after the one cut into (at Twilio, still here, or being written) won't play at all. Those up to
-          // it were heard whole.
-          const upTo = into ? gone.slice(0, gone.indexOf(into.msg) + 1).map((m) => m.line.owner) : [];
+          const upTo = into ? gone.slice(0, gone.indexOf(into.msg) + 1) : [];
+          // The utterance ends in its text: its audio had started, and what came before it played whole, though their
+          // reports are late. A comment heard in part isn't said again.
+          if (into?.matched) for (const m of upTo) m.started = true;
+          // Replies after the one cut into (at Twilio, or still here, being written or not) won't play at all. Those up
+          // to it were heard whole, and so was a `current` that played out: its line has left `lines`.
           const lost = new Set<Reply>();
-          for (const r of [...gone.map((m) => m.line.owner), ...lines.map((l) => l.owner), current]) {
-            if (r && r !== reply && !upTo.includes(r)) lost.add(r);
+          for (const r of [...gone.map((m) => m.line.owner), ...lines.map((l) => l.owner)]) {
+            if (r && r !== reply && !upTo.some((m) => m.line.owner === r)) lost.add(r);
           }
           // A comment whose audio had started: what they heard of it.
           const comment = into && into.msg.line.said !== undefined && into.msg.started ? into.msg.line : undefined;
@@ -944,19 +951,19 @@ function lettersOf(s: string) {
 /**
  * Which message an interrupt cut into, and what the caller heard of it: the newest one whose text holds the end
  * of `utterance` (Twilio's `utteranceUntilInterrupt`, maybe cut mid-word). If it also holds the end of an older
- * message, that part was heard whole and is left out.
+ * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
  */
-function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { msg: M; heard?: string } | undefined {
+function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { msg: M; heard?: string; matched: boolean } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
   // What the caller heard of m: from where m begins in the utterance (the longest end of it that m begins with, at
   // the start of a word: "final" doesn't end in "l" of "La"). Earlier messages, gone from the list, may be in it.
   const wordStart = (i: number) => !i || !/[\p{L}\p{N}]$/u.test(text.slice(0, u.at[i]));
-  const of = (m: M) => {
+  const of = (m: M, matched = true) => {
     const own = lettersOf(m.text).text;
     let from = 0;
     while (from < u.text.length && !(own.startsWith(u.text.slice(from)) && wordStart(from))) from++;
-    return { msg: m, heard: from > 0 && from < u.text.length ? text.slice(u.at[from]) : undefined };
+    return { msg: m, heard: from > 0 && from < u.text.length ? text.slice(u.at[from]) : undefined, matched };
   };
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {
     const tail = u.text.slice(-len);
@@ -970,7 +977,8 @@ function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { ms
       if (before && u.text.endsWith(own.slice(0, n)) && u.text.slice(0, -n).endsWith(before)) return of(msgs[k]!);
     }
   }
-  return msgs[0] && of(msgs[0]);
+  // Nothing matched (an empty utterance, or audio we can't follow): the oldest, maybe not started.
+  return msgs[0] && of(msgs[0], false);
 }
 
 /**
@@ -1057,7 +1065,8 @@ export type SpeakScreenEventsOptions = {
    * The caller cut into a comment once its audio had started: `heard` is what they heard of it (`heardText`, `""`
    * for none), and `turn` the same object your `turn` got. Put `heard` in place of the text that turn saved to your
    * history (drop the entry when it's `""`), as the relay's `onInterrupt` does for replies: it may come after
-   * `onSpoken`. A comment cut before its audio started goes again whole once the caller is done, with no call.
+   * `onSpoken`. A comment cut before its audio started (`SayOptions.onInterrupt`) goes again whole once the caller is
+   * done, with no call.
    */
   onInterrupt?: (heard: string, turn: ScreenEventsTurn) => void;
   /** Default: logged. */
