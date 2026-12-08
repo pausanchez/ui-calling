@@ -10,10 +10,10 @@ import { generateText, type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { anthropicContent, anthropicDropOldImages, anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
 import { aiSdkContent, aiSdkDropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
-import { openaiChatTools, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
+import { openaiChatContent, openaiChatDropOldImages, openaiChatTools, openaiResponsesContent, openaiResponsesDropOldImages, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
-import { bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
-import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";
+import { bedrockContent, bedrockDropOldImages, bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
+import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset } from "@ui-calling/adk";
 import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
@@ -623,6 +623,157 @@ await check("anthropic + ai-sdk: after a failed request, batches merged into one
   assert.deepEqual(fileData(aiSdkDropOldImages(merged)), [4, 5, 6, 7].map(b64));
   assert.deepEqual(fileData(aiSdkDropOldImages(merged, { keep: 2 })), [6, 7].map(b64));
   assert.throws(() => aiSdkDropOldImages(merged, { keep: 1.5 }), /keep must be a whole number/);
+});
+
+// A model that records each request ADK sends it and answers in text.
+class RecordingLlm extends BaseLlm {
+  requests: LlmRequest[] = [];
+  constructor() {
+    super({ model: "recording" });
+  }
+  async *generateContentAsync(req: LlmRequest): AsyncGenerator<LlmResponse, void> {
+    this.requests.push(structuredClone(req.contents) as never);
+    yield { content: { role: "model", parts: [{ text: "ok" }] }, turnComplete: true };
+  }
+  async connect(): Promise<never> {
+    throw new Error("not live");
+  }
+}
+const sentContents = (llm: RecordingLlm) => llm.requests.at(-1) as unknown as { role: string; parts: { text?: string; inlineData?: { mimeType: string; data: string } }[] }[];
+
+await check("openai + bedrock + adk: a photo batch becomes the SDK's image part after the text; a PDF or oversized file, text only", async () => {
+  const { token, up, events } = await fileTurn("c-img-8");
+  const jpg = await up("damage.jpg", signed(JPEG), "image/jpeg");
+  const png = await up("label.png", signed(PNG), "image/png");
+  await withFiles.emit(token, "photos_added", { photos: [jpg.id, png.id] });
+  const parts = await withFiles.agentContent((await events()).filter((e) => e.files?.length), { ...UTC, woken: true });
+  assert.deepEqual(parts.map((p) => p.type), ["text", "text", "image", "text", "image", "text"]);
+  const texts = parts.filter((p) => p.type === "text").map((p) => p.text);
+  const b64 = (sig: number[]) => Buffer.from(signed(sig)).toString("base64");
+
+  const responses = openaiResponsesContent(parts);
+  assert.deepEqual(responses.map((p) => p.type), ["input_text", "input_text", "input_image", "input_text", "input_image", "input_text"]);
+  assert.deepEqual(responses[2], { type: "input_image", image_url: `data:image/jpeg;base64,${b64(JPEG)}`, detail: "auto" });
+  assert.deepEqual(responses[4], { type: "input_image", image_url: `data:image/png;base64,${b64(PNG)}`, detail: "auto" });
+  assert.deepEqual(responses.flatMap((p) => (p.type === "input_text" ? [p.text] : [])), texts, "the same text, labels and guidance");
+
+  const chat = openaiChatContent(parts);
+  assert.deepEqual(chat.map((p) => p.type), ["text", "text", "image_url", "text", "image_url", "text"]);
+  assert.deepEqual(chat[2], { type: "image_url", image_url: { url: `data:image/jpeg;base64,${b64(JPEG)}` } });
+  assert.deepEqual(chat.flatMap((p) => (p.type === "text" ? [p.text] : [])), texts);
+
+  const bedrock = bedrockContent(parts);
+  const images = bedrock.flatMap((b) => ("image" in b ? [b.image] : []));
+  assert.deepEqual(images.map((i) => i.format), ["jpeg", "png"]);
+  assert.ok(images[0]!.source.bytes instanceof Uint8Array, "bytes, not base64: the SDK encodes them");
+  assert.deepEqual([...images[0]!.source.bytes], [...signed(JPEG)]);
+  assert.deepEqual([...images[1]!.source.bytes], [...signed(PNG)]);
+  assert.deepEqual(bedrock.flatMap((b) => ("text" in b ? [b.text] : [])), texts);
+
+  const adk = adkContent(parts);
+  assert.deepEqual(adk[2], { inlineData: { mimeType: "image/jpeg", data: b64(JPEG) } });
+  assert.deepEqual(adk.flatMap((p) => ("text" in p ? [p.text] : [])), texts);
+  // What reaches the model: the image in the user content of the woken turn, with the text around it.
+  const llm = new RecordingLlm();
+  const runner = new InMemoryRunner({ agent: new LlmAgent({ name: "claims", model: llm }), appName: "claims" });
+  const session = await runner.sessionService.createSession({ appName: "claims", userId: "user-9" });
+  for await (const _ of runner.runAsync({ userId: "user-9", sessionId: session.id, newMessage: { role: "user", parts: adk }, stateDelta: WOKEN_TURN }));
+  const user = sentContents(llm).find((c) => c.role === "user")!;
+  assert.deepEqual(user.parts.map((p) => (p.inlineData ? p.inlineData.mimeType : "text")), ["text", "text", "image/jpeg", "text", "image/png", "text"]);
+
+  // A PDF and a photo over 3.75 MB: no image part, each file described on its event line.
+  const pdf = await up("invoice.pdf", signed(PDF), "application/pdf", "docs");
+  const big = await up("huge.jpg", signed(JPEG, 4_000_000), "image/jpeg");
+  await withFiles.emit(token, "doc_added", { doc: pdf.id });
+  await withFiles.emit(token, "photos_added", { photos: [big.id] });
+  const textOnly = await withFiles.agentContent((await events()).slice(-2), UTC);
+  assert.equal(textOnly.length, 1);
+  const [text] = textOnly.map((p) => (p.type === "text" ? p.text : ""));
+  assert.match(text!, /application\/pdf files can't be shown to you/);
+  assert.match(text!, /too large to show you/);
+  assert.deepEqual(openaiResponsesContent(textOnly), [{ type: "input_text", text }]);
+  assert.deepEqual(openaiChatContent(textOnly), [{ type: "text", text }]);
+  assert.deepEqual(bedrockContent(textOnly), [{ text }]);
+  assert.deepEqual(adkContent(textOnly), [{ text }]);
+});
+
+await check("openai + bedrock + adk: history keeps only the newest images, batches merged after a failed request included", async () => {
+  const { token, up, events } = await fileTurn("c-img-9");
+  const batch = async (from: number) => {
+    const ids = [];
+    for (let i = from; i < from + 4; i++) ids.push((await up(`p${i}.png`, signed(PNG, 16 + i), "image/png")).id);
+    await withFiles.emit(token, "photos_added", { photos: ids });
+    return withFiles.agentContent((await events()).slice(-1), UTC);
+  };
+  const [a, b, c] = [await batch(0), await batch(4), await batch(8)];
+  const b64 = (i: number) => Buffer.from(signed(PNG, 16 + i)).toString("base64");
+  const NOTE = /shown in an earlier turn and is no longer attached/;
+
+  // Responses: an earlier photo turn, a tool call in between, then two batches merged into one message.
+  const call = { type: "function_call", call_id: "c1", name: "show_claim", arguments: "{}" };
+  const input = [
+    { role: "user", content: openaiResponsesContent(a) },
+    call,
+    { type: "function_call_output", call_id: "c1", output: "{}" },
+    { role: "user", content: [...openaiResponsesContent(b), ...openaiResponsesContent(c)] },
+  ];
+  const urls = (m: object) => ((m as { content?: unknown }).content as { type: string; image_url?: string }[]).filter((p) => p.type === "input_image").map((p) => p.image_url);
+  const trimmed = openaiResponsesDropOldImages(input);
+  assert.deepEqual(urls(trimmed[0]!), [], "the earlier turn's photos become notes");
+  assert.equal(trimmed[1], call, "items that aren't user messages pass as they are");
+  assert.deepEqual(urls(trimmed[3]!), [8, 9, 10, 11].map((i) => `data:image/png;base64,${b64(i)}`), "the newest 4 of the merged message");
+  assert.match(JSON.stringify(trimmed[0]), NOTE);
+  assert.ok((trimmed[0] as { content: { type: string }[] }).content.every((p) => p.type === "input_text"), "notes are input_text");
+  assert.equal(urls(input[0]!).length, 4, "the input isn't changed");
+  assert.deepEqual(openaiResponsesDropOldImages(trimmed), trimmed, "already trimmed: unchanged");
+  assert.equal(urls(openaiResponsesDropOldImages(input, { keep: 1 })[3]!).length, 1);
+  assert.throws(() => openaiResponsesDropOldImages(input, { keep: -1 }), /keep must be a whole number/);
+
+  // Chat Completions: the same, and a tool message stays text.
+  const tool = { role: "tool", tool_call_id: "c1", content: "{}" };
+  const messages = [{ role: "user", content: openaiChatContent(a) }, tool, { role: "user", content: [...openaiChatContent(b), ...openaiChatContent(c)] }];
+  const chatImages = (m: object) => ((m as { content: { type: string }[] }).content).filter((p) => p.type === "image_url").length;
+  const chat = openaiChatDropOldImages(messages);
+  assert.deepEqual([chatImages(chat[0]!), chatImages(chat[2]!)], [0, 4]);
+  assert.equal(chat[1], tool);
+  assert.match(JSON.stringify(chat[0]), NOTE);
+  assert.throws(() => openaiChatDropOldImages(messages, { keep: 2.5 }), /keep must be a whole number/);
+
+  // Bedrock: a merged message holding two batches and a tool result.
+  const toolResult = { toolResult: { toolUseId: "t1", content: [{ text: "{}" }] } };
+  const converse = [
+    { role: "user", content: bedrockContent(a) },
+    { role: "assistant", content: [{ text: "Got them." }] },
+    { role: "user", content: [toolResult, ...bedrockContent(b), ...bedrockContent(c)] },
+  ];
+  const bytes = (m: { content: unknown[] }) => m.content.flatMap((x) => ((x as { image?: { source: { bytes: Uint8Array } } }).image ? [Buffer.from((x as { image: { source: { bytes: Uint8Array } } }).image.source.bytes).toString("base64")] : []));
+  const kept = bedrockDropOldImages(converse);
+  assert.deepEqual(kept.map(bytes), [[], [], [8, 9, 10, 11].map(b64)]);
+  assert.equal(kept[2]!.content[0], toolResult, "the tool result stays where it was");
+  assert.match(JSON.stringify(kept[0]), NOTE);
+  assert.equal(bytes(bedrockDropOldImages(converse, { keep: 0 })[2]!).length, 0);
+  assert.throws(() => bedrockDropOldImages(converse, { keep: Number.NaN }), /keep must be a whole number/);
+
+  // ADK: as the agent's beforeModelCallback, over two woken turns. The session keeps every photo; the model gets the newest.
+  const llm = new RecordingLlm();
+  const agent = new LlmAgent({
+    name: "claims",
+    model: llm,
+    beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)),
+  });
+  const runner = new InMemoryRunner({ agent, appName: "claims" });
+  const session = await runner.sessionService.createSession({ appName: "claims", userId: "user-9" });
+  const wake = async (parts: ReturnType<typeof adkContent>) => {
+    for await (const _ of runner.runAsync({ userId: "user-9", sessionId: session.id, newMessage: { role: "user", parts }, stateDelta: WOKEN_TURN }));
+  };
+  await wake(adkContent(a));
+  await wake([...adkContent(b), ...adkContent(c)]);
+  const sent = sentContents(llm).filter((x) => x.role === "user").map((x) => x.parts.flatMap((p) => (p.inlineData ? [p.inlineData.data] : [])));
+  assert.deepEqual(sent, [[], [8, 9, 10, 11].map(b64)]);
+  assert.match(JSON.stringify(sentContents(llm)[0]), NOTE);
+  const stored = (await runner.sessionService.getSession({ appName: "claims", userId: "user-9", sessionId: session.id }))!;
+  assert.equal(stored.events.flatMap((e) => e.content?.parts ?? []).filter((p) => p.inlineData).length, 12, "the session isn't changed");
+  assert.throws(() => adkDropOldImages([], { keep: -2 }), /keep must be a whole number/);
 });
 
 await check("server: uiCallingHandler serves the routes as a plain fetch handler, errors included", async () => {
