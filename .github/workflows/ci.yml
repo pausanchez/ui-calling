@@ -11,18 +11,22 @@ on:
 permissions:
   contents: read
 
-# A new push to the same PR or branch cancels the run it makes obsolete.
+# A new push to a PR cancels the run it makes obsolete. Runs on main are never cancelled, so every merge
+# keeps its own result: they group by commit, because a group holds only one pending run and would drop
+# the middle one of three quick merges even without cancel-in-progress.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
