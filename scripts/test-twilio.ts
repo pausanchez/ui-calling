@@ -16,6 +16,7 @@ import {
   type RelayPacing,
   type RelayReply,
   type ScreenEventsTurn,
+  type SpokenComment,
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
 
@@ -1188,6 +1189,12 @@ await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat
   assert.equal(chat, formatEventsForAgent([e], { woken: true, channel: "chat" }));
   assert.doesNotMatch(chat, /phone call|spoken/);
   assert.equal(formatEventsForAgent([e], { channel: "voice" }), formatEventsForAgent([e]), "only woken turns get guidance");
+  // Woken only by the open: "just opened". With a step on the screen, even a quiet one, the usual wording.
+  const opened: UiEvent = { ...e, id: "e0", type: "opened", kind: "lifecycle", description: "User opened the screen", wake: false };
+  const quiet: UiEvent = { ...e, id: "e2", type: "note_typed", description: "Typed a note", wake: false };
+  assert.match(formatEventsForAgent([opened], { woken: true, channel: "voice" }), /just opened the screen/);
+  assert.doesNotMatch(formatEventsForAgent([opened, quiet], { woken: true, channel: "voice" }), /just opened the screen/);
+  assert.doesNotMatch(formatEventsForAgent([opened, e], { woken: true, channel: "voice" }), /just opened the screen/);
 });
 
 await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken, the latency reaches onTrace", async () => {
@@ -1272,4 +1279,194 @@ await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken,
   await ui.emit(token, "invoice_attached", { amount: 44 });
   await tick(20);
   assert.equal(turns.length, 2, "stopped");
+});
+
+await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one turn; off by default; returned never", async () => {
+  const form = defineSurface({
+    name: "case_form",
+    description: "Lets the caller attach the invoice of their billing problem.",
+    input: z.object({}),
+    data: z.object({}),
+    events: { note_typed: event(z.object({}), { describe: () => "Typed a note" }) },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [implement(form, { resolve: async () => ({}), summarize: () => "A form to attach the invoice.", on: { note_typed: async () => {} } })],
+  });
+  const open = async (conversationId: string) => {
+    const link = await ui.call("show_case_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
+    return new URL(link.url).pathname.split("/").pop()!;
+  };
+
+  // Off (the default): opening the link says nothing.
+  const quiet = fakeCall();
+  const quietTurns: ScreenEventsTurn[] = [];
+  const stopQuiet = speakScreenEvents(ui, quiet.relay, { conversationId: "CA1", turn: (t) => void quietTurns.push(t) });
+  await ui.emit(await open("CA1"), "opened");
+  await tick(20);
+  assert.equal(quietTurns.length, 0, "off by default");
+  stopQuiet();
+
+  // On: the first opened runs one turn, said once the caller is quiet.
+  const c = fakeCall();
+  const turns: ScreenEventsTurn[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA2",
+    wakeOnOpen: true,
+    turn: async (t) => (turns.push(t), "Ya veo que lo tienes abierto."),
+    onSpoken: (s) => spoken.push(s),
+  });
+  const token = await open("CA2");
+  c.speaking("client", true);
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened"]);
+  assert.match(turns[0]!.prompt, /User opened the screen/);
+  assert.match(turns[0]!.prompt, /just opened the screen/);
+  assert.deepEqual(c.tokens(), [], "waits for the caller");
+  c.speaking("client", false);
+  await tick();
+  assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
+  c.speaking("agent", true);
+  await tick(5);
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0]!.events[0]!.type, "opened");
+  c.speaking("agent", false);
+
+  // A second open (another tab) is recorded as returned, and leaving and coming back don't wake it either.
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1, "only the first opened wakes");
+  assert.equal(c.tokens().length, 2);
+  stop();
+});
+
+/** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
+async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.") {
+  const form = defineSurface({
+    name: "case_form",
+    description: "Lets the caller attach the invoice of their billing problem.",
+    input: z.object({}),
+    data: z.object({}),
+    events: {
+      invoice_attached: event(z.object({}), { describe: () => "Attached the invoice", wake: true }),
+      note_typed: event(z.object({}), { describe: () => "Typed a note" }),
+    },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [
+      implement(form, { resolve: async () => ({}), summarize: () => "A form to attach the invoice.", on: { invoice_attached: async () => {}, note_typed: async () => {} } }),
+    ],
+  });
+  const link = await ui.call("show_case_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
+  const token = new URL(link.url).pathname.split("/").pop()!;
+  const c = fakeCall();
+  const turns: ScreenEventsTurn[] = [];
+  const start = () =>
+    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen: true, turn: (t) => (turns.push(t), answer) });
+  /** Holds the conversation's turn, as the caller's own turn would, until the returned function is called. */
+  const hold = () => {
+    let release!: () => void;
+    void ui.turn(conversationId, () => new Promise<void>((r) => (release = r)));
+    return () => release();
+  };
+  return { ui, token, c, turns, start, hold };
+}
+
+await check("speakScreenEvents wakeOnOpen: the open's line waits for the end of the agent's reply, never preempts it", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA3");
+  const stop = start();
+  const r = c.relay.reply();
+  r.write("Te he enviado un enlace por SMS. Ahí verás tu caso. ");
+  c.next(2); // the reply is playing
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.equal(r.stopped, false, "the reply goes on");
+  assert.deepEqual(c.preempted, []);
+  r.write("Cuando lo abras, empieza por la factura. ");
+  r.end();
+  await tick(5);
+  c.playAll();
+  await tick(5);
+  assert.deepEqual(c.tokens(), [
+    "Te he enviado un enlace por SMS.",
+    "Ahí verás tu caso.",
+    "Cuando lo abras, empieza por la factura.",
+    "|",
+    "Ya veo que lo tienes abierto.",
+    "|",
+  ]);
+  stop();
+});
+
+await check("speakScreenEvents wakeOnOpen: an open and a tap in one batch are one turn, which preempts as a tap does", async () => {
+  const { ui, token, c, turns, start, hold } = await openCall("CA4", "Ya veo la factura.");
+  const stop = start();
+  const release = hold();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 0, "waits for the turn in progress");
+  const r = c.relay.reply();
+  r.write("Uno. Dos. Tres. Cuatro. ");
+  c.next(2);
+  release();
+  await tick(20);
+  assert.equal(turns.length, 1, "the second wake finds nothing new");
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "invoice_attached"]);
+  assert.doesNotMatch(turns[0]!.prompt, /just opened the screen/, "they did something on it");
+  assert.equal(r.stopped, true, "the tap preempts");
+  assert.equal(c.tokens().at(-2), "Ya veo la factura.");
+  stop();
+});
+
+await check("speakScreenEvents wakeOnOpen: a quiet step taken while the open waited isn't 'hasn't done anything yet'", async () => {
+  const { ui, token, turns, start, hold } = await openCall("CA5");
+  const stop = start();
+  const release = hold();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "note_typed", {});
+  release();
+  await tick(20);
+  assert.equal(turns.length, 1, "the open still wakes it");
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "note_typed"]);
+  assert.match(turns[0]!.prompt, /Typed a note/);
+  assert.doesNotMatch(turns[0]!.prompt, /just opened the screen/);
+  stop();
+});
+
+await check("speakScreenEvents wakeOnOpen: an open from before it started doesn't wake, nor ride along with a later tap", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA6", "Ya veo la factura.");
+  await ui.emit(token, "opened");
+  await tick(5);
+  const stop = start();
+  await tick(20);
+  assert.equal(turns.length, 0);
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["invoice_attached"]);
+  assert.deepEqual(c.tokens(), ["Ya veo la factura.", "|"]);
+  stop();
+});
+
+await check("speakScreenEvents wakeOnOpen: stop() while the open's turn waits for the lock runs nothing", async () => {
+  const { ui, token, c, turns, start, hold } = await openCall("CA7");
+  const stop = start();
+  const release = hold();
+  await ui.emit(token, "opened");
+  await tick(5);
+  stop();
+  release();
+  await tick(20);
+  assert.equal(turns.length, 0);
+  assert.deepEqual(c.tokens(), []);
 });

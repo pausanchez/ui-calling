@@ -1493,13 +1493,21 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   const mustReply = events.some((e) => e.type === "error" || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   if (channel === "voice") {
+    // Woken by the link opening (`speakScreenEvents`' `wakeOnOpen`), and they haven't done anything on it yet: no step
+    // taken while the turn waited, nor a submit recorded quietly past `maxWakesPerMinute`.
+    const justOpened =
+      events.some((e) => e.type === "opened") &&
+      !events.some((e) => e.wake || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.
     return (
       "The user hasn't said anything new; the screens reported the events above. You're on a phone call with them while they use the screen: " +
       "what you write is spoken aloud as soon as they're quiet, and replaces what you hadn't finished saying. " +
       must +
-      "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. " +
+      (justOpened
+        ? "They just opened the screen and haven't done anything on it yet: say in one short sentence that you see they have it open, " +
+          `and what to look at or do first. Call ${STAY_SILENT} if you're already talking them through it. `
+        : "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. ") +
       "Write only words to be spoken: no URLs, links, buttons, lists, markdown, emoji or IDs; say amounts and dates the way a person would. " +
       `Call ${STAY_SILENT} only if the events add nothing to what you've already said. Don't open the same screen again: they already have it.`
     );
