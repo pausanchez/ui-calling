@@ -971,8 +971,10 @@ export type ScreenEvents = (() => void) & {
  * const screen = speakScreenEvents(ui, relay, {
  *   conversationId: setup.callSid,
  *   turn: async ({ prompt, who }) => {
- *     history.push({ role: "user", content: prompt });
- *     const text = await runModel(history, who); // undefined if it called stay_silent
+ *     const turn = { role: "user", content: prompt };
+ *     const text = await runModel([...history, turn], who); // undefined if it called stay_silent
+ *     // Into the history once the model answered: if it throws, the events come back in a later turn.
+ *     history.push(turn);
  *     if (text) history.push({ role: "assistant", content: text });
  *     return text;
  *   },
@@ -997,17 +999,21 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     .then((all) => void (cursor ??= all.filter((e) => Date.parse(e.at) < since).at(-1)?.id))
     .catch(onError);
 
-  // Woken turns and the caller's `unseen()` read from one cursor, one at a time, so no event is read twice or lost:
-  // `use` reads what's new and moves the cursor past it only if it returns `{ used: true }` (a woken turn that ran,
-  // or unseen() returning it). A wake whose batch has nothing that wakes, or whose turn throws, leaves it unread.
-  // Not under ui.turn: the caller's turn already holds it when it calls `unseen()`.
+  // Woken turns and the caller's `unseen()` take events from one cursor, one at a time, so none is read twice or
+  // lost: `take` reads what's new (`held` first) and keeps it only if `keep` says so. A wake whose batch has nothing
+  // that wakes leaves it unread. A woken turn runs after taking its batch, outside the reader, so a `turn` that calls
+  // `unseen()` doesn't wait on itself; if it throws, its batch goes back to `held`, ahead of anything newer, and the
+  // next reader gets it. Not under ui.turn: the caller's turn already holds it when it calls `unseen()`.
+  let held: UiEvent[] = [];
   let reading: Promise<unknown> = ready;
-  function readNew<T>(use: (events: UiEvent[]) => Promise<{ used: boolean; value: T }>): Promise<T> {
+  function take(keep: (events: UiEvent[]) => boolean): Promise<UiEvent[] | undefined> {
     const read = reading.then(async () => {
-      const all = await ui.events(conversationId, cursor ? { after: cursor } : {});
-      const { used, value } = await use(all.filter((e) => Date.parse(e.at) >= since));
-      if (used) cursor = all.at(-1)?.id ?? cursor;
-      return value;
+      const fetched = await ui.events(conversationId, cursor ? { after: cursor } : {});
+      const events = [...held, ...fetched.filter((e) => Date.parse(e.at) >= since)];
+      if (stopped || !keep(events)) return undefined;
+      cursor = fetched.at(-1)?.id ?? cursor;
+      held = [];
+      return events;
     });
     reading = read.catch(() => {});
     return read;
@@ -1015,16 +1021,20 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
 
   async function wake(woke: UiEvent) {
     await ready;
-    const ran = await ui.turn(conversationId, () =>
-      readNew(async (events) => {
-        // Another wake's turn, or the caller's turn through unseen(), already read what woke it.
-        if (stopped || !events.some(wakes)) return { used: false, value: undefined };
-        const started = Date.now();
-        const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
+    const ran = await ui.turn(conversationId, async () => {
+      // Another wake's turn, or the caller's turn through unseen(), already read what woke it.
+      const events = await take((events) => events.some(wakes));
+      if (!events) return undefined;
+      const started = Date.now();
+      const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
+      try {
         const text = await opts.turn({ prompt, events, who: { conversationId, subject: woke.subject, woken: true } });
-        return { used: true, value: { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started } };
-      }),
-    );
+        return { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
+      } catch (err) {
+        held = [...events, ...held];
+        throw err;
+      }
+    });
     if (!ran?.text || stopped) return;
 
     const first = ran.events.find(wakes)!;
@@ -1062,11 +1072,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   const unseen = async () => {
     if (stopped) return "";
     try {
-      return await readNew(async (events) =>
-        stopped || !events.length
-          ? { used: false, value: "" }
-          : { used: true, value: formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }) },
-      );
+      const events = await take((events) => events.length > 0);
+      return events ? formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }) : "";
     } catch (err) {
       onError(err);
       return "";

@@ -1195,6 +1195,11 @@ await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat
   assert.match(formatEventsForAgent([opened], { woken: true, channel: "voice" }), /just opened the screen/);
   assert.doesNotMatch(formatEventsForAgent([opened, quiet], { woken: true, channel: "voice" }), /just opened the screen/);
   assert.doesNotMatch(formatEventsForAgent([opened, e], { woken: true, channel: "voice" }), /just opened the screen/);
+  // Opened and left again: not "you have it open"; back on it: it is.
+  const left: UiEvent = { ...opened, id: "e3", type: "left", description: "User left the screen" };
+  const returned: UiEvent = { ...opened, id: "e4", type: "returned", description: "User came back to the screen" };
+  assert.doesNotMatch(formatEventsForAgent([opened, left], { woken: true, channel: "voice" }), /just opened the screen/);
+  assert.match(formatEventsForAgent([opened, left, returned], { woken: true, channel: "voice" }), /just opened the screen/);
 });
 
 await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken, the latency reaches onTrace", async () => {
@@ -1593,5 +1598,42 @@ await check("speakScreenEvents: a woken turn that throws leaves its events unrea
   assert.equal(turns.length, 2);
   assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached", "note_typed", "invoice_attached"], "the failed batch is read again");
   assert.equal(await screen.unseen(), "");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn that calls unseen() doesn't wait on itself, and a throw after it loses nothing", async () => {
+  const { ui, token, c } = await openCall("CA14", "", false);
+  const errors: unknown[] = [];
+  const inside: string[] = [];
+  let fail = true;
+  const turns: ScreenEventsTurn[] = [];
+  const screen: ReturnType<typeof speakScreenEvents> = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA14",
+    turn: async (t) => {
+      turns.push(t);
+      await ui.emit(token, "note_typed", {}); // a step while the model runs
+      inside.push(await screen.unseen()); // e.g. a prompt helper shared with the caller's turns
+      if (fail) throw new Error("model down");
+      return "Ya veo la factura.";
+    },
+    onError: (err) => void errors.push(err),
+  });
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1, "it ran, and didn't hang");
+  assert.equal(errors.length, 1);
+  assert.match(inside[0]!, /Typed a note/, "unseen() inside the turn reads what came after its batch");
+  assert.doesNotMatch(inside[0]!, /Attached the invoice/);
+  // The caller's next turn isn't stuck behind it, and gets the failed batch back, but not the note it already read.
+  const pending = await ui.turn("CA14", () => screen.unseen());
+  assert.match(pending, /Attached the invoice/);
+  assert.doesNotMatch(pending, /Typed a note/);
+  assert.equal(await screen.unseen(), "");
+  fail = false;
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached"]);
+  assert.match(inside[1]!, /Typed a note/);
   screen.stop();
 });

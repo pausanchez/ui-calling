@@ -102,9 +102,12 @@ const screen = speakScreenEvents(ui, relay, {
   conversationId: setup.callSid,
   turn: async ({ prompt, who }) => {
     // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
-    history.push({ role: "user", content: prompt });
+    const turn = { role: "user", content: prompt };
     const tools = anthropicTools(ui, undefined, { woken: true });
-    const message = await anthropic.messages.create({ model, system, tools, messages: history, max_tokens: 300 });
+    const messages = [...history, turn];
+    const message = await anthropic.messages.create({ model, system, tools, messages, max_tokens: 300 });
+    // Into the history once the model answered: if the call throws, these events come back in a later turn.
+    history.push(turn);
     // stay_silent: say nothing. (Run it with anthropicToolResult(ui, block, who) if you count silent wakes.)
     if (message.content.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
     const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
