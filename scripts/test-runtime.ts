@@ -427,8 +427,8 @@ await check("files: uploads are checked by slot, type, size and count, and repor
     ],
   );
   const read = formatEventsForAgent(events);
-  assert.match(read, /did NOT go through\. Attempted: upload "a\.svg" \(image\/svg\+xml, 6 B\) into "photos"\. file_type_not_allowed: Files here must be image\/\*/);
-  assert.match(read, /upload "photo\.png" \(image\/png, 1 KB\) into "photos"\. file_too_large/);
+  assert.match(read, /did NOT go through\. Attempted: upload "a\.svg" \("image\/svg\+xml", 6 B\) into "photos"\. file_type_not_allowed: Files here must be image\/\*/);
+  assert.match(read, /upload "photo\.png" \("image\/png", 1 KB\) into "photos"\. file_too_large/);
   assert.match(read, /into a slot this screen doesn't have\. unknown_slot: This screen has no such file slot/);
 });
 
@@ -455,6 +455,31 @@ await check("files: a rejected upload can't put the browser's words in the runti
   const woken = formatEventsForAgent((await capped.events("cap")).slice(0, 2), { woken: true });
   assert.match(woken, /file_too_large/);
   assert.doesNotMatch(woken, /reply to them this turn/);
+  // A handler failing on an event that happens to be called upload_… still demands a reply.
+  const upl = defineSurface({
+    name: "upl",
+    description: "Sends a receipt.",
+    input: z.object({}),
+    data: z.object({}),
+    events: { upload_receipt: event(z.object({}), { describe: () => "Sent the receipt", wake: true, reasons: ["blurry"] }) },
+  });
+  const uplUi = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    surfaces: [
+      implement(upl, {
+        resolve: async () => ({}),
+        summarize: () => "",
+        on: {
+          upload_receipt: async () => {
+            throw new SurfaceError("blurry", "Too blurry", { refused: true });
+          },
+        },
+      }),
+    ],
+  });
+  const u = token((await uplUi.call("show_upl", {}, { conversationId: "upl", subject: "user-10" })).url);
+  await assert.rejects(uplUi.emit(u, "upload_receipt", {}));
+  assert.match(formatEventsForAgent(await uplUi.events("upl"), { woken: true }), /reply to them this turn/);
 });
 
 await check("files: an event's `files` fields are checked before the handler, recorded on the event and read by the agent", async () => {

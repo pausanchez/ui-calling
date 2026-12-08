@@ -224,7 +224,7 @@ await check("returns: photos upload through the link, a step only takes this use
   const rejection = (await chat()).timeline.filter((e) => e.kind === "error").at(-1)!;
   const { action, code } = rejection.payload as { action: string; code: string };
   assert.deepEqual([action, code, rejection.wake], ["upload:photos", "file_type_not_allowed", false]);
-  assert.match(formatEventsForAgent([rejection]), /Attempted: upload "label\.pdf" \(application\/pdf, 8 B\) into "photos"\. file_type_not_allowed/);
+  assert.match(formatEventsForAgent([rejection]), /Attempted: upload "label\.pdf" \("application\/pdf", 8 B\) into "photos"\. file_type_not_allowed/);
   assert.equal((await chat()).chat.filter((m) => m.from === "agent").length, agentSaid, "a rejected upload doesn't wake the agent");
   // The runtime checks the IDs (the event's `files`): the handler never sees someone else's.
   assert.equal((await event(t, "photos_added", { photos: [file.id, "someone-elses"] })).json.reason, "unknown_file");

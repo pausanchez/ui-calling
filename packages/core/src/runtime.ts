@@ -632,7 +632,8 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (events.length >= (opts.maxEventsPerSession ?? 500)) return;
       const sinceStep = events.slice(events.findLastIndex((e) => e.kind === "domain") + 1);
       if (sinceStep.some((e) => e.kind === "error" && (e.payload as { action?: string }).action === action && (e.payload as { code?: string }).code === code)) return;
-      const type = MIME.test(input.type) && input.type.length <= 100 ? input.type.toLowerCase() : input.type ? "a type that isn't valid" : "no type";
+      // The browser declares the type: quoted like any value it sends, and only when it's shaped like one.
+      const type = MIME.test(input.type) && input.type.length <= 100 ? JSON.stringify(input.type.toLowerCase()) : input.type ? "a type that isn't valid" : "no type";
       const info: ErrorInfo = {
         code,
         // An unknown slot's message repeats the name the browser sent: say it in the runtime's own words instead.
@@ -1604,7 +1605,11 @@ function asData(text: string) {
 function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   // A refused upload was explained on the screen, where the user usually just picks another file: it's listed for the
   // agent, but doesn't demand a reply about a problem they may already have fixed.
-  const quietUpload = (e: UiEvent) => e.type === "error" && !e.wake && (e.payload as { action?: string }).action?.startsWith("upload") === true;
+  // Its action is "upload" or "upload:<slot>"; a handler error's action is the event's name (which may be "upload_x").
+  const quietUpload = (e: UiEvent) => {
+    const action = (e.payload as { action?: string }).action;
+    return e.type === "error" && !e.wake && (action === "upload" || action?.startsWith("upload:") === true);
+  };
   const mustReply = events.some((e) => (e.type === "error" && !quietUpload(e)) || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
