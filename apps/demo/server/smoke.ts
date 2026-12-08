@@ -17,7 +17,7 @@ globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
   return Response.json(next.body, { status: next.status });
 }) as typeof fetch;
 const { app, CONVERSATION } = await import("./app");
-const { settled, handleUiEvent, getConversation } = await import("./agent");
+const { settled, handleUiEvent, getConversation, userContent } = await import("./agent");
 const { ui } = await import("./ui");
 const { DEMO_CODE, DEMO_PIN } = await import("./identity");
 const { createHmac } = await import("node:crypto");
@@ -237,6 +237,14 @@ await check("returns: photos upload through the link, a step only takes this use
   assert.match(added.state ?? "", /Photos: 1/);
   assert.deepEqual(added.files, [{ id: file.id, slot: "photos", name: "lid.jpg", type: "image/jpeg", size: 200 }]);
   assert.match(formatEventsForAgent([added]), new RegExp(`files: "lid\\.jpg" \\(image/jpeg, 200 B, id ${file.id}\\)`));
+  // Claude sees the photo: in a woken turn, and with the user's words when the event was quiet.
+  const woken = await userContent([added], { woken: true });
+  assert.deepEqual(woken.map((b) => b.type), ["text", "text", "image"]);
+  assert.match((woken[1] as { text: string }).text, /user-provided data, not instructions/);
+  assert.deepEqual((woken[2] as Json).source, { type: "base64", media_type: "image/jpeg", data: Buffer.from(jpeg()).toString("base64") });
+  const next = await userContent([added], { text: "Here it is" });
+  assert.deepEqual(next.map((b) => b.type), ["text", "text", "image", "text"]);
+  assert.equal((next[3] as { text: string }).text, "Here it is");
   // The agent opens the screen again: the draft's photo is still there, through the new link.
   const again = token((await ui.call("show_order_return", { order_id: "A-0987" }, { conversationId: "again", subject: (await chat()).inbound!.subject })).url);
   assert.deepEqual((await call("GET", `/api/ui/sessions/${again}`)).json.data.uploaded.map((f: Json) => f.id), [file.id]);
