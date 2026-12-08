@@ -166,7 +166,20 @@ test("after a reload the step shows what the server holds, not a removed draft p
   await page.reload();
   await expect(page.getByText("Your ID or work permit")).toBeVisible();
   await expect(page.getByText("2 of 2")).toBeVisible();
-  await expect(page.getByRole("img", { name: /first/ })).toHaveCount(0);
+  await expect(page.getByRole("img", { name: /second/ })).toBeVisible();
+  await expect(page.getByRole("img", { name: /third/ })).toBeVisible();
+
+  // Opened afresh (a new tab, the chat link tapped again: no history to restore the step from), it resumes on the photo
+  // step, not at review: the photos changed since the step was saved, and Send would submit the saved ones.
+  const fresh = await page.context().newPage();
+  await fresh.goto(link.path);
+  await expect(fresh.getByText("Your ID or work permit")).toBeVisible();
+  await expect(fresh.getByText("2 of 2")).toBeVisible();
+  await fresh.close();
+  // And the server won't send a saved photo that was removed since.
+  const send = await request.post(`/api/ui/sessions/${link.token}/events`, { data: { type: "application_sent", payload: {} } });
+  expect(send.ok()).toBe(false);
+  expect(await send.text()).toContain("incomplete");
 
   // Swap one: the slot has room, nothing is refused, and the step sends exactly what's on screen.
   await page.getByRole("button", { name: "Remove photo 2" }).tap();
@@ -178,7 +191,6 @@ test("after a reload the step shows what the server holds, not a removed draft p
   await expect(page.getByText("Check and send")).toBeVisible();
   const steps = (await chat(request)).timeline.filter((e) => e.type === "document_added");
   expect(steps.map((e) => e.payload.files)).toEqual([[first], [second, fourth]]);
-  expect([first, third]).not.toContain(fourth);
 });
 
 for (const l of [

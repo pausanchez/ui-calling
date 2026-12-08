@@ -49,6 +49,9 @@ export const jobApplicationImpl = implement(jobApplication, {
       if (a.submitted) return ctx.unchanged(await withUploads(a, ctx)); // a double tap: no second wake
       const d = a.draft;
       if (!d.name || !d.days.length || !d.document.length) throw new SurfaceError("incomplete", "A step is missing", { refused: true });
+      // A saved photo removed since (from another tab, or a screen that resumed at review) would be sent as missing.
+      if ((await ctx.files(d.document.map((f) => f.id))).length !== d.document.length)
+        throw new SurfaceError("incomplete", "A saved ID photo was removed", { refused: true });
       return withUploads(submitApplication(ctx.input.job_id, ctx.subject, ctx.locale), ctx);
     },
   },
