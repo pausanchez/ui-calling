@@ -2,7 +2,8 @@
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -375,7 +376,20 @@ try {
   });
   const initTsOut = run(initTs, "init", "--framework", "other");
   assert.match(initTsOut, /"types": \[\] without "node"/);
-  assert.match(initTsOut, /npm install -D @types\/node/, "a dev dependency, on its own install line");
+  // Here the repo's node_modules provides the types, as a workspace root would: nothing to install.
+  assert.doesNotMatch(initTsOut, /-D @types\//);
+  assert.match(initTsOut, /in your global CSS[^\n]*if your app has none yet/);
+  assert.match(initTsOut, /tsc passes without them/);
+  // Outside any node_modules (`npm init -y`, `tsc --init`): Node's and React's types, as dev dependencies on their own
+  // line. npm installs react as a peer of @ui-calling/react, but never @types/react.
+  const outside = mkdtempSync(join(tmpdir(), "ui-calling-cli-"));
+  try {
+    writeFileSync(join(outside, "package.json"), JSON.stringify({ type: "module", dependencies: { react: "19" } }));
+    writeFileSync(join(outside, "tsconfig.json"), '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [],\n    "jsx": "react-jsx"\n  }\n}\n');
+    assert.match(run(outside, "init", "--framework", "other"), /npm install -D @types\/node @types\/react @types\/react-dom\n/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
   assert.doesNotMatch(initTsOut, /"type": "module" in package\.json/);
   // `npm init -y` writes "type": "commonjs" (and no "type" reads the same): under a Node-resolving tsconfig, tsc reads
   // the generated files as CommonJS and refuses their imports. init says to set "type": "module", first.

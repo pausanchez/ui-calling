@@ -97,6 +97,14 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
+/** Whether `name` is in node_modules here or up the folders, as Node and tsc would find it. */
+function installedUp(name) {
+  for (let dir = root; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, "node_modules", name, "package.json"))) return true;
+    if (dir === dirname(dir)) return false;
+  }
+}
+
 /** The file an `extends` entry names: a path, or a package found like tsc finds it, in node_modules up the folders. */
 function extendsTarget(fromFile, base) {
   const file = (from) => [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
@@ -625,7 +633,7 @@ function init() {
   const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
   const nearby = ["src", "app", "styles"].flatMap((d) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".css")).map((f) => join(d, f)) : []));
   const css = [...known, ...nearby].find((f) => existsSync(f) && /@import\s+["']tailwindcss["']/.test(readFileSync(f, "utf8")));
-  let tokensStep = `Import the design tokens after Tailwind in your global CSS: @import "<the path from that CSS file to ${tokensFile}>";`;
+  let tokensStep = `Import the design tokens after Tailwind in your global CSS: @import "<the path from that CSS file to ${tokensFile}>";${framework === "other" ? ` That's the CSS file the screens' page loads; if your app has none yet, add it with that page (typechecking doesn't need it).` : ""}`;
   if (css) {
     let s = readFileSync(css, "utf8");
     const rel = importPath(css, tokensFile);
@@ -660,8 +668,11 @@ function init() {
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
   }
-  // A TypeScript project typechecks the server code, which reads process.env: it needs Node's types, for development only.
-  if (tsconfig && !deps["@types/node"]) steps.push(`${pm} -D @types/node`);
+  // A TypeScript project typechecks the server code (process.env) and the screens (React): it needs their types, for
+  // development only. Unless something already provides them, like a workspace's root (npm may install react itself,
+  // as a peer of @ui-calling/react, but never its types).
+  const typesMissing = ["@types/node", "@types/react", "@types/react-dom"].filter((d) => !deps[d] && !installedUp(d));
+  if (tsconfig && typesMissing.length) steps.push(`${pm} -D ${typesMissing.join(" ")}`);
   // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
   // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
   const honoInstalled = deps.hono && (existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono);
@@ -687,6 +698,8 @@ function init() {
         ? `Serve the screens: a React entry that renders <SurfaceScreen token={token} /> from ${screen} on /s/:token, bundled with Vite (middleware mode in development, vite build for production), with Referrer-Policy: no-referrer on /s/*. Guide: npx ui-calling guide other.`
         : `Route /s/:token in your app to <SurfaceScreen token={token} /> from ${screen}, with Referrer-Policy: no-referrer on that page.`,
     );
+    // Wiring an app is real work; say it isn't what stands between the generated code and a passing tsc.
+    steps[steps.length - 1] += " These two make links work in your app; tsc passes without them.";
   }
   steps.push(
     `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai, /bedrock, /adk or /mcp (see the guide).`,
