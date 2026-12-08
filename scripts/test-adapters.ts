@@ -773,6 +773,11 @@ await check("openai + bedrock + adk: history keeps only the newest images, batch
   assert.match(JSON.stringify(sentContents(llm)[0]), NOTE);
   const stored = (await runner.sessionService.getSession({ appName: "claims", userId: "user-9", sessionId: session.id }))!;
   assert.equal(stored.events.flatMap((e) => e.content?.parts ?? []).filter((p) => p.inlineData).length, 12, "the session isn't changed");
+  // A file reference added by the app is an image too; a PDF inline isn't touched.
+  const ref = { fileData: { mimeType: "image/png", fileUri: "gs://bucket/old.png" } };
+  const pdf = { inlineData: { mimeType: "application/pdf", data: "JVBERi0=" } };
+  const refs = adkDropOldImages([{ role: "user", parts: [ref, pdf] }, { role: "model", parts: [{ text: "ok" }] }, { role: "user", parts: adkContent(a) }]);
+  assert.deepEqual(refs[0]!.parts, [{ text: "[That image was shown in an earlier turn and is no longer attached.]" }, pdf]);
   assert.throws(() => adkDropOldImages([], { keep: -2 }), /keep must be a whole number/);
 });
 

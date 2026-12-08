@@ -113,7 +113,7 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
 
 /**
  * The contents of a model request with the images kept only in the newest user content that has any, and at most the
- * last `keep` (default 4, as `maxImages`) in it; older image parts become a short text note. ADK sends the session's
+ * last `keep` (default 4, as `maxImages`) in it; older image parts (`inlineData` or `fileData`) become a short text note. ADK sends the session's
  * whole history on every model call, so without this each photo is paid for on every later turn, and requests end up
  * over the model's limits for good. Returns a new array and leaves the session as it is. Set it before each model call:
  *
@@ -121,8 +121,10 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  */
 // `parts?: unknown`: genai types a content's role and parts as optional, so `request.contents` passes as it is.
 export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4 }: { keep?: number } = {}): C[] {
+  // Inline bytes, as adkContent makes them, or a file reference you added yourself: both are billed on every call.
   const isImage = (p: unknown) => {
-    const type = (p as { inlineData?: { mimeType?: unknown } } | null)?.inlineData?.mimeType;
+    const part = p as { inlineData?: { mimeType?: unknown }; fileData?: { mimeType?: unknown } } | null;
+    const type = (part?.inlineData ?? part?.fileData)?.mimeType;
     return typeof type === "string" && type.startsWith("image/");
   };
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`adkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);

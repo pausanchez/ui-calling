@@ -36,10 +36,11 @@ export async function bedrockToolResult(
 }
 
 /** A Converse user-message content block, as `@aws-sdk/client-bedrock-runtime` types it (`ContentBlock`'s text and image members). */
-export type BedrockContentBlock = { text: string } | { image: { format: "jpeg" | "png" | "webp" | "gif"; source: { bytes: Uint8Array } } };
+export type BedrockContentBlock = { text: string } | { image: { format: BedrockImageFormat; source: { bytes: Uint8Array } } };
+type BedrockImageFormat = "jpeg" | "png" | "webp" | "gif";
 
 // Every type agentContent sends, by name: a new one is a type error here until Converse's name for it is added.
-const FORMATS: Record<AgentImageType, "jpeg" | "png" | "webp" | "gif"> = {
+const FORMATS: Record<AgentImageType, BedrockImageFormat> = {
   "image/jpeg": "jpeg",
   "image/png": "png",
   "image/webp": "webp",
