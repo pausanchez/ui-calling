@@ -9,6 +9,7 @@ import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineS
 import { sqliteIdentity, sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
+import { pgServer, testDatabaseUrl } from "./pg-server";
 
 const dir = mkdtempSync(join(tmpdir(), "ui-calling-store-"));
 let passed = 0;
@@ -193,6 +194,9 @@ await contract("sqlite", sqliteStore(join(dir, "contract.db")));
 // Postgres in-process (PGlite, Postgres compiled to WebAssembly): the same SQL a pg Pool runs, no server to start.
 const pg = new PGlite();
 await contract("postgres", postgresStore(pg));
+// A real server when TEST_DATABASE_URL is set (CI): the same contract over a pg Pool.
+const server = testDatabaseUrl ? pgServer(testDatabaseUrl) : undefined;
+if (server) await contract("postgres server", postgresStore((await server.database()).pool()));
 
 // A surface and a helper to build a runtime over a given store, as a fresh process would.
 const ticket = defineSurface({
@@ -382,32 +386,97 @@ await check("instances: two on one database record the first open once and the a
   b.close();
 });
 
-await check("postgres: two instances on one database open a link once, abandon it once and take turns", async () => {
-  const db = new PGlite();
-  const [a, b] = [postgresStore(db), postgresStore(db)];
-  const [x, y] = [boot(a, 50, { abandonTimers: false }), boot(b, 50, { abandonTimers: false })];
-  const run = await x.ui.runTool("show_ticket", { ticket_id: "T-3" }, { conversationId: "pg-conv", subject: "u" });
-  assert.ok(run.ok && !run.silent);
-  const t = run.link.url.split("/s/")[1];
-  const opens = await Promise.all([x.ui.emit(t, "opened"), y.ui.emit(t, "opened")]);
-  assert.deepEqual(opens.map((o) => o.event?.type).sort(), ["opened", "returned"]);
-  await new Promise((r) => setTimeout(r, 80));
-  const swept = await Promise.all([x.ui.sweep(), y.ui.sweep()]);
-  assert.equal(swept.reduce((n, s) => n + s.abandoned, 0), 1);
-  assert.deepEqual([...x.woke, ...y.woke].map((e) => e.type), ["abandoned"]);
-  // A new runtime on the same database, as after a deploy: the context is all there.
-  const z = boot(postgresStore(db));
-  assert.deepEqual((await z.ui.events("pg-conv")).map((e) => e.type), ["opened", "returned", "abandoned"]);
-  let running = 0;
-  let most = 0;
-  await Promise.all([0, 1, 2, 3].map((n) => [x, y][n % 2].ui.turn("pg-turns", async () => {
-    most = Math.max(most, ++running);
-    await new Promise((r) => setTimeout(r, 15));
-    running--;
-  })));
-  assert.equal(most, 1, "never two turns at once");
-  await db.close();
-});
+async function twoInstances(name: string, another: () => UiStore) {
+  await check(`${name}: two instances on one database open a link once, abandon it once and take turns`, async () => {
+    const [a, b] = [another(), another()];
+    const [x, y] = [boot(a, 50, { abandonTimers: false }), boot(b, 50, { abandonTimers: false })];
+    const run = await x.ui.runTool("show_ticket", { ticket_id: "T-3" }, { conversationId: "pg-conv", subject: "u" });
+    assert.ok(run.ok && !run.silent);
+    const t = run.link.url.split("/s/")[1];
+    const opens = await Promise.all([x.ui.emit(t, "opened"), y.ui.emit(t, "opened")]);
+    assert.deepEqual(opens.map((o) => o.event?.type).sort(), ["opened", "returned"]);
+    await new Promise((r) => setTimeout(r, 80));
+    const swept = await Promise.all([x.ui.sweep(), y.ui.sweep()]);
+    assert.equal(swept.reduce((n, s) => n + s.abandoned, 0), 1);
+    assert.deepEqual([...x.woke, ...y.woke].map((e) => e.type), ["abandoned"]);
+    // A new runtime on the same database, as after a deploy: the context is all there.
+    const z = boot(another());
+    assert.deepEqual((await z.ui.events("pg-conv")).map((e) => e.type), ["opened", "returned", "abandoned"]);
+    let running = 0;
+    let most = 0;
+    await Promise.all([0, 1, 2, 3].map((n) => [x, y][n % 2].ui.turn("pg-turns", async () => {
+      most = Math.max(most, ++running);
+      await new Promise((r) => setTimeout(r, 15));
+      running--;
+    })));
+    assert.equal(most, 1, "never two turns at once");
+  });
+}
+
+/** What a single connection can't show: two pools on one server, at the same moment. */
+async function serverRaces(server: ReturnType<typeof pgServer>) {
+  await check("postgres server: instances starting at once on an empty database both create the tables", async () => {
+    for (let i = 0; i < 5; i++) {
+      const db = await server.database();
+      const [a, b, c] = [postgresStore(db.pool()), postgresStore(db.pool()), postgresStore(db.pool())];
+      await Promise.all([a.ready, b.ready, c.ready]);
+      await a.createSession(session(`s-cold-${i}`), `h-cold-${i}`);
+      assert.equal((await c.getSession(`s-cold-${i}`))?.id, `s-cold-${i}`);
+    }
+  });
+
+  const db = await server.database();
+  const [a, b] = [postgresStore(db.pool()), postgresStore(db.pool())];
+  await Promise.all([a.ready, b.ready]);
+
+  await check("postgres server: an event key claimed by two instances at once goes to one of them", async () => {
+    for (let i = 0; i < 25; i++) {
+      const claims = await Promise.all([a.claimEventKey!("s-race", `k${i}`, 60_000), b.claimEventKey!("s-race", `k${i}`, 60_000)]);
+      assert.deepEqual(claims.map((c) => c.status).sort(), ["claimed", "running"], `key k${i}`);
+    }
+  });
+
+  await check("postgres server: a turn asked for by two instances at once is held by one", async () => {
+    for (let i = 0; i < 25; i++) {
+      const got = await Promise.all([a.acquireTurn!(`c-race-${i}`, "a", 60_000), b.acquireTurn!(`c-race-${i}`, "b", 60_000)]);
+      assert.equal(got.filter(Boolean).length, 1, `conversation c-race-${i}`);
+    }
+  });
+
+  await check("postgres server: mergeLive, updateSession and updateSessionIf from two pools at once lose nothing", async () => {
+    await a.createSession(session("s-live"), "h-live");
+    const n = 30;
+    const at = new Date().toISOString();
+    const moved = await Promise.all([
+      ...Array.from({ length: n }, (_, i) => a.mergeLive!("s-live", { [`a${i}`]: i }, at)),
+      ...Array.from({ length: n }, (_, i) => b.mergeLive!("s-live", { [`b${i}`]: i }, at)),
+      ...Array.from({ length: n }, (_, i) => [a, b][i % 2].updateSession("s-live", { [`u${i}`]: i } as Partial<UiSession>)),
+      a.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
+      b.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
+    ]);
+    assert.equal(moved.slice(-2).filter(Boolean).length, 1, "one status move wins");
+    const s = (await b.getSession("s-live")) as UiSession & Record<string, unknown>;
+    assert.equal(s.status, "opened");
+    assert.equal(s.live?.revision, 2 * n, "every merge counted");
+    for (let i = 0; i < n; i++) {
+      assert.equal(s.live?.data[`a${i}`], i);
+      assert.equal(s.live?.data[`b${i}`], i);
+      assert.equal(s[`u${i}`], i, `updateSession u${i} kept`);
+    }
+    assert.deepEqual((await a.listSessions!({ status: "opened" })).map((x) => x.id), ["s-live"], "the status column moved with the data");
+  });
+}
+
+// PGlite is one connection: both instances share it. On a server, each instance is its own pg Pool.
+const shared = new PGlite();
+await twoInstances("postgres", () => postgresStore(shared));
+await shared.close();
+if (server) {
+  const db = await server.database();
+  await twoInstances("postgres server", () => postgresStore(db.pool()));
+  await serverRaces(server);
+  await server.close();
+}
 
 await pg.close();
 rmSync(dir, { recursive: true, force: true });

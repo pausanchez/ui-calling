@@ -16,6 +16,7 @@ import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
+import { pgServer, testDatabaseUrl } from "./pg-server";
 
 // The other process of "sqlite: two processes on one file": update one screen's agent fields n times, then exit.
 if (process.argv[2] === "--live-writer") {
@@ -980,6 +981,13 @@ const stores: [string, Fresh][] = [
     return { store: postgresStore(pg), another: () => postgresStore(pg) };
   }],
 ];
+// A real server when TEST_DATABASE_URL is set (CI): each instance is its own pg Pool, so "another instance" is
+// another connection, as on several hosts.
+const server = testDatabaseUrl ? pgServer(testDatabaseUrl) : undefined;
+if (server) stores.push(["postgres server", async () => {
+  const db = await server.database();
+  return { store: postgresStore(db.pool()), another: () => postgresStore(db.pool()) };
+}]);
 for (const [name, fresh] of stores) {
   await scenarios(name, async () => (await fresh()).store);
   await uploadScenarios(name, async () => (await fresh()).store);
@@ -988,6 +996,7 @@ for (const [name, fresh] of stores) {
 await liveRoute();
 await sqliteAcrossProcesses(join(dir, "processes.db"));
 for (const pg of pgs) await pg.close();
+await server?.close();
 
 // The steps template: a draft saved by an older version of the screen, or naming an option that's gone.
 const { __const__Impl } = await import("../packages/cli/templates/steps/__name__.server");
