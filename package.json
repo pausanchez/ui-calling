@@ -13,7 +13,7 @@
     "dev": "npm run dev -w @ui-calling/demo",
     "dev:whatsapp": "npm run dev:whatsapp -w @ui-calling/demo",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.hono5.json && node scripts/typecheck-strict.mjs tsconfig.strict.json",
-    "test": "npm run typecheck && node scripts/test-cli.mjs && tsx -C ui-calling-source scripts/test-adapters.ts && tsx -C ui-calling-source scripts/test-store.ts && tsx -C ui-calling-source scripts/test-api.ts && tsx -C ui-calling-source scripts/test-runtime.ts && tsx -C ui-calling-source scripts/test-guarantees.ts && tsx -C ui-calling-source scripts/test-otel.ts && tsx -C ui-calling-source scripts/test-twilio.ts && tsx -C ui-calling-source scripts/test-parts.ts && npm run smoke -w @ui-calling/demo",
+    "test": "npm run typecheck && node scripts/test-cli.mjs && tsx -C ui-calling-source scripts/test-adapters.ts && tsx -C ui-calling-source scripts/test-store.ts && tsx -C ui-calling-source scripts/test-api.ts && tsx -C ui-calling-source scripts/test-runtime.ts && tsx -C ui-calling-source scripts/test-guarantees.ts && tsx -C ui-calling-source scripts/test-otel.ts && tsx -C ui-calling-source scripts/test-twilio.ts && tsx -C ui-calling-source scripts/test-parts.ts && tsx -C ui-calling-source scripts/test-react.tsx && npm run smoke -w @ui-calling/demo",
     "build": "npm run build --workspace=packages --if-present",
     "docs": "node scripts/build-docs.mjs",
     "test:e2e": "playwright test"
@@ -29,6 +29,7 @@
     "@types/ws": "^8.18.2",
     "concurrently": "^9.2.0",
     "express": "^5.3.0",
+    "happy-dom": "^21.0.4",
     "hono5": "npm:hono@^5.0.0",
     "marked": "^15.0.12",
     "pg": "^8.23.1",

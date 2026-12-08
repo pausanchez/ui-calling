@@ -1,0 +1,397 @@
+// SurfaceProvider's live poll in a DOM (happy-dom), with a mocked fetch and a fake clock: what the screen promises
+// while the agent changes it (UIC-3), checked without a browser. Each case renders a fresh provider.
+import assert from "node:assert/strict";
+import { Window } from "happy-dom";
+import { act, type RefObject } from "react";
+import { z } from "zod";
+import { defineSurface, event } from "@ui-calling/core";
+import { SurfaceProvider, useSurface } from "@ui-calling/react";
+
+// --- A DOM, set up before react-dom loads (it checks for one on import) ---
+const win = new Window({ url: "https://screens.example.com/s/tok" });
+const g = globalThis as Record<string, unknown>;
+g.window = win;
+g.document = win.document;
+g.IS_REACT_ACT_ENVIRONMENT = true;
+let visibility: "visible" | "hidden" = "visible";
+Object.defineProperty(win.document, "visibilityState", { get: () => visibility, configurable: true });
+Object.defineProperty(navigator, "sendBeacon", { value: () => true, configurable: true });
+const { createRoot } = await import("react-dom/client");
+
+// --- A fake clock: the provider's waits run only when a case moves time on ---
+let now = 1_000_000;
+let timers: { id: number; at: number; fn: () => void }[] = [];
+let nextId = 1;
+g.setTimeout = (fn: () => void, ms = 0) => {
+  const id = nextId++;
+  timers.push({ id, at: now + ms, fn });
+  return id;
+};
+g.clearTimeout = (id: number | undefined) => void (timers = timers.filter((t) => t.id !== id));
+Date.now = () => now;
+
+/** Let promises, fetch answers and React renders settle (real macrotasks: the fake clock doesn't move). */
+async function settle() {
+  await act(async () => {
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  });
+}
+/** Move the clock on by `ms`, running every wait that falls due on the way. */
+async function tick(ms: number) {
+  const end = now + ms;
+  for (;;) {
+    const due = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+    if (!due) break;
+    now = due.at;
+    timers = timers.filter((t) => t !== due);
+    await act(async () => due.fn());
+    await settle();
+  }
+  now = end;
+  await settle();
+}
+
+// --- A server: the first load and actions answer at once; each live request waits for the case to answer it ---
+type Live = {
+  url: URL;
+  signal: AbortSignal;
+  answer: (status: number, body: unknown) => Promise<void>;
+  /** The connection drops (a proxy cutting it, a phone losing signal): fetch rejects. */
+  cut: () => Promise<void>;
+};
+let session: Record<string, unknown>;
+let reloads: unknown[] = [];
+let lives: Live[] = [];
+let calls: string[] = [];
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+g.fetch = (input: string, init: RequestInit = {}) => {
+  const url = new URL(input, "https://screens.example.com");
+  calls.push(`${init.method ?? "GET"} ${url.pathname}`);
+  if (url.pathname.endsWith("/events")) return Promise.resolve(json(200, {}));
+  if (url.pathname.endsWith("/live")) {
+    return new Promise<Response>((resolve, reject) => {
+      const signal = init.signal!;
+      const live: Live = {
+        url,
+        signal,
+        answer: async (status, body) => {
+          lives = lives.filter((l) => l !== live);
+          resolve(json(status, body));
+          await settle();
+        },
+        cut: async () => {
+          lives = lives.filter((l) => l !== live);
+          reject(new TypeError("fetch failed"));
+          await settle();
+        },
+      };
+      signal.addEventListener("abort", () => {
+        lives = lives.filter((l) => l !== live);
+        reject(new DOMException("aborted", "AbortError"));
+      });
+      lives.push(live);
+    });
+  }
+  // The first load, then each reload.
+  const body = calls.filter((c) => c === `GET ${url.pathname}`).length === 1 ? session : reloads.shift();
+  assert.ok(body, `unexpected request ${url}`);
+  return Promise.resolve(json(200, body));
+};
+
+const board = defineSurface({
+  name: "board",
+  description: "A screen the agent changes while it's open.",
+  input: z.object({}),
+  data: z.object({ note: z.string().optional(), extra: z.number().optional() }),
+  events: { touched: event(z.object({}), { describe: () => "Touched" }) },
+  live: ["note"],
+});
+type Screen = ReturnType<typeof useSurface<typeof board>>;
+
+function Probe({ into }: { into: RefObject<Screen | null> }) {
+  into.current = useSurface(board);
+  return null;
+}
+
+const warnings: string[] = [];
+console.warn = (...args: unknown[]) => void warnings.push(args.join(" "));
+
+/** Render a provider on a live screen at `revision`, and return what it shows and its one live request. */
+async function open(data: Record<string, unknown> = { note: "a" }, revision = 1) {
+  now = 1_000_000;
+  timers = [];
+  lives = [];
+  calls = [];
+  reloads = [];
+  warnings.length = 0;
+  visibility = "visible";
+  session = { surface: "board", locale: "en", data, live: { revision, data: { note: data.note } } };
+  const screen: RefObject<Screen | null> = { current: null };
+  const host = win.document.createElement("div");
+  const root = createRoot(host as unknown as HTMLElement);
+  await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Probe into={screen} /></SurfaceProvider>));
+  await settle();
+  assert.equal(screen.current?.status, "ready");
+  const close = async () => {
+    await act(async () => root.unmount());
+    await settle();
+  };
+  return { screen, close };
+}
+/** The one live request in flight (fails when there's none, or more than one). */
+function pending(): Live {
+  assert.equal(lives.length, 1, `expected one live request in flight, got ${lives.length}`);
+  return lives[0]!;
+}
+const wait = (l: Live) => l.url.searchParams.get("wait");
+
+async function check(name: string, run: () => Promise<void>) {
+  try {
+    await run();
+    console.log(`ok         ${name}`);
+  } catch (err) {
+    console.error(`FAIL       ${name}`);
+    throw err;
+  }
+}
+
+// --- Revisions ---
+await check("live: the agent's change reaches the screen, and the next wait asks after it", async () => {
+  const { screen, close } = await open({ note: "a", extra: 1 });
+  const first = pending();
+  assert.equal(first.url.pathname, "/api/ui/sessions/tok/live");
+  assert.equal(first.url.searchParams.get("after"), "1");
+  assert.equal(wait(first), null, "the server's own wait until a host is seen cutting");
+  await tick(4000);
+  await first.answer(200, { revision: 2, data: { note: "b" } });
+  assert.deepEqual(screen.current?.data, { note: "b", extra: 1 }, "the agent's field over the screen's own data");
+  assert.equal(pending().url.searchParams.get("after"), "2");
+  await close();
+});
+
+await check("live: an older revision never rolls the screen back, from an action's answer or a poll", async () => {
+  const { screen, close } = await open();
+  await pending().answer(200, { revision: 3, data: { note: "c" } });
+  // An action answered with what the agent had set at revision 2: its data loses to the poll's newer field.
+  const send = g.fetch as typeof fetch;
+  g.fetch = (input: string, init?: RequestInit) =>
+    String(input).endsWith("/events") && init?.method === "POST" ? Promise.resolve(json(200, { data: { note: "b", extra: 7 }, live: { revision: 2, data: { note: "b" } } })) : send(input, init);
+  await act(async () => void (await screen.current!.emit("touched", {})));
+  g.fetch = send;
+  assert.deepEqual(screen.current?.data, { note: "c", extra: 7 });
+  // A reload answered with the agent's fields at revision 2: the screen's own data is fresh, the agent's field stays at 3.
+  reloads.push({ surface: "board", locale: "en", data: { note: "b", extra: 9 }, live: { revision: 2, data: { note: "b" } } });
+  await act(async () => void (await screen.current!.reload()));
+  assert.deepEqual(screen.current?.data, { note: "c", extra: 9 }, "the reload's revision 2 is older than the poll's 3");
+  assert.equal(pending().url.searchParams.get("after"), "3");
+  // An action answered at a newer revision than the poll has seen wins, and the next poll asks after it.
+  g.fetch = (input: string, init?: RequestInit) =>
+    String(input).endsWith("/events") && init?.method === "POST" ? Promise.resolve(json(200, { data: { extra: 8 }, live: { revision: 5, data: { note: "e" } } })) : send(input, init);
+  await act(async () => void (await screen.current!.emit("touched", {})));
+  g.fetch = send;
+  assert.deepEqual(screen.current?.data, { extra: 8, note: "e" });
+  await pending().answer(200, { revision: 4, data: { note: "d" } });
+  assert.deepEqual(screen.current?.data, { extra: 8, note: "e" }, "the poll's revision 4 is older than the action's 5");
+  await close();
+});
+
+await check("live: a released field reloads the screen, and a lower revision (restored store) is taken", async () => {
+  const { screen, close } = await open({ note: "a", extra: 1 });
+  reloads.push({ surface: "board", locale: "en", data: { note: "from resolve", extra: 2 }, live: { revision: 2, data: {} } });
+  await pending().answer(200, { revision: 2, data: {} });
+  assert.equal(calls.filter((c) => c === "GET /api/ui/sessions/tok").length, 2, "reloaded: only the server knows what resolve says");
+  assert.deepEqual(screen.current?.data, { note: "from resolve", extra: 2 });
+  // The store went back to revision 0 and the agent set a field again: the screen takes it.
+  const next = pending();
+  assert.equal(next.url.searchParams.get("after"), "2");
+  await next.answer(200, { revision: 1, data: { note: "after restore" } });
+  assert.equal(screen.current?.data?.note, "after restore");
+  assert.equal(pending().url.searchParams.get("after"), "1");
+  await close();
+});
+
+// --- Backoff ---
+await check("backoff: 2 s, 4 s, 8 s after errors; `online` ends the pause and starts over", async () => {
+  const { close } = await open();
+  for (const pause of [2000, 4000, 8000]) {
+    await pending().answer(500, { error: "internal" });
+    assert.equal(lives.length, 0);
+    await tick(pause - 1);
+    assert.equal(lives.length, 0, `still waiting before ${pause} ms`);
+    await tick(1);
+  }
+  await pending().cut();
+  await tick(5000);
+  assert.equal(lives.length, 0, "16 s pause after a fourth failure");
+  await act(async () => void win.dispatchEvent(new win.Event("online")));
+  await settle();
+  // Back online: asks at once, and the count starts over.
+  await pending().answer(503, {});
+  await tick(2000);
+  pending();
+  await close();
+});
+
+await check("backoff: the tab coming back ends the pause too; the wait caps at 30 s", async () => {
+  const { close } = await open();
+  for (const pause of [2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+    await pending().answer(502, {});
+    await tick(pause - 1);
+    assert.equal(lives.length, 0);
+    await tick(1);
+  }
+  await pending().answer(500, {});
+  visibility = "hidden";
+  await act(async () => void win.document.dispatchEvent(new win.Event("visibilitychange")));
+  visibility = "visible";
+  await act(async () => void win.document.dispatchEvent(new win.Event("visibilitychange")));
+  await settle();
+  // Back: asks at once, and the count starts over: the next failure waits 2 s, not 30.
+  await pending().answer(500, {});
+  await tick(1999);
+  assert.equal(lives.length, 0);
+  await tick(1);
+  pending();
+  await close();
+});
+
+// --- Host cuts ---
+await check("host cuts: a gateway timeout after a long hold shortens the wait, with one warning", async () => {
+  const { close } = await open();
+  await tick(10_000);
+  await pending().answer(504, {});
+  assert.equal(wait(pending()), "6000", "60% of how long the host let it run");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /cut after 10 s: asking for 6 s waits.*liveWaitMs/);
+  // Cut again, sooner: shorter still, no second warning.
+  await tick(8000);
+  await pending().answer(504, {});
+  assert.equal(wait(pending()), "4800");
+  assert.equal(warnings.length, 1);
+  await close();
+});
+
+await check("host cuts: a 5xx under 5 s, or a single network cut, is a restart: back off, keep the wait", async () => {
+  const { close } = await open();
+  await tick(4999);
+  await pending().answer(503, {});
+  await tick(2000);
+  assert.equal(wait(pending()), null);
+  await tick(20_000);
+  await pending().cut();
+  await tick(4000);
+  assert.equal(wait(pending()), null, "one cut at 20 s");
+  // A second cut, at a very different length: still not a host limit.
+  await tick(40_000);
+  await pending().cut();
+  await tick(8000);
+  assert.equal(wait(pending()), null);
+  assert.equal(warnings.length, 0);
+  await close();
+});
+
+await check("host cuts: two network cuts at about the same length are a host limit", async () => {
+  const { close } = await open();
+  await tick(30_000);
+  await pending().cut();
+  await tick(2000);
+  await tick(31_000);
+  await pending().cut();
+  assert.equal(wait(pending()), "18600", "asks again at once, 60% of the second cut");
+  assert.equal(warnings.length, 1);
+  await close();
+});
+
+await check("host cuts: after 3 full holds the wait doubles back, up to 90% of the cut, then the server's own", async () => {
+  const { close } = await open();
+  await tick(10_000);
+  await pending().answer(504, {});
+  let revision = 1;
+  const hold = async (ms: number, change = false) => {
+    const l = pending();
+    await tick(ms);
+    await l.answer(200, change ? { revision: ++revision, data: { note: `n${revision}` } } : {});
+  };
+  // Two full holds aren't enough, and an answer with a change after the whole wait doesn't count as a third.
+  await hold(6000);
+  await hold(6000);
+  await hold(6000, true);
+  assert.equal(wait(pending()), "6000");
+  await hold(6000);
+  assert.equal(wait(pending()), "9000", "doubled, under 90% of the 10 s cut");
+  for (let i = 0; i < 3; i++) await hold(9000);
+  assert.equal(wait(pending()), "9000", "never past the ceiling");
+  await close();
+
+  // A host that cut at 30 s: the wait grows back past 25 s, so the param goes and the server's own wait applies.
+  const again = await open();
+  await tick(30_000);
+  await pending().answer(502, {});
+  assert.equal(wait(pending()), "18000");
+  for (let i = 0; i < 3; i++) await hold(18_000);
+  assert.equal(wait(pending()), null);
+  assert.equal(warnings.length, 1);
+  await again.close();
+});
+
+await check("host cuts: a short answer with no change (a server that doesn't hold) is asked again after 3 s", async () => {
+  const { close } = await open();
+  await tick(200);
+  await pending().answer(200, {});
+  await tick(2999);
+  assert.equal(lives.length, 0);
+  await tick(1);
+  pending();
+  await close();
+});
+
+// --- Visibility ---
+await check("visibility: a hidden tab drops the request; back, it asks again at once", async () => {
+  const { screen, close } = await open();
+  const first = pending();
+  visibility = "hidden";
+  await act(async () => void win.document.dispatchEvent(new win.Event("visibilitychange")));
+  await settle();
+  assert.ok(first.signal.aborted, "the held request is dropped");
+  assert.equal(lives.length, 0);
+  await tick(120_000);
+  assert.equal(lives.length, 0, "nothing while hidden");
+  visibility = "visible";
+  await act(async () => void win.document.dispatchEvent(new win.Event("visibilitychange")));
+  await settle();
+  const back = pending();
+  assert.equal(back.url.searchParams.get("after"), "1", "catches up on every change made meanwhile");
+  await back.answer(200, { revision: 4, data: { note: "while away" } });
+  assert.equal(screen.current?.data?.note, "while away");
+  await close();
+});
+
+await check("visibility: unmounting stops the loop", async () => {
+  const { close } = await open();
+  const first = pending();
+  await close();
+  assert.ok(first.signal.aborted);
+  await tick(60_000);
+  assert.equal(lives.length, 0);
+});
+
+// --- Final answers ---
+for (const [error, status, shows] of [
+  ["completed", 409, "completed"],
+  ["expired", 410, "expired"],
+  ["not_found", 404, "ready"],
+  ["other_device", 403, "ready"],
+  ["verification_required", 401, "ready"],
+] as const) {
+  await check(`final: \`${error}\` stops the loop${shows === "ready" ? "" : ` and shows "${shows}"`}`, async () => {
+    const { screen, close } = await open();
+    await tick(1000);
+    await pending().answer(status, { error });
+    await tick(120_000);
+    assert.equal(lives.length, 0, "no more requests");
+    assert.equal(screen.current?.status, shows);
+    await close();
+  });
+}
+
+await win.happyDOM.close();
