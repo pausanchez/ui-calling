@@ -1090,6 +1090,70 @@ await check("interrupt right after a reply played out: the next reply, not start
   }
 });
 
+await check("interrupt: a message a report reached keeps what was heard, though its text doesn't line up (PR #57 review)", async () => {
+  // An earlier line with no final punctuation, glued on with no space; or Twilio's text differs from ours.
+  for (const [text, report, utterance] of [
+    ["Llega en un minuto. ", "Llega en", "Te lo mandoLlega en"],
+    ["Son 10 euros al mes. ", "Son 10", "Son diez euros"],
+  ] as const) {
+    const c = fakeCall();
+    const cut: string[] = [];
+    let played = 0;
+    void c.relay.say(text, { onInterrupt: (h) => cut.push(h), onPlay: () => played++ });
+    c.speaking("agent", true);
+    c.played(report);
+    assert.equal(played, 1);
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 1500 });
+    assert.deepEqual(cut, [heardText(utterance)], `${utterance}: the comment's hook, with what was heard`);
+    const sent = c.tokens().length;
+    c.speaking("client", true);
+    c.speaking("client", false);
+    await tick();
+    assert.equal(c.tokens().length, sent, `${utterance}: heard in part, so not said again`);
+    // A reply in the same spot keeps it too.
+    const d = fakeCall();
+    const r = d.relay.reply();
+    r.write(text);
+    r.end();
+    d.speaking("agent", true);
+    d.played(report);
+    d.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 1500 });
+    assert.deepEqual(d.interrupts.map((i) => [i.heard, i.reply]), [[heardText(utterance), r]], utterance);
+  }
+});
+
+await check("interrupt: a reply that repeats the end of the one before, with no report, isn't heard twice", () => {
+  const c = fakeCall();
+  const r1 = c.relay.reply();
+  r1.write("Hola. Te llamo luego. ");
+  r1.end();
+  const r2 = c.relay.reply();
+  r2.write("Te llamo luego. ");
+  r2.end();
+  c.next(2); // on, "Hola." reported
+  c.stall(); // " Te llamo luego." plays, but its report is late
+  c.next();
+  assert.ok(c.tokens().filter((t) => t === "Te llamo luego.").length === 2, "both at Twilio");
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Hola.Te llamo luego.", durationUntilInterruptMs: 2000 });
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["", r2]]);
+  assert.equal(r1.heard, undefined, "the first reply was heard whole");
+});
+
+await check("interrupt: \"heard to its end\" starts at a word (\"Vale.\" isn't the end of \"equivale\")", () => {
+  const c = fakeCall();
+  const r1 = c.relay.reply();
+  r1.write("Vale. ");
+  r1.end();
+  const r2 = c.relay.reply();
+  r2.write("Te llamo luego. ");
+  r2.end();
+  c.stall(); // no reports
+  c.next(); // on
+  // Only "vale" of it is ours, and not at a word start: not "Vale. heard whole, cut before the next".
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Eso equivale", durationUntilInterruptMs: 1500 });
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["Eso equivale —", r1], ["", r2]]);
+});
+
 await check("interrupt into a comment: its onInterrupt gets what was heard; replies that won't play get onInterrupt with \"\"", () => {
   for (const joinOpener of [false, true]) {
     const c = fakeCall({ joinOpener });

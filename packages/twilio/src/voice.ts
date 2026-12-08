@@ -275,7 +275,8 @@ export type ConversationRelayBaseOptions = {
    * drop their text from your history, keeping any `tool_use` blocks. A reply heard whole before the cut gets no
    * call. When they cut into a `say()`, `reply` is `undefined` (or the reply being written when nothing of ours was
    * playing), and that comment's own `onInterrupt` (`SayOptions`) gets what they heard of it. In order: this for the reply cut into, the comment's
-   * hook, then this with `""` for each reply that won't play.
+   * hook, then this with `""` for each reply that won't play. Cut before a `say()`'s audio started (a reply heard
+   * whole just before it, say), it's `("", undefined)`: nothing to correct, and the comment goes again.
    */
   onInterrupt?: (heard: string, reply: RelayReply | undefined) => void;
   /**
@@ -954,10 +955,11 @@ function lettersOf(s: string) {
  * Which message an interrupt cut into, and what the caller heard of it: the newest one whose text holds the end
  * of `utterance` (Twilio's `utteranceUntilInterrupt`, maybe cut mid-word). If it also holds the end of an older
  * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
- * `none`: nothing of it is in the utterance (`heard` is ""). The utterance ends where an earlier message ends, one
- * whose late reports kept it listed or one already gone: its audio hadn't started, whatever we guessed.
+ * `none`: nothing of it was heard (`heard` is ""), only ever for a message no `tokensPlayed` has reached: the
+ * utterance ends where an earlier message ends (one whose late reports kept it listed, or one already gone), so its
+ * audio hadn't started, though we took it to follow without a gap.
  */
-function cutInto<M extends { text: string }>(
+function cutInto<M extends { text: string; reportAt?: number }>(
   msgs: M[],
   utterance: string,
 ): { msg: M; heard?: string; matched: boolean; none?: boolean } | undefined {
@@ -970,17 +972,26 @@ function cutInto<M extends { text: string }>(
     const own = lettersOf(m.text).text;
     let from = 0;
     while (from < u.text.length && !(own.startsWith(u.text.slice(from)) && wordStart(from))) from++;
-    if (u.text.length && from >= u.text.length) return { msg: m, heard: "", matched, none: true };
-    return { msg: m, heard: from > 0 ? text.slice(u.at[from]) : undefined, matched };
+    return { msg: m, heard: from > 0 && from < u.text.length ? text.slice(u.at[from]) : undefined, matched };
   };
-  // Heard to its very end, with the next one already at Twilio (its reports late): the cut came before the next.
-  const whole = (k: number) => {
+  const unreported = (m: M | undefined) => m && m.reportAt === undefined;
+  const nothingOf = (m: M) => ({ msg: m, heard: "", matched: true, none: true });
+  // The utterance ends with all of msgs[k], at a word start ("Vale." isn't the end of "…equivale").
+  const endsIn = (k: number) => {
     const own = lettersOf(msgs[k]!.text).text;
-    return own && u.text.endsWith(own) && msgs[k + 1] ? { msg: msgs[k + 1]!, heard: "", matched: true, none: true } : of(msgs[k]!);
+    return !!own && u.text.endsWith(own) && wordStart(u.text.length - own.length);
   };
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {
     const tail = u.text.slice(-len);
-    for (let k = msgs.length - 1; k >= 0; k--) if (lettersOf(msgs[k]!.text).text.includes(tail)) return whole(k);
+    for (let k = msgs.length - 1; k >= 0; k--) {
+      if (!lettersOf(msgs[k]!.text).text.includes(tail)) continue;
+      // Heard to its very end, with the next one at Twilio and not reported: the cut came before the next.
+      if (unreported(msgs[k + 1]) && endsIn(k)) return nothingOf(msgs[k + 1]!);
+      // The same when the next repeats its end ("Hola. Te llamo luego." then "Te llamo luego."): text alone can't
+      // tell, and the one with no report is taken as not heard, so the history doesn't say it twice.
+      if (k > 0 && unreported(msgs[k]) && endsIn(k - 1)) return nothingOf(msgs[k]!);
+      return of(msgs[k]!);
+    }
   }
   // Too little of the last message to tell ("…Tres.La"): the end of one message, then the start of the next.
   for (let k = msgs.length - 1; k > 0; k--) {
@@ -990,9 +1001,14 @@ function cutInto<M extends { text: string }>(
       if (before && u.text.endsWith(own.slice(0, n)) && u.text.slice(0, -n).endsWith(before)) return of(msgs[k]!);
     }
   }
-  // Nothing matched: the oldest, maybe not started. With an utterance that doesn't reach it (a reply that played out
-  // and left the list before it), nothing of it was heard.
-  return msgs[0] && of(msgs[0], false);
+  // Nothing matched (an empty utterance, or audio we can't follow): the oldest, maybe not started. If no report has
+  // reached it and the utterance doesn't reach it either (a reply that played out and left the list before it),
+  // nothing of it was heard.
+  if (!msgs[0]) return undefined;
+  const oldest = of(msgs[0], false);
+  return u.text && oldest.heard === undefined && unreported(msgs[0]) && !lettersOf(msgs[0].text).text.startsWith(u.text)
+    ? { ...nothingOf(msgs[0]), matched: false }
+    : oldest;
 }
 
 /**
