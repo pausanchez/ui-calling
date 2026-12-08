@@ -209,7 +209,7 @@ function findOpener(sentence: string) {
 export type OpenerInfo = {
   /** The opener, as the model wrote it: "Vale". */
   opener: string;
-  /** Words from after the opener to the next , ; : . ! ? or …: what Twilio has to make before the first audio, joined. */
+  /** Words from after the opener to the next , ; : . ! ? or …: what Twilio makes before the first audio, joined. */
   clauseWords: number;
   joined: boolean;
   /** Why not: `joinOpener` is off, or the clause has more than its `maxWords`. */
