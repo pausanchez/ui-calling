@@ -272,9 +272,9 @@ export type ConversationRelayBaseOptions = {
    * The caller cut the agent off. `heard` is `heardText(…)`, also on the stopped reply. Keep `heard` in your history
    * in place of the reply's text: it may come after your turn already saved it. Called once for the reply they cut
    * into, then once with `""` for each other reply that won't play now (queued behind it, or still being written):
-   * drop those from your history. A reply heard whole before the cut gets no call. When they cut into a `say()`,
-   * `reply` is `undefined` (or the reply being written when nothing of ours was playing), and that comment's own
-   * `onInterrupt` (`SayOptions`) gets what they heard of it. In order: this for the reply cut into, the comment's
+   * drop their text from your history, keeping any `tool_use` blocks. A reply heard whole before the cut gets no
+   * call. When they cut into a `say()`, `reply` is `undefined` (or the reply being written when nothing of ours was
+   * playing), and that comment's own `onInterrupt` (`SayOptions`) gets what they heard of it. In order: this for the reply cut into, the comment's
    * hook, then this with `""` for each reply that won't play.
    */
   onInterrupt?: (heard: string, reply: RelayReply | undefined) => void;
@@ -1064,7 +1064,8 @@ export type SpeakScreenEventsOptions = {
   /**
    * The caller cut into a comment once its audio had started: `heard` is what they heard of it (`heardText`, `""`
    * for none), and `turn` the same object your `turn` got. Put `heard` in place of the text that turn saved to your
-   * history (drop the entry when it's `""`), as the relay's `onInterrupt` does for replies: it may come after
+   * history; on `""`, drop the text but keep any `tool_use` blocks (their `tool_result`s need them), and drop the
+   * entry only if nothing is left. As the relay's `onInterrupt` does for replies: it may come after
    * `onSpoken`. A comment cut before its audio started (`SayOptions.onInterrupt`) goes again whole once the caller is
    * done, with no call.
    */
