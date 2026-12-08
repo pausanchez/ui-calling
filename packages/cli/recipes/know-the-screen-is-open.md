@@ -48,7 +48,7 @@ Count the opens that ended silent with `ui.onSilentWake`: they're expected here,
 
 ## On a phone call
 
-`speakScreenEvents` (`@ui-calling/twilio/voice`) runs the same woken turn when `createUiCalling`'s `wakeOnOpen` is on, or for one call only with `speakScreenEvents(ui, relay, { wakeOnOpen: true, ... })`. There the prompt asks for one short spoken line that only acknowledges the open instead of silence, and the line waits for the end of the agent's reply instead of cutting it off. If the caller speaks before it plays, it's dropped rather than said after their answer. See the recipe `voice-agent` (`npx ui-calling guide voice-agent`).
+`speakScreenEvents` (`@ui-calling/twilio/voice`) runs the same woken turn when `createUiCalling`'s `wakeOnOpen` is on, or for one call only with `speakScreenEvents(ui, relay, { wakeOnOpen: true, ... })`. There the prompt asks for one short spoken line that only acknowledges the open instead of silence, and the line never cuts the agent's reply off: it's said only into silence. If the agent is still speaking when it's ready (its reply may end in a question), or the caller is speaking or answering, it's dropped rather than said in the caller's time to answer (`dropOpenLineIfBusy`, on by default), and so it is if the caller speaks before it plays. Your `onInterrupt` gets `""` for a dropped line. See the recipe `voice-agent` (`npx ui-calling guide voice-agent`).
 
 ## Watch out
 
@@ -62,4 +62,4 @@ Not in the package; for reading if you have the repo.
 
 - Setting: `wakeOnOpen` in [`ui.ts`](../../../apps/demo/server/ui.ts) (`WAKE_ON_OPEN=0` turns it off)
 - The woken turn: `handleUiEvent` in [`agent.ts`](../../../apps/demo/server/agent.ts); with it off, `opened` waits in `c.pending` and goes before the user's next message (`handleUserMessage`)
-- Proof: "opening the link wakes the agent once, which stays silent" in [`smoke.ts`](../../../apps/demo/server/smoke.ts); "core: wakeOnOpen wakes on a link's first opened only" in [`test-adapters.ts`](../../../scripts/test-adapters.ts); "createUiCalling's wakeOnOpen wakes the call too" in [`test-twilio.ts`](../../../scripts/test-twilio.ts)
+- Proof: "opening the link wakes the agent once, which stays silent" in [`smoke.ts`](../../../apps/demo/server/smoke.ts); "core: wakeOnOpen wakes on a link's first opened only" in [`test-adapters.ts`](../../../scripts/test-adapters.ts); "createUiCalling's wakeOnOpen wakes the call too" and "by default the open's line is dropped while the agent asks a question" in [`test-twilio.ts`](../../../scripts/test-twilio.ts)
