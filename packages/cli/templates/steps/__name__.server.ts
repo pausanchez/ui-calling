@@ -15,7 +15,7 @@ const draftKey = (subject: string, id: string) => `__surface__:${subject}:${id}`
  * Load the record, start the draft, and apply what the agent already knows until the user saves their own choice.
  * `resolve` passes the link's session: a draft sent through another link is done, so this link starts a new one.
  */
-async function load(id: string, subject: string, opts: { prefill?: string; session?: string } = {}): Promise<Data> {
+async function load(id: string, subject: string, opts: { prefill?: string | undefined; session?: string } = {}): Promise<Data> {
   // TODO: load from your data source, and only what `subject` (the user the link was sent to) may see.
   const options = [
     { id: "a", label: "Option A" },

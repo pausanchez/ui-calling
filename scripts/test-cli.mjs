@@ -2,7 +2,8 @@
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -345,6 +346,72 @@ try {
   run(member, "new", "receipt-photo", "--server-dir", "server");
   assert.match(read("workspace/apps/web", "server/receipt-photo.server.ts"), /from "\.\.\/[^"]*receipt-photo\.surface";/);
   console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext, workspace member");
+  // tsconfig `extends`, read as tsc reads it (UIC-23). Two entries sharing a base: tsc resolves each entry with its
+  // bases, then lays them over each other in order, so the shared base reached through the last entry overrides the
+  // first entry (here: bundler, though the first entry says nodenext). tsc --showConfig is the reference.
+  const shared = project("extends-shared-base", { type: "module" }, [], {
+    "tsconfig.json": JSON.stringify({ extends: ["./a.json", "./b.json"], files: [] }),
+    "base.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler" } }),
+    "a.json": JSON.stringify({ extends: "./base.json", compilerOptions: { module: "nodenext", moduleResolution: "nodenext" } }),
+    "b.json": JSON.stringify({ extends: "./base.json", compilerOptions: { strict: true } }),
+  });
+  const shown = JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: shared }).toString());
+  assert.equal(shown.compilerOptions.moduleResolution, "bundler", "tsc's own reading of the fixture");
+  run(shared, "init", "--framework", "other");
+  assert.match(read("extends-shared-base", "server/ui.ts"), /from "\.\/store";/, "bundler: no extension, as tsc resolves it");
+  // Swapped, the first entry's own settings come last and win: nodenext, so .js.
+  writeFileSync(join(shared, "tsconfig.json"), JSON.stringify({ extends: ["./b.json", "./a.json"], files: [] }));
+  assert.equal(JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: shared }).toString()).compilerOptions.moduleResolution, "nodenext");
+  run(shared, "init", "--framework", "other", "--force");
+  assert.match(read("extends-shared-base", "server/ui.ts"), /from "\.\/store\.js";/);
+  // An `extends` package that isn't installed adds nothing and doesn't throw: the file's own options still count.
+  const missingBase = project("extends-missing-package", { type: "module" }, [], {
+    "tsconfig.json": JSON.stringify({ extends: ["@tsconfig/not-installed", "./missing.json"], compilerOptions: { module: "nodenext", moduleResolution: "nodenext" } }),
+  });
+  run(missingBase, "init", "--framework", "other");
+  assert.match(read("extends-missing-package", "server/ui.ts"), /from "\.\/store\.js";/);
+  // tsc --init writes `"types": []`: init says to add "node" (process.env in the server code), and installs its types.
+  const initTs = project("init-tsc-init", { type: "module" }, [], {
+    "tsconfig.json": '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [],\n    "exactOptionalPropertyTypes": true\n  }\n}\n',
+  });
+  const initTsOut = run(initTs, "init", "--framework", "other");
+  assert.match(initTsOut, /"types": \[\] without "node"/);
+  // Here the repo's node_modules provides the types, as a workspace root would: nothing to install.
+  assert.doesNotMatch(initTsOut, /-D @types\//);
+  assert.match(initTsOut, /in your global CSS[^\n]*if your app has none yet/);
+  assert.match(initTsOut, /tsc passes without them/);
+  // Outside any node_modules (`npm init -y`, `tsc --init`): Node's and React's types, as dev dependencies on their own
+  // line. npm installs react as a peer of @ui-calling/react, but never @types/react.
+  const outside = mkdtempSync(join(tmpdir(), "ui-calling-cli-"));
+  try {
+    writeFileSync(join(outside, "package.json"), JSON.stringify({ type: "module", dependencies: { react: "19" } }));
+    writeFileSync(join(outside, "tsconfig.json"), '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [],\n    "jsx": "react-jsx"\n  }\n}\n');
+    assert.match(run(outside, "init", "--framework", "other"), /npm install -D @types\/node @types\/react @types\/react-dom\n/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+  assert.doesNotMatch(initTsOut, /"type": "module" in package\.json/);
+  // `npm init -y` writes "type": "commonjs" (and no "type" reads the same): under a Node-resolving tsconfig, tsc reads
+  // the generated files as CommonJS and refuses their imports. init says to set "type": "module", first.
+  for (const [name, pkg] of [["init-tsc-init-commonjs", { type: "commonjs" }], ["init-tsc-init-no-type", {}]]) {
+    const dir = project(name, pkg, [], { "tsconfig.json": '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [\n      "node"\n    ]\n  }\n}\n' });
+    const out = run(dir, "init", "--framework", "other");
+    assert.match(out, /\d\. Set "type": "module" in package\.json[^]*\d\. Imports end in \.js/, `${name}: says so, before the import notes`);
+    if (pkg.type) assert.match(out, /\(it says "commonjs"\)/);
+    assert.doesNotMatch(out, /without "node"/);
+    assert.equal(JSON.parse(read(name, "package.json")).type, pkg.type, "package.json is the user's to change");
+  }
+  // A bundler tsconfig doesn't care about "type".
+  assert.doesNotMatch(run(project("init-bundler-commonjs", { type: "commonjs" }, [], { "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types: ["a", "b"] } }) }), "init", "--framework", "other"), /"type": "module"/);
+  // An `extends` package hoisted to the workspace root, as npm installs it: found up the folders, as tsc finds it.
+  project("hoisted", { workspaces: ["apps/*"] }, ["node_modules/@tsconfig/node16"], {
+    "node_modules/@tsconfig/node16/tsconfig.json": JSON.stringify({ compilerOptions: { module: "node16", moduleResolution: "node16" } }),
+  });
+  const hoisted = project("hoisted/apps/api", { type: "module" }, [], { "tsconfig.json": JSON.stringify({ extends: "@tsconfig/node16/tsconfig.json", files: [] }) });
+  assert.equal(JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: hoisted }).toString()).compilerOptions.moduleResolution, "node16");
+  run(hoisted, "init", "--framework", "other");
+  assert.match(read("hoisted/apps/api", "server/ui.ts"), /from "\.\/store\.js";/);
+  console.log("generated  extends-shared-base (both orders, as tsc --showConfig), extends-missing-package, hoisted extends, init-tsc-init (module, commonjs, no type), init-bundler-commonjs");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
@@ -391,6 +458,8 @@ try {
   // .ts imports typecheck only with allowImportingTsExtensions, as in those projects.
   writeFileSync(join(tmp, "tsconfig.node-esm.json"), JSON.stringify({ extends: "../tsconfig.json", compilerOptions: { allowImportingTsExtensions: true }, include: nodeEsm }));
   execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.node-esm.json")], { cwd: root, stdio: "inherit" });
+  // And with the strict options `tsc --init` sets (UIC-22): exactOptionalPropertyTypes, noUncheckedIndexedAccess.
+  for (const p of ["tsconfig.json", "tsconfig.node-esm.json"]) execFileSync("node", [join(root, "scripts/typecheck-strict.mjs"), join(tmp, p)], { cwd: root, stdio: "inherit" });
   console.log("ok         init and new produce code that typechecks in every layout");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

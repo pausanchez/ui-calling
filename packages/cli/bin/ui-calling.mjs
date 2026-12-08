@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -97,18 +97,37 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
+/** Whether `name` is in node_modules here or up the folders, as Node and tsc would find it. */
+function installedUp(name) {
+  for (let dir = root; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, "node_modules", name, "package.json"))) return true;
+    if (dir === dirname(dir)) return false;
+  }
+}
+
+/** The file an `extends` entry names: a path, or a package found like tsc finds it, in node_modules up the folders. */
+function extendsTarget(fromFile, base) {
+  const file = (from) => [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+  if (base.startsWith(".") || isAbsolute(base)) return file(resolve(dirname(fromFile), base));
+  for (let dir = dirname(fromFile); ; dir = dirname(dir)) {
+    const found = file(join(dir, "node_modules", base));
+    if (found || dir === dirname(dir)) return found;
+  }
+}
+
 /** tsconfig.json with the files it `extends` (relative or from node_modules) after it: the first match of a key wins. */
 function tsconfigText(file, seen = new Set()) {
   if (!existsSync(file) || seen.has(file)) return "";
   seen.add(file);
   // Without comments: a commented-out option isn't set.
   const t = readFileSync(file, "utf8").replace(/^\s*\/\*[\s\S]*?\*\//gm, "").replace(/^\s*\/\/.*$/gm, "");
-  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first.
+  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first. tsc resolves each entry with its own
+  // bases before laying b over a, so a base both share, reached through b, also overrides a: reading it once, after b,
+  // gives that order (`seen` drops only later copies, which never win). scripts/test-cli.mjs checks it against tsc.
   const value = t.match(/"extends"\s*:\s*("[^"]+"|\[[^\]]*\])/)?.[1];
   const bases = value ? [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1]).reverse() : [];
   const parents = bases.map((base) => {
-    const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
-    const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+    const parent = extendsTarget(file, base);
     return parent ? tsconfigText(parent, seen) : "";
   });
   return [t, ...parents].join("\n");
@@ -144,7 +163,8 @@ function workspaceTsconfig() {
  * How relative imports end, so the generated code compiles and runs where it lands:
  * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one, the project's own or,
  *   for a workspace member without one, the workspace's).
- * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code tsc compiles.
+ * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module"` or `"moduleResolution"` nodenext, node16, node18
+ *   or node20) and code tsc compiles.
  * - "ts": the file's own name (`./store.ts`). Node runs .ts files itself (type stripping) and only finds a file by its
  *   real name. Chosen when a Node-resolving tsconfig allows it (`allowImportingTsExtensions`,
  *   `rewriteRelativeImportExtensions`), or when a Node ESM project (`"type": "module"`, or `.mjs` files) has no
@@ -569,7 +589,18 @@ function init() {
   if (importStyle === "ts" && !tsconfig) {
     todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true and "allowImportingTsExtensions": true.`);
   }
+  // A tsconfig resolving like Node reads .ts files as CommonJS unless package.json says "type": "module" (`npm init`
+  // writes "commonjs"): tsc then refuses every import the generated files write (TS1295, TS1287). Changing "type" can
+  // break the project's own .js files, so it's the user's call.
+  if (importStyle && (tsconfig || workspaceTsconfig()) && pkg.type !== "module") {
+    todo.unshift(`Set "type": "module" in package.json${pkg.type ? ` (it says "${pkg.type}")` : ""}: your tsconfig.json resolves like Node, which reads the generated .ts files as CommonJS without it, and tsc refuses their imports (TS1295). Any .js file of yours that uses require() then needs renaming to .cjs.`);
+  }
   if (importStyle === "js") todo.push(JS_IMPORTS_HINT);
+  // `tsc --init` writes `"types": []`: the server code's `process` then fails to typecheck (TS2591).
+  const types = tsconfig.match(/"types"\s*:\s*\[([^\]]*)\]/)?.[1]?.replace(/\s+/g, " ").trim();
+  if (types !== undefined && !/"node"/.test(types)) {
+    todo.push(`tsconfig.json sets "types": [${types}] without "node": add "node" to it, or the server code's process.env won't typecheck.`);
+  }
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
@@ -602,7 +633,7 @@ function init() {
   const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
   const nearby = ["src", "app", "styles"].flatMap((d) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".css")).map((f) => join(d, f)) : []));
   const css = [...known, ...nearby].find((f) => existsSync(f) && /@import\s+["']tailwindcss["']/.test(readFileSync(f, "utf8")));
-  let tokensStep = `Import the design tokens after Tailwind in your global CSS: @import "<the path from that CSS file to ${tokensFile}>";`;
+  let tokensStep = `Import the design tokens after Tailwind in your global CSS: @import "<the path from that CSS file to ${tokensFile}>";${framework === "other" ? ` That's the CSS file the screens' page loads; if your app has none yet, add it with that page (typechecking doesn't need it).` : ""}`;
   if (css) {
     let s = readFileSync(css, "utf8");
     const rel = importPath(css, tokensFile);
@@ -637,6 +668,11 @@ function init() {
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
   }
+  // A TypeScript project typechecks the server code (process.env) and the screens (React): it needs their types, for
+  // development only. Unless something already provides them, like a workspace's root (npm may install react itself,
+  // as a peer of @ui-calling/react, but never its types).
+  const typesMissing = ["@types/node", "@types/react", "@types/react-dom"].filter((d) => !deps[d] && !installedUp(d));
+  if (tsconfig && typesMissing.length) steps.push(`${pm} -D ${typesMissing.join(" ")}`);
   // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
   // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
   const honoInstalled = deps.hono && (existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono);
@@ -662,6 +698,8 @@ function init() {
         ? `Serve the screens: a React entry that renders <SurfaceScreen token={token} /> from ${screen} on /s/:token, bundled with Vite (middleware mode in development, vite build for production), with Referrer-Policy: no-referrer on /s/*. Guide: npx ui-calling guide other.`
         : `Route /s/:token in your app to <SurfaceScreen token={token} /> from ${screen}, with Referrer-Policy: no-referrer on that page.`,
     );
+    // Wiring an app is real work; say it isn't what stands between the generated code and a passing tsc.
+    steps[steps.length - 1] += " These two make links work in your app; tsc passes without them.";
   }
   steps.push(
     `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai, /bedrock, /adk or /mcp (see the guide).`,

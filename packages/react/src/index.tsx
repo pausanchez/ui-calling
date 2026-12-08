@@ -120,8 +120,9 @@ function CloseTabHint({ locale }: { locale: string }) {
 
 export function SurfaceProvider(props: {
   token: string;
-  endpoint?: string;
-  returnUrl?: string;
+  // `| undefined`: callers pass their own optional values on, also under `exactOptionalPropertyTypes`.
+  endpoint?: string | undefined;
+  returnUrl?: string | undefined;
   /** Your own verify step for `verify` surfaces. Without it, a plain one in the user's language (en/es) styled with your tokens. */
   verifyScreen?: (props: VerifyStepProps) => ReactNode;
   children: ReactNode;
@@ -725,7 +726,9 @@ export function useSurfaceSteps<S extends string>(steps: readonly S[], options: 
   });
   const found = steps.indexOf(pos.step);
   const index = found === -1 ? Math.min(pos.index, steps.length - 1) : found;
-  const step = steps[index];
+  // Typed S, as the built .d.ts says, also when this source is checked with `noUncheckedIndexedAccess`. An empty path
+  // makes it undefined: UIC-48.
+  const step = steps[index] as S;
 
   const path = useRef(steps);
   useEffect(() => {

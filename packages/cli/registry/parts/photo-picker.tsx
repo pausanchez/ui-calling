@@ -96,7 +96,7 @@ export function jpegHasMetadata(bytes: Uint8Array) {
     }
     if (marker === 0xda || marker === 0xd9) return false; // the image data starts: no more metadata
     if (marker === 0xe1 || marker === 0xed) return true;
-    i += 2 + ((bytes[i + 2] << 8) | bytes[i + 3]);
+    i += 2 + ((bytes[i + 2]! << 8) | bytes[i + 3]!); // in range: the loop checks i + 3
   }
   return true; // the header goes past what was read
 }
@@ -189,10 +189,10 @@ function naturalSize(file: File): Promise<{ width: number; height: number }> {
   });
 }
 
-type Pending = { n: number; file: File; failed: boolean; preview?: string };
+type Pending = { n: number; file: File; failed: boolean; preview?: string | undefined };
 
 /** A photo the user removed that the server may still hold: its File until its stored ID is known, then only the ID. */
-export type Discarded = { file?: File; id?: string };
+export type Discarded = { file?: File | undefined; id?: string };
 
 const transient = (err: unknown) =>
   !(err instanceof SurfaceActionError) || err.retryable || ["network", "in_progress", "internal"].includes(err.code ?? "");
