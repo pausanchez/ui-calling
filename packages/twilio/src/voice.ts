@@ -510,8 +510,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   let lines: Line[] = [];
   /** Messages whose audio hasn't been seen to finish, oldest first. */
   let msgs: Msg[] = [];
-  /** The text of the last message that left `msgs` played in full: an interrupt's utterance may end in it. */
-  let playedOut: string | undefined;
+  /** The last message that left `msgs` played in full: an interrupt's utterance may end in it. */
+  let playedOut: Msg | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   /** Twilio sends `tokensPlayed` with text on this call: we can follow its audio, so we can pace what we send. */
@@ -738,7 +738,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     for (const old of msgs.splice(0, k)) {
       old.pos = old.text.length;
       begin(old, at || old.sentAt);
-      playedOut = old.text;
+      playedOut = old;
     }
     let rest = words;
     while (rest.length && msgs.length) {
@@ -754,7 +754,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       m.ends.forEach((e, i) => e <= m.pos && i + 1 < m.ends.length && (m.startAts[i + 1] ??= now));
       rest = rest.slice(step.used);
       if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
-      playedOut = msgs.shift()!.text;
+      playedOut = msgs.shift();
       // The next message, already at Twilio, follows without a gap.
       if (msgs[0]) begin(msgs[0], now);
     }
@@ -879,7 +879,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
               const left: Msg[] = [];
               for (const m of msgs) {
                 if (!m.started || lines.includes(m.line)) left.push(m);
-                else playedOut = m.text;
+                else playedOut = m;
               }
               msgs = left;
               quiet();
@@ -1053,13 +1053,13 @@ function lettersOf(s: string) {
  * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
  * `none`: nothing of it was heard (`heard` is ""), only ever for a message no `tokensPlayed` has reached: the
  * utterance ends where an earlier message ends (one whose late reports kept it listed, or one already gone), so its
- * audio hadn't started, though we took it to follow without a gap. `gone`: the text of the last message that left the
- * list played in full.
+ * audio hadn't started, though we took it to follow without a gap. `gone`: the last message that left the list played
+ * in full; it is returned when the utterance ends inside it (reported whole before its audio ended).
  */
 function cutInto<M extends { text: string; reportAt?: number }>(
   msgs: M[],
   utterance: string,
-  gone?: string,
+  gone?: M,
 ): { msg: M; heard?: string; matched: boolean; none?: boolean } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
@@ -1085,10 +1085,29 @@ function cutInto<M extends { text: string; reportAt?: number }>(
   // sentence played with its report late ("Vale." then "Vale. Te digo algo.", cut at "Vale.Vale."): as for
   // messages still listed, the one with no report is taken as not heard.
   if (gone && unreported(msgs[0])) {
-    const g = lettersOf(gone).text;
+    const g = lettersOf(gone.text).text;
     const both = g + lettersOf(msgs[0]!.text).text;
     const endsWith = (s: string) => u.text.endsWith(s) && wordStart(u.text.length - s.length);
     if (g && endsWith(g) && !endsWith(both)) return nothingOf(msgs[0]!);
+    // The utterance ends inside it, not after a whole copy of it: its report came before its audio ended ("Hola. Te
+    // llamo luego." reported, cut at "Hola.Te llamo lue"), and the next, with no report, hadn't started. Only when that
+    // explains more of the utterance than the next one's start does ("Hola" of "Hola, ¿me oyes?" may be all Twilio
+    // played since it was idle; in "…Perfecto, sí", "sí" is by chance the start of "Sí. Gracias.").
+    let from: number | undefined;
+    for (let i = 0; g && i < u.text.length; i++) {
+      if (!g.startsWith(u.text.slice(i)) || !wordStart(i)) continue;
+      if (u.text.slice(0, i).endsWith(g)) {
+        from = undefined;
+        break;
+      }
+      from ??= i;
+    }
+    const next = lettersOf(msgs[0]!.text).text;
+    let nextFrom = 0;
+    while (nextFrom < u.text.length && !(next.startsWith(u.text.slice(nextFrom)) && wordStart(nextFrom))) nextFrom++;
+    if (from !== undefined && from < nextFrom) {
+      return { msg: gone, heard: text.slice(u.at[from]), matched: true };
+    }
   }
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {
     const tail = u.text.slice(-len);
