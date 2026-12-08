@@ -129,19 +129,24 @@ history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
 
 It's every event the agent hasn't read yet, as `formatEventsForAgent(events, { channel: "voice" })`, and it shares the cursor with the woken turns, so none is read twice or skipped: one a woken turn already read (leaving and coming back included) isn't returned again, and a tap the caller's turn read first doesn't wake a turn of its own afterwards, so it gets no spoken comment and no `reply.delivered` trace: the caller's turn answers it. A woken turn whose model call throws leaves its events unread. Events from before the call stay out. Check: `scripts/test-twilio.ts`, "speakScreenEvents unseen()".
 
-**Photos.** When the caller photographs an invoice on the screen (an event with `files`, recipe `file-upload`), the woken turn's `content` carries the image: `ui.agentContent(events, { woken: true, channel: "voice" })`. Send it in place of `prompt` to a model that takes images; the guidance after the image asks for one or two sentences on what matters in it ("I can see the 49.90 charge twice"), never reading the document aloud. The caller's own turns get the same with `unseenContent()` instead of `unseen()`: one or the other per turn, since they share the cursor.
+**Photos.** When the caller photographs an invoice on the screen (an event with `files`, recipe `file-upload`), the woken turn's `content()` gives the events with the image: `ui.agentContent(events, { woken: true, channel: "voice" })`, built when you call it, so a turn that only reads `prompt` loads no file. Send it to a model that takes images, and put it in your history instead of `prompt`, never both. After the image, the guidance asks for one or two sentences on what matters in it ("I can see the 49.90 charge twice"), never reading the document aloud. The caller's own turns get the same with `unseenContent()` instead of `unseen()`, one or the other per turn since they share the cursor. It ends with the same line when it carries an image: their turn often takes the photo first (they tap send while still talking), and then no woken turn runs.
 
 ```ts
+import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic";
+
 turn: async ({ content, who }) => {
-  const turn = { role: "user", content: anthropicContent(content) }; // from @ui-calling/anthropic
-  // …as above
+  const turn = { role: "user", content: anthropicContent(await content()) }; // in place of `prompt`
+  // …the model call and history as above. Once the agent has commented the photo, stop resending it:
+  history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
+  return text;
 },
-// The caller's turn:
+// The caller's turn, in place of unseen():
 const parts = await screen.unseenContent(); // [] when nothing new
 history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text }] });
+// …and after the model answered: history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
 ```
 
-A batch without files doesn't read the store: `content` is then `prompt` as one text part. A PDF isn't shown to the model: its event line says the agent can't see it. An upload the screen refused (wrong type, too large) never wakes the call; the caller's next turn reads it. Images stay in your history, and every later turn resends them: trim old ones with `anthropicDropOldImages`. An image adds about 1–2 s of model time before the comment, which goes out at the end of a sentence like any other. Check: `scripts/test-twilio.ts`, "speakScreenEvents photo".
+Drop the images once the agent has answered: every request resends the whole history, and with the default `keep` the newest photo goes along with each later turn, about 1–2 s of model time each on a call. With `keep: 0` each becomes a short note, after its label, and the agent's own words about it stay. A batch without files doesn't read the store: `content()` is then `prompt` as one text part. A PDF isn't shown to the model: its event line says the agent can't see it, so prefer `content()` even with a text-only model (`speakScreenEvents(…, { images: false })` describes every file as text; `maxImages` caps them, default 4). An upload the screen refused (wrong type, too large) never wakes the call; the caller's next turn reads it. An image adds about 1–2 s of model time before the comment, which goes out at the end of a sentence like any other. Check: `scripts/test-twilio.ts`, "speakScreenEvents photo".
 
 Opening the link doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` and the first `opened` of each link runs a turn too, with the same rules as a tap (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining, so the line waits for the end of that reply. When nothing else happened on the screen yet, the prompt tells the agent the caller just opened it: it says one short line ("I see you have it open: start with the invoice") or calls `stay_silent`. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link. `createUiCalling({ wakeOnOpen: true })` does the same for every channel, this call included (recipe `know-the-screen-is-open`). Check: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
 
