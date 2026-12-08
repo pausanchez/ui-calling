@@ -560,7 +560,14 @@ await check("say preempt: if the caller cuts into the sentences kept, onInterrup
   void h.relay.say("La foto se ve bien.");
   h.next(3);
   h.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno es corto.Hasta el punto final.", durationUntilInterruptMs: 2500 });
-  assert.equal(h.interrupts[0]!.heard, "Uno es corto. Hasta el punto final. —");
+  // Nothing of the say() was heard (UIC-49): not the reply's text, and the say() goes again whole.
+  assert.deepEqual(h.interrupts.map((i) => [i.heard, i.reply]), [["", undefined]]);
+  assert.equal(x.heard, undefined, "the reply was heard whole");
+  const sent = h.tokens().length;
+  h.speaking("client", true);
+  h.speaking("client", false);
+  await tick();
+  assert.deepEqual(h.tokens().slice(sent), ["La foto se ve bien.", "|"]);
 });
 
 await check("say preempt: a reply whose audio hasn't started goes first; so does all of it without tokensPlayed text", async () => {
@@ -1060,6 +1067,26 @@ await check("interrupt: with chained replies, goes to the one the caller cut int
     assert.equal(c.interrupts[0]!.reply, r2, utterance);
     assert.equal(r2.heard, "Ya está —", utterance);
     assert.equal(r1.heard, undefined, "the first reply was heard whole");
+  }
+});
+
+await check("interrupt right after a reply played out: the next reply, not started, gets \"\" (UIC-49)", () => {
+  // Reported whole (the first reply left the list), or its last report late (still listed): the same.
+  for (const late of [false, true]) {
+    const c = fakeCall();
+    const r1 = c.relay.reply();
+    r1.write("Te mando el enlace. Llega en un minuto. ");
+    r1.end();
+    const r2 = c.relay.reply();
+    r2.write("Ya está enviado. Mira tu móvil. ");
+    r2.end();
+    c.next(2); // on, "Te mando el enlace." reported
+    if (late) c.stall(); // " Llega en un minuto." plays, but its report is late
+    else c.next(); // " Llega en un minuto." reported: the first reply is over
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Te mando el enlace.Llega en un minuto.", durationUntilInterruptMs: 3000 });
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["", r2]], `late ${late}: not the first reply's text`);
+    assert.equal(r2.heard, "");
+    assert.equal(r1.heard, undefined, `late ${late}: the first reply was heard whole`);
   }
 });
 

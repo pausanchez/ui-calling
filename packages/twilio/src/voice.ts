@@ -734,6 +734,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           // The utterance ends in its text: its audio had started, and what came before it played whole, though their
           // reports are late. A comment heard in part isn't said again.
           if (into?.matched) for (const m of upTo) m.started = true;
+          // Nothing of it was heard: though we took its audio to follow the one before, it hadn't started.
+          if (into?.none) into.msg.started = false;
           // Replies after the one cut into (at Twilio, or still here, being written or not) won't play at all. Those up
           // to it were heard whole, and so was a `current` that played out: its line has left `lines`.
           const lost = new Set<Reply>();
@@ -952,8 +954,13 @@ function lettersOf(s: string) {
  * Which message an interrupt cut into, and what the caller heard of it: the newest one whose text holds the end
  * of `utterance` (Twilio's `utteranceUntilInterrupt`, maybe cut mid-word). If it also holds the end of an older
  * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
+ * `none`: nothing of it is in the utterance (`heard` is ""). The utterance ends where an earlier message ends, one
+ * whose late reports kept it listed or one already gone: its audio hadn't started, whatever we guessed.
  */
-function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { msg: M; heard?: string; matched: boolean } | undefined {
+function cutInto<M extends { text: string }>(
+  msgs: M[],
+  utterance: string,
+): { msg: M; heard?: string; matched: boolean; none?: boolean } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
   // What the caller heard of m: from where m begins in the utterance (the longest end of it that m begins with, at
@@ -963,11 +970,17 @@ function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { ms
     const own = lettersOf(m.text).text;
     let from = 0;
     while (from < u.text.length && !(own.startsWith(u.text.slice(from)) && wordStart(from))) from++;
-    return { msg: m, heard: from > 0 && from < u.text.length ? text.slice(u.at[from]) : undefined, matched };
+    if (u.text.length && from >= u.text.length) return { msg: m, heard: "", matched, none: true };
+    return { msg: m, heard: from > 0 ? text.slice(u.at[from]) : undefined, matched };
+  };
+  // Heard to its very end, with the next one already at Twilio (its reports late): the cut came before the next.
+  const whole = (k: number) => {
+    const own = lettersOf(msgs[k]!.text).text;
+    return own && u.text.endsWith(own) && msgs[k + 1] ? { msg: msgs[k + 1]!, heard: "", matched: true, none: true } : of(msgs[k]!);
   };
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {
     const tail = u.text.slice(-len);
-    for (let k = msgs.length - 1; k >= 0; k--) if (lettersOf(msgs[k]!.text).text.includes(tail)) return of(msgs[k]!);
+    for (let k = msgs.length - 1; k >= 0; k--) if (lettersOf(msgs[k]!.text).text.includes(tail)) return whole(k);
   }
   // Too little of the last message to tell ("…Tres.La"): the end of one message, then the start of the next.
   for (let k = msgs.length - 1; k > 0; k--) {
@@ -977,7 +990,8 @@ function cutInto<M extends { text: string }>(msgs: M[], utterance: string): { ms
       if (before && u.text.endsWith(own.slice(0, n)) && u.text.slice(0, -n).endsWith(before)) return of(msgs[k]!);
     }
   }
-  // Nothing matched (an empty utterance, or audio we can't follow): the oldest, maybe not started.
+  // Nothing matched: the oldest, maybe not started. With an utterance that doesn't reach it (a reply that played out
+  // and left the list before it), nothing of it was heard.
   return msgs[0] && of(msgs[0], false);
 }
 
