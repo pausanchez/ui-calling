@@ -75,7 +75,8 @@ function unknownPart(p: never): never {
 const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
 
 /**
- * Your history with the images kept only in the newest user message that has any; older image parts (file parts
+ * Your history with the images kept only in the newest user message that has any, and at most the last `keep`
+ * (default 4, as `maxImages`) in it; older image parts (file parts
  * with an image media type, or v6 image parts) become a short text note. Every request resends the whole history,
  * so without this each photo is paid for on every later turn, and requests end up over the provider's limits for good.
  * Returns a new array; use it as the history:
@@ -83,16 +84,23 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  *   messages = aiSdkDropOldImages(messages);
  *   await generateText({ model, messages });
  */
-export function aiSdkDropOldImages<M extends { role: string; content?: unknown }>(messages: M[]): M[] {
+export function aiSdkDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
   const isImage = (b: unknown) => {
     const part = b as { type?: unknown; mediaType?: unknown } | null;
     return part?.type === "image" || (part?.type === "file" && typeof part.mediaType === "string" && part.mediaType.startsWith("image"));
   };
+  if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`aiSdkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
   const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
   const newest = messages.findLastIndex(hasImage);
-  return messages.map((m, i) =>
-    i < newest && hasImage(m)
-      ? { ...m, content: (m.content as unknown[]).map((b) => (isImage(b) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) }
-      : m,
-  );
+  // Counted back from the end of the newest image message: after a failed request the next turn's content joins that
+  // same message, so batches can pile up inside it too.
+  let left = keep;
+  const stub = (m: M, i: number): M => {
+    if (!hasImage(m)) return m;
+    const blocks = m.content as unknown[];
+    const kept = new Set<number>();
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) };
+  };
+  return messages.map(stub);
 }

@@ -517,8 +517,9 @@ Events of type "error" mean something failed on the screen, usually a system beh
 /** `woken`: a screen event started this turn, so the model may end it with stay_silent (listed on every turn, refused on the user's). */
 async function runClaude(c: Conversation, woken = false) {
   let cta: ChatMessage["cta"];
-  // Photos stay only in the newest turn that brought some: resending every earlier one would cost tokens on every
-  // turn and end up over the API's request limits for good. Saved this way too, so demo.db doesn't keep them.
+  // Photos stay only in the newest turn that brought some, at most 4 (after a failed request, the next turn's content
+  // joins the same message): resending every earlier one would cost tokens on every turn and end up over the API's
+  // request limits for good. Saved this way too, so demo.db doesn't keep them.
   c.messages = anthropicDropOldImages(c.messages);
 
   for (let step = 0; step < 5; step++) {

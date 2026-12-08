@@ -352,7 +352,7 @@ const claim = defineSurface({
     id_sent: event(z.object({ id_photo: z.string() }), { describe: () => "Sent their ID", files: ["id_photo"], redact: ["id_photo"] }),
   },
   files: {
-    photos: { accept: ["image/*"], maxBytes: 5_000_000, maxFiles: 10 },
+    photos: { accept: ["image/*"], maxBytes: 5_000_000, maxFiles: 20 },
     docs: { accept: ["application/pdf"], maxBytes: 1000, maxFiles: 2 },
   },
 });
@@ -580,6 +580,49 @@ await check("anthropic + ai-sdk: a later photo turn sends only its own images; e
   await generateText({ model, messages: aiSdkDropOldImages(aiHistory) });
   const files = prompt.filter((m) => m.role === "user").map((m) => (m.content as { type: string }[]).filter((p) => p.type === "file").length);
   assert.deepEqual(files, [0, 2], "only the second turn's images reach the model");
+});
+
+await check("anthropic + ai-sdk: after a failed request, batches merged into one message still send only the newest 4 images", async () => {
+  const { token, up, events } = await fileTurn("c-img-7");
+  // Distinct bytes per photo, so the test can tell which ones were kept.
+  const batch = async (from: number) => {
+    const ids = [];
+    for (let i = from; i < from + 4; i++) ids.push((await up(`p${i}.png`, signed(PNG, 16 + i), "image/png")).id);
+    await withFiles.emit(token, "photos_added", { photos: ids });
+    return withFiles.agentContent((await events()).slice(-1), UTC);
+  };
+  const [a, b] = [await batch(0), await batch(4)];
+  const b64 = (i: number) => Buffer.from(signed(PNG, 16 + i)).toString("base64");
+
+  // The demo's path: the first turn's request failed, so no assistant message; the next turn joins the same message.
+  const history: Anthropic.MessageParam[] = [{ role: "user", content: anthropicContent(a) }];
+  (history[0]!.content as unknown[]).push(...anthropicContent(b), { type: "text", text: "did you get them?" });
+  let sent: { messages: { content: { type: string; source?: { data: string } }[] }[] } | undefined;
+  const client = new Anthropic({
+    apiKey: "test",
+    fetch: (async (_url: string, init: RequestInit) => {
+      sent = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ id: "m", type: "message", role: "assistant", model: "x", content: [], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch,
+  });
+  await client.messages.create({ model: "claude-opus-5-5", max_tokens: 10, messages: anthropicDropOldImages(history) });
+  const imgs = sent!.messages[0]!.content.filter((c) => c.type === "image").map((c) => c.source!.data);
+  assert.deepEqual(imgs, [4, 5, 6, 7].map(b64), "only the second batch: the newest 4");
+  assert.equal(sent!.messages[0]!.content.filter((c) => c.type === "text" && /shown in an earlier turn/.test((c as unknown as { text: string }).text)).length, 4);
+  // A third batch merged in the same way: still 4.
+  (history[0]!.content as unknown[]).push(...anthropicContent(await batch(8)));
+  assert.deepEqual(anthropicDropOldImages(history)[0]!.content.length, (history[0]!.content as unknown[]).length);
+  assert.equal((anthropicDropOldImages(history)[0]!.content as { type: string }[]).filter((c) => c.type === "image").length, 4);
+  assert.equal((anthropicDropOldImages(history, { keep: 1 })[0]!.content as { type: string }[]).filter((c) => c.type === "image").length, 1);
+  assert.equal((anthropicDropOldImages(history, { keep: 0 })[0]!.content as { type: string }[]).filter((c) => c.type === "image").length, 0);
+  assert.throws(() => anthropicDropOldImages(history, { keep: Number.NaN }), /keep must be a whole number/);
+
+  // AI SDK: the same, in one user message holding two batches.
+  const merged: ModelMessage[] = [{ role: "user", content: [...aiSdkContent(a), ...aiSdkContent(b)] }];
+  const fileData = (m: ModelMessage[]) => (m[0]!.content as { type: string; data?: unknown }[]).filter((p) => p.type === "file").map((p) => p.data);
+  assert.deepEqual(fileData(aiSdkDropOldImages(merged)), [4, 5, 6, 7].map(b64));
+  assert.deepEqual(fileData(aiSdkDropOldImages(merged, { keep: 2 })), [6, 7].map(b64));
+  assert.throws(() => aiSdkDropOldImages(merged, { keep: 1.5 }), /keep must be a whole number/);
 });
 
 await check("server: uiCallingHandler serves the routes as a plain fetch handler, errors included", async () => {
