@@ -115,6 +115,12 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 
 3. For UI changes, open the link at a 375px width and check both locales.
 
+4. If a real WhatsApp number gets no reply, read the `WhatsApp` line the API prints at startup first: it names an expired token or a webhook pointing at an old tunnel. A webhook with a bad signature logs `webhook rejected`.
+
+`UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
+
+`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path.
+
 ### End to end, in a browser
 
 `npm run test:e2e` drives the demo's screens the way a phone would, with no approval and no API key: Playwright on WebKit (Safari's engine, iPhone at 375 px, touch) and Chromium (mobile). The first run needs the browsers: `npx playwright install webkit chromium` (no sudo on macOS).
@@ -126,8 +132,3 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 - WebKit doesn't let `page.route` read a file upload's body, so `route.fetch()` sends it empty. To lose an upload's answer after the server stored it, only Chromium works; on WebKit, drop the request instead.
 - When a test fails, the output names the assertion (expected vs received) and a screenshot under `test-results/<test>-<project>/`, with `error-context.md` (the page's accessibility tree at the failure) and a `trace.zip`: `npx playwright show-trace <path>` replays every step with the network. In CI the same files are the `playwright-report` artifact of the E2E workflow.
 - It's kept out of `npm test`: it needs browsers installed, which `npm test` doesn't, and it takes about 20 s more.
-4. If a real WhatsApp number gets no reply, read the `WhatsApp` line the API prints at startup first: it names an expired token or a webhook pointing at an old tunnel. A webhook with a bad signature logs `webhook rejected`.
-
-`UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
-
-`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path.
