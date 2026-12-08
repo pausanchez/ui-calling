@@ -936,7 +936,8 @@ export type SpeakScreenEventsOptions = {
    * Default `false`. `true`: the caller opening a link (its first `opened`) runs a turn too, so the agent knows they
    * have the screen while they wait in silence, and can say one short line or call `stay_silent`. That line never
    * preempts: it waits for the end of the agent's reply. Coming back to it (`returned`) or leaving never wakes it. A
-   * link opens once, so this adds at most one turn per link.
+   * link opens once, so this adds at most one turn per link. `createUiCalling({ wakeOnOpen: true })` turns it on for
+   * every channel, this call included; this option turns it on for this call only.
    */
   wakeOnOpen?: boolean;
   /** For the times in `prompt`. Default `ui.timeZone`. */
@@ -990,7 +991,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   const onError = opts.onError ?? ((err: unknown) => console.error("[ui-calling] speakScreenEvents failed", err));
   let stopped = false;
   let cursor: string | undefined;
-  // Core records `opened` once per link (later opens are `returned`), with `wake: false`: chats don't need it.
+  // Core records `opened` once per link (later opens are `returned`), with `wake: false` unless `createUiCalling`'s
+  // `wakeOnOpen` is on: this option wakes the call on it either way.
   const wakes = (e: UiEvent) => e.wake || (opts.wakeOnOpen === true && e.type === "opened");
   // Only events from now on: a conversation that spans calls has older ones the caller already knows about.
   const since = Date.now();
@@ -1043,7 +1045,7 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     const playing = new Promise<number | undefined>((r) => (heard = r));
     // The caller often opens the link while the agent is still explaining: "I see you have it open" waits for the end
     // of that reply instead of cutting it off. Anything else that woke it in the batch preempts as usual.
-    const openOnly = !ran.events.some((e) => e.wake);
+    const openOnly = !ran.events.some((e) => e.wake && e.type !== "opened");
     const sent = await relay.say(ran.text, { preempt: !openOnly && (opts.preempt ?? true), onPlay: (at) => heard(at) });
     if (!sent) return;
     const sentAt = Date.now();

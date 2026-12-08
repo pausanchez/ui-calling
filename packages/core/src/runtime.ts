@@ -289,6 +289,14 @@ export type UiCallingOptions = {
   defaultLocale?: string;
   /** Wake the agent the first time each kind of error happens in a session. Default true. */
   wakeOnError?: boolean;
+  /**
+   * Default `false`. `true`: the first `opened` of each link is recorded with `wake: true`, so `onEvent` runs a turn
+   * and the agent knows the user has the screen open while they use it, instead of on their next message. In a chat
+   * the woken prompt tells it to call `stay_silent` (a message just for opening is noise); on a call
+   * (`speakScreenEvents`) it says one short line. Coming back (`returned`) or leaving never wakes it, and it doesn't
+   * count toward `maxWakesPerMinute`: a link opens once, so this adds at most one turn per link.
+   */
+  wakeOnOpen?: boolean;
   /** Turn unexpected errors into something safe to show the agent. `SurfaceError`s are used as-is. */
   describeError?: (err: unknown) => ErrorInfo;
   /**
@@ -871,7 +879,8 @@ export function createUiCalling(opts: UiCallingOptions) {
         payload: {},
         description: LIFECYCLE_TEXT[t],
         state,
-        wake: false,
+        // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
+        wake: t === "opened" && opts.wakeOnOpen === true,
       });
       return { event, data: undefined };
     }
@@ -1492,15 +1501,15 @@ function asData(text: string) {
 function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   const mustReply = events.some((e) => e.type === "error" || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
+  // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
+  // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again: "opened, left"
+  // isn't "you have it open".
+  const visits = events.filter((e) => e.type === "opened" || e.type === "returned" || e.type === "left");
+  const justOpened =
+    events.some((e) => e.type === "opened") &&
+    visits.at(-1)?.type !== "left" &&
+    !events.some((e) => (e.wake && e.type !== "opened") || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
   if (channel === "voice") {
-    // Woken by the link opening (`speakScreenEvents`' `wakeOnOpen`), and they haven't done anything on it yet: no step
-    // taken while the turn waited, nor a submit recorded quietly past `maxWakesPerMinute`.
-    // Nor when they left it again: "opened, left" isn't "you have it open".
-    const visits = events.filter((e) => e.type === "opened" || e.type === "returned" || e.type === "left");
-    const justOpened =
-      events.some((e) => e.type === "opened") &&
-      visits.at(-1)?.type !== "left" &&
-      !events.some((e) => e.wake || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.
     return (
@@ -1513,6 +1522,15 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
         : "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. ") +
       "Write only words to be spoken: no URLs, links, buttons, lists, markdown, emoji or IDs; say amounts and dates the way a person would. " +
       `Call ${STAY_SILENT} only if the events add nothing to what you've already said. Don't open the same screen again: they already have it.`
+    );
+  }
+  // In a chat a message only to say "I see you opened it" is noise: the open is for the agent to know, so it stops
+  // asking them to open the link and its next reply fits what they're looking at.
+  if (justOpened) {
+    return (
+      "The user hasn't written anything new; the screens reported the events above. " +
+      `They just opened the screen and haven't done anything on it yet: call ${STAY_SILENT}. ` +
+      "Remember they have it open: don't ask them to open it again or send it again."
     );
   }
   return (

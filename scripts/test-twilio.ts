@@ -1352,7 +1352,7 @@ await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one 
 });
 
 /** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
-async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true) {
+async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true, coreWakeOnOpen = false) {
   const form = defineSurface({
     name: "case_form",
     description: "Lets the caller attach the invoice of their billing problem.",
@@ -1366,6 +1366,7 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   const ui = createUiCalling({
     baseUrl: "https://ui.example.com",
     deliverLinks: "sms",
+    wakeOnOpen: coreWakeOnOpen,
     surfaces: [
       implement(form, { resolve: async () => ({}), summarize: () => "A form to attach the invoice.", on: { invoice_attached: async () => {}, note_typed: async () => {} } }),
     ],
@@ -1409,6 +1410,30 @@ await check("speakScreenEvents wakeOnOpen: the open's line waits for the end of 
     "Ya veo que lo tienes abierto.",
     "|",
   ]);
+  stop();
+});
+
+await check("speakScreenEvents: createUiCalling's wakeOnOpen wakes the call too, with the same rules (no preempt, first open only)", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA3b", undefined, false, true);
+  const stop = start();
+  const r = c.relay.reply();
+  r.write("Te he enviado un enlace por SMS. ");
+  c.next(1);
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1, "on for every channel, this call included");
+  assert.equal(turns[0]!.events[0]!.wake, true, "core recorded the open as a wake");
+  assert.match(turns[0]!.prompt, /just opened the screen/);
+  assert.equal(r.stopped, false, "an open that wakes through core never preempts either");
+  r.end();
+  await tick(5);
+  c.playAll();
+  await tick(5);
+  assert.deepEqual(c.tokens(), ["Te he enviado un enlace por SMS.", "|", "Ya veo que lo tienes abierto.", "|"]);
+  await ui.emit(token, "left");
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1, "returned and left never wake");
   stop();
 });
 
