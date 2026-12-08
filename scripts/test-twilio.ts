@@ -1063,6 +1063,80 @@ await check("interrupt: with chained replies, goes to the one the caller cut int
   }
 });
 
+await check("interrupt into a comment: its onInterrupt gets what was heard; replies that won't play get onInterrupt with \"\"", () => {
+  for (const joinOpener of [false, true]) {
+    const c = fakeCall({ joinOpener });
+    const cut: string[] = [];
+    void c.relay.say("Perfecto, ya veo que has elegido hora. Queda reservada la visita.", { onInterrupt: (h) => cut.push(h) });
+    // On, then "Perfecto," and " ya veo que has elegido hora."; joined, Twilio has no comma to split at.
+    c.next(joinOpener ? 2 : 3);
+    // The answer to something the caller said meanwhile: at Twilio behind the comment.
+    const r = c.relay.reply();
+    r.write("Vale, te escucho. ");
+    r.end();
+    assert.deepEqual(c.tokens().slice(-2), ["Vale, te escucho.", "|"], `${joinOpener}: sent behind the comment`);
+    // And a follow-up still being written.
+    const r2 = c.relay.reply();
+    r2.write("Y otra cosa");
+    const sent = c.tokens().length;
+    const opener = joinOpener ? "Perfecto ya" : "Perfecto, ya";
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: `${opener} veo que has elegido hora.Queda rese`, durationUntilInterruptMs: 4000 });
+    const heard = `${opener} veo que has elegido hora. Queda rese —`;
+    assert.deepEqual(cut, [heard], `${joinOpener}: the comment's own hook, with what was heard of it`);
+    assert.deepEqual(
+      c.interrupts.map((i) => [i.heard, i.reply]),
+      [[heard, undefined], ["", r], ["", r2]],
+      `${joinOpener}: the relay's hook as before, then each reply that won't play`,
+    );
+    assert.equal(r.heard, "");
+    assert.ok(r.stopped && r2.stopped && r2.heard === "");
+    r2.write(". Más. ");
+    r2.end();
+    c.speaking("client", true);
+    c.speaking("client", false);
+    assert.equal(c.tokens().length, sent, `${joinOpener}: a comment heard in part doesn't go again; stopped replies send nothing`);
+  }
+});
+
+await check("interrupt into a comment before its audio started: it goes again whole, with no onInterrupt of its own", async () => {
+  const c = fakeCall();
+  const cut: string[] = [];
+  let played: number | undefined;
+  const p = c.relay.say("Ya veo la factura.", { onInterrupt: (h) => cut.push(h), onPlay: (at) => (played = at) });
+  assert.equal(await p, true);
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "", durationUntilInterruptMs: 0 });
+  assert.deepEqual(cut, []);
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["", undefined]]);
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick();
+  assert.deepEqual(c.tokens(), ["Ya veo la factura.", "|", "Ya veo la factura.", "|"]);
+  c.next(); // its audio starts
+  assert.ok(played! > 0);
+  // Cut into the second time, now playing: its hook carries over.
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Ya veo la", durationUntilInterruptMs: 600 });
+  assert.deepEqual(cut, ["Ya veo la —"]);
+});
+
+await check("interrupt into a reply with a comment queued behind it: the reply gets what was heard, the comment goes again", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno es corto. Dos también. ");
+  r.end();
+  const cut: string[] = [];
+  void c.relay.say("Comentario.", { onInterrupt: (h) => cut.push(h) });
+  assert.deepEqual(c.tokens(), ["Uno es corto.", "Dos también.", "|", "Comentario.", "|"]);
+  c.next(2); // on, "Uno es corto."
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno es corto.Dos tam", durationUntilInterruptMs: 1500 });
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["Uno es corto. Dos tam —", r]], "one call: no other reply was lost");
+  assert.equal(r.heard, "Uno es corto. Dos tam —");
+  assert.deepEqual(cut, [], "the comment hadn't started");
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick();
+  assert.deepEqual(c.tokens().slice(-2), ["Comentario.", "|"]);
+});
+
 await check("pacing: follows reports by letters, one character at a time (İ, Σ), and by message", () => {
   const c = fakeCall();
   const r = c.relay.reply();
@@ -1496,6 +1570,52 @@ await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one 
   await tick(20);
   assert.equal(turns.length, 1, "only the first opened wakes");
   assert.equal(c.tokens().length, 2);
+  stop();
+});
+
+await check("speakScreenEvents onInterrupt: the caller cuts into a comment; the host corrects the entry its turn saved", async () => {
+  const form = defineSurface({
+    name: "visit_form",
+    description: "Lets the caller pick a time for the visit.",
+    input: z.object({}),
+    data: z.object({}),
+    events: { time_picked: event(z.object({}), { describe: () => "Picked a time", wake: true }) },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [implement(form, { resolve: async () => ({}), summarize: () => "A form to pick a time.", on: { time_picked: async () => {} } })],
+  });
+  const c = fakeCall();
+  const history: { role: string; content: string }[] = [];
+  const entries = new Map<object, { role: string; content: string }>();
+  const spoken: SpokenComment[] = [];
+  const stop = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA1",
+    turn: (t) => {
+      const text = "Perfecto, ya veo que has elegido hora. Queda reservada la visita.";
+      const entry = { role: "assistant", content: text };
+      history.push({ role: "user", content: t.prompt }, entry);
+      entries.set(t, entry);
+      return text;
+    },
+    onSpoken: (s) => spoken.push(s),
+    // As the recipe's keepHeard does for replies.
+    onInterrupt: (heard, t) => {
+      const entry = entries.get(t)!;
+      if (heard) entry.content = heard;
+      else history.splice(history.indexOf(entry), 1);
+    },
+  });
+  const link = await ui.call("show_visit_form", { locale: "es" }, { conversationId: "CA1", subject: "tel:+34600000001" });
+  await ui.emit(new URL(link.url).pathname.split("/").pop()!, "time_picked", {});
+  await tick(20);
+  c.next(3); // on, "Perfecto,", " ya veo que has elegido hora."
+  await tick();
+  assert.equal(spoken.length, 1, "onSpoken came first");
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Perfecto, ya veo que has elegido hora.Queda rese", durationUntilInterruptMs: 4000 });
+  assert.equal(history.at(-1)!.content, "Perfecto, ya veo que has elegido hora. Queda rese —");
+  assert.equal(history.length, 2);
   stop();
 });
 

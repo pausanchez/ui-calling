@@ -39,7 +39,7 @@ const ui = createUiCalling({ surfaces, baseUrl, store, deliverLinks: "sms" });
 
 wss.on("connection", (ws) => {
   const history = [];
-  /** Each reply's entry in the history, to correct it to what the caller heard. */
+  /** Each reply's (and screen comment's) entry in the history, to correct it to what the caller heard. */
   const entries = new Map();
   let who;
   const relay = conversationRelay({
@@ -100,7 +100,8 @@ import { speakScreenEvents } from "@ui-calling/twilio/voice";
 // In onSetup, once you know the call:
 const screen = speakScreenEvents(ui, relay, {
   conversationId: setup.callSid,
-  turn: async ({ prompt, who }) => {
+  turn: async (woken) => {
+    const { prompt, who } = woken;
     // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
     const turn = { role: "user", content: prompt };
     const tools = anthropicTools(ui, undefined, { woken: true });
@@ -111,9 +112,12 @@ const screen = speakScreenEvents(ui, relay, {
     // stay_silent: say nothing. (Run it with anthropicToolResult(ui, block, who) if you count silent wakes.)
     if (message.content.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
     const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
-    if (text) history.push({ role: "assistant", content: text });
+    const entry = { role: "assistant", content: text };
+    if (text) history.push(entry), entries.set(woken, entry);
     return text;
   },
+  // The caller cut into the comment while it played: keep what they heard of it, as for a reply.
+  onInterrupt: (heard, woken) => keepHeard(woken, heard),
 });
 ws.on("close", () => (screen.stop(), relay.close()));
 ```
@@ -157,6 +161,7 @@ When the comment goes out:
 - **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, then the comment. After the caller speaks, the comment waits `answerWaitMs` (1.5 s) for their prompt and, once it has come, for your `reply()`, so it never jumps in before the answer. That holds for a comment Twilio dropped because they cut in, too.
 - **A second comment** waits behind the first rather than replacing it.
 - **The caller cuts in just after it was sent:** Twilio drops it with the rest, and it goes again once they're done.
+- **The caller cuts into it while it plays:** `onInterrupt(heard, woken)` says what they heard of it, after `onSpoken` too, and `keepHeard` corrects the entry. A reply queued behind it (or still being written) won't play: the relay's `onInterrupt` comes for it with `""`, and `keepHeard` drops it. Check: `scripts/test-twilio.ts`, "speakScreenEvents onInterrupt".
 
 How: Twilio can't replace part of a message at a sentence end. A `preemptible` message is cut about 120 ms after the next one arrives, mid-word. So nothing is sent preemptible, and the relay paces the reply instead: Twilio gets about 2.5 s of its audio (estimated from the text, and from `tokensPlayed` reports, on by default in `conversationRelayTwiml`, of what has played), and the rest waits on your server. A comment goes in place of what's waiting, so it waits for that and the sentence it ends in. The pacing costs nothing between sentences: the next is already at Twilio. Reports can come late (up to 2 s after the audio, since one also carries the start of the next sentence) or stall for seconds; the clock keeps the estimate going, and the next report puts it back on the real audio. Without reports on the call, all of the reply goes at once and the comment follows it. `relay.say(text, { preempt: true })` does the same for text you write yourself.
 

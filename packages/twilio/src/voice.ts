@@ -270,7 +270,10 @@ export type ConversationRelayBaseOptions = {
   onPrompt?: (text: string, msg: Extract<RelayMessage, { type: "prompt" }>) => void;
   /**
    * The caller cut the agent off. `heard` is `heardText(…)`, also on the stopped reply. Keep `heard` in your history
-   * in place of the reply's text: it may come after your turn already saved it.
+   * in place of the reply's text: it may come after your turn already saved it. Called once for the reply they cut
+   * into, then once with `""` for each other reply that won't play now (queued behind it, or still being written):
+   * drop those from your history. When they cut into a `say()`, `reply` is `undefined` (or `current` when nothing
+   * of ours was playing); that comment's own `onInterrupt` (`SayOptions`) gets what they heard of it.
    */
   onInterrupt?: (heard: string, reply: RelayReply | undefined) => void;
   /**
@@ -326,6 +329,12 @@ export type SayOptions = {
   cutIn?: boolean;
   /** Called once: with the time its audio started, or `undefined` if Twilio didn't say within `audioTimeoutMs`. */
   onPlay?: (at: number | undefined) => void;
+  /**
+   * The caller cut into this text once its audio had started: `heard` is what they heard of it (`heardText`, `""`
+   * for none). Correct your history with it, as for a reply. Cut before its audio started, it goes again whole,
+   * with no call.
+   */
+  onInterrupt?: (heard: string) => void;
 };
 
 export type ConversationRelay = {
@@ -428,6 +437,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     msg?: Msg;
     done?: (sent: boolean) => void;
     onPlay?: (at: number | undefined) => void;
+    onInterrupt?: (heard: string) => void;
   };
   /** A message sent: its text as Twilio joins it, where each sentence ends, and how far its audio has been reported. */
   type Msg = {
@@ -716,6 +726,15 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           const heard = heardText(into?.heard ?? msg.utteranceUntilInterrupt ?? "");
           const reply = into ? into.msg.line.owner : current;
           const gone = msgs;
+          // Replies after the one cut into (at Twilio, still here, or being written) won't play at all. Those up to
+          // it were heard whole.
+          const upTo = into ? gone.slice(0, gone.indexOf(into.msg) + 1).map((m) => m.line.owner) : [];
+          const lost = new Set<Reply>();
+          for (const r of [...gone.map((m) => m.line.owner), ...lines.map((l) => l.owner), current]) {
+            if (r && r !== reply && !upTo.includes(r)) lost.add(r);
+          }
+          // A comment whose audio had started: what they heard of it.
+          const comment = into && into.msg.line.said !== undefined && into.msg.started ? into.msg.line : undefined;
           msgs = [];
           agentSpeaking = false;
           front = undefined;
@@ -726,15 +745,23 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
             if (l.said === undefined || m.started) notify(l);
             else {
               clearTimeout(m.timer);
-              again.push({ said: l.said, held: sentences(l.said), closed: true, done: lines.includes(l) ? l.done : undefined, onPlay: l.onPlay });
+              again.push({
+                said: l.said,
+                held: sentences(l.said),
+                closed: true,
+                done: lines.includes(l) ? l.done : undefined,
+                onPlay: l.onPlay,
+                onInterrupt: l.onInterrupt,
+              });
             }
           }
           lines = [...again, ...lines.filter((l) => !l.owner && !l.msg)];
           if (reply?.stopped) reply.setHeard(heard);
           else reply?.stop(heard);
-          // A newer reply still being written: none of it will play.
-          if (current && current !== reply) current.stop("");
+          for (const r of lost) r.stopped ? r.setHeard("") : r.stop("");
           opts.onInterrupt?.(heard, reply);
+          comment?.onInterrupt?.(heard);
+          for (const r of lost) opts.onInterrupt?.("", r);
           break;
         }
         case "dtmf":
@@ -852,7 +879,15 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         // In place of what it hasn't sent yet: Twilio plays what it has, then this.
         if (sayOpts.preempt && segmentsSeen && playing) playing.stop();
         if (sayOpts.cutIn) playing?.stop(), current?.stop();
-        const line: Line = { said: s, held: sentences(s), closed: true, urgent: sayOpts.cutIn, done, onPlay: sayOpts.onPlay };
+        const line: Line = {
+          said: s,
+          held: sentences(s),
+          closed: true,
+          urgent: sayOpts.cutIn,
+          done,
+          onPlay: sayOpts.onPlay,
+          onInterrupt: sayOpts.onInterrupt,
+        };
         if (sayOpts.cutIn) {
           const i = lines.findIndex((l) => !l.msg);
           lines.splice(i < 0 ? lines.length : i, 0, line);
@@ -1018,6 +1053,13 @@ export type SpeakScreenEventsOptions = {
   /** For `content()` and `unseenContent()`: at most this many images per turn, the newest. Default 4. */
   maxImages?: number;
   onSpoken?: (comment: SpokenComment) => void;
+  /**
+   * The caller cut into a comment once its audio had started: `heard` is what they heard of it (`heardText`, `""`
+   * for none), and `turn` the same object your `turn` got. Put `heard` in place of the text that turn saved to your
+   * history (drop the entry when it's `""`), as the relay's `onInterrupt` does for replies: it may come after
+   * `onSpoken`. A comment cut before its audio started goes again whole once the caller is done, with no call.
+   */
+  onInterrupt?: (heard: string, turn: ScreenEventsTurn) => void;
   /** Default: logged. */
   onError?: (err: unknown) => void;
 };
@@ -1117,9 +1159,10 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
       const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
       let built: Promise<AgentPart[]> | undefined;
       const content = () => (built ??= contentOf(events, prompt, true));
+      const turn: ScreenEventsTurn = { prompt, content, events, who: { conversationId, subject: woke.subject, woken: true } };
       try {
-        const text = await opts.turn({ prompt, content, events, who: { conversationId, subject: woke.subject, woken: true } });
-        return { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
+        const text = await opts.turn(turn);
+        return { turn, events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
       } catch (err) {
         held = [...events, ...held];
         throw err;
@@ -1134,7 +1177,11 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     // The caller often opens the link while the agent is still explaining: "I see you have it open" waits for the end
     // of that reply instead of cutting it off. Anything else that woke it in the batch preempts as usual.
     const openOnly = !ran.events.some((e) => e.wake && e.type !== "opened");
-    const sent = await relay.say(ran.text, { preempt: !openOnly && (opts.preempt ?? true), onPlay: (at) => heard(at) });
+    const sent = await relay.say(ran.text, {
+      preempt: !openOnly && (opts.preempt ?? true),
+      onPlay: (at) => heard(at),
+      onInterrupt: (h) => opts.onInterrupt?.(h, ran.turn),
+    });
     if (!sent) return;
     const sentAt = Date.now();
     // The relay always calls onPlay: when the audio starts, or after its audioTimeoutMs without knowing.
