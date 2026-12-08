@@ -173,13 +173,17 @@ await check("live: an older revision never rolls the screen back, from an action
   const { screen, close } = await open();
   await pending().answer(200, { revision: 3, data: { note: "c" } });
   // An action answered with what the agent had set at revision 2: its data loses to the poll's newer field.
-  calls = [];
   const send = g.fetch as typeof fetch;
   g.fetch = (input: string, init?: RequestInit) =>
     String(input).endsWith("/events") && init?.method === "POST" ? Promise.resolve(json(200, { data: { note: "b", extra: 7 }, live: { revision: 2, data: { note: "b" } } })) : send(input, init);
   await act(async () => void (await screen.current!.emit("touched", {})));
   g.fetch = send;
   assert.deepEqual(screen.current?.data, { note: "c", extra: 7 });
+  // A reload answered with the agent's fields at revision 2: the screen's own data is fresh, the agent's field stays at 3.
+  reloads.push({ surface: "board", locale: "en", data: { note: "b", extra: 9 }, live: { revision: 2, data: { note: "b" } } });
+  await act(async () => void (await screen.current!.reload()));
+  assert.deepEqual(screen.current?.data, { note: "c", extra: 9 }, "the reload's revision 2 is older than the poll's 3");
+  assert.equal(pending().url.searchParams.get("after"), "3");
   // An action answered at a newer revision than the poll has seen wins, and the next poll asks after it.
   g.fetch = (input: string, init?: RequestInit) =>
     String(input).endsWith("/events") && init?.method === "POST" ? Promise.resolve(json(200, { data: { extra: 8 }, live: { revision: 5, data: { note: "e" } } })) : send(input, init);
@@ -242,6 +246,11 @@ await check("backoff: the tab coming back ends the pause too; the wait caps at 3
   visibility = "visible";
   await act(async () => void win.document.dispatchEvent(new win.Event("visibilitychange")));
   await settle();
+  // Back: asks at once, and the count starts over: the next failure waits 2 s, not 30.
+  await pending().answer(500, {});
+  await tick(1999);
+  assert.equal(lives.length, 0);
+  await tick(1);
   pending();
   await close();
 });
@@ -297,18 +306,19 @@ await check("host cuts: after 3 full holds the wait doubles back, up to 90% of t
   const { close } = await open();
   await tick(10_000);
   await pending().answer(504, {});
-  const hold = async (ms: number) => {
+  let revision = 1;
+  const hold = async (ms: number, change = false) => {
     const l = pending();
     await tick(ms);
-    await l.answer(200, {});
+    await l.answer(200, change ? { revision: ++revision, data: { note: `n${revision}` } } : {});
   };
-  // Two full holds aren't enough.
+  // Two full holds aren't enough, and an answer with a change after the whole wait doesn't count as a third.
   await hold(6000);
   await hold(6000);
+  await hold(6000, true);
   assert.equal(wait(pending()), "6000");
   await hold(6000);
   assert.equal(wait(pending()), "9000", "doubled, under 90% of the 10 s cut");
-  // An answer with a change doesn't count as a full hold.
   for (let i = 0; i < 3; i++) await hold(9000);
   assert.equal(wait(pending()), "9000", "never past the ceiling");
   await close();
