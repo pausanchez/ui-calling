@@ -1,7 +1,7 @@
 {
   "name": "@ui-calling/twilio",
   "version": "0.1.0-preview.3",
-  "description": "Open ui-calling screens from a Twilio voice agent: ConversationRelay turn-taking, TwiML, the link by SMS, webhook signatures. No SDK dependency.",
+  "description": "Open ui-calling screens from a Twilio voice agent: ConversationRelay turn-taking, TwiML, the link by SMS, webhook signatures, and a simulated call to check it all locally. No SDK dependency.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -35,6 +35,11 @@
       "ui-calling-source": "./src/sms.ts",
       "types": "./dist/sms.d.ts",
       "default": "./dist/sms.js"
+    },
+    "./testing": {
+      "ui-calling-source": "./src/testing.ts",
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -50,7 +55,8 @@
     "entry": {
       "index": "src/index.ts",
       "voice": "src/voice.ts",
-      "sms": "src/sms.ts"
+      "sms": "src/sms.ts",
+      "testing": "src/testing.ts"
     },
     "format": [
       "esm"

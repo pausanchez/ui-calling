@@ -20,8 +20,11 @@ export type SmsOptions = {
  *
  * ```ts
  * const run = await ui.runTool(name, input, who);
- * if (run.ok && !run.silent) await sendSms(credentials, { to: caller, from: number, body: `${run.summary}: ${run.link.url}` });
+ * // The label is the link's text in the caller's language ("Elegir hora"); `run.summary` is English, for the agent.
+ * if (run.ok && !run.silent) await sendSms(credentials, { to: caller, from: number, body: `${run.link.label}: ${run.link.url}` });
  * ```
+ *
+ * To try it without an account, pass `{ fetch }`: `fakeTwilioApi()` from `@ui-calling/twilio/testing` keeps the texts.
  */
 export async function sendSms(credentials: TwilioCredentials, sms: SmsOptions, opts?: FetchOption): Promise<{ sid: string; status: string }> {
   if (!sms.from && !sms.messagingServiceSid) throw new Error("Pass `from` (your Twilio number) or `messagingServiceSid`");

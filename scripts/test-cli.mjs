@@ -264,7 +264,12 @@ try {
 
   // A plain Express app: the Node handler, the screens' page, and a .gitignore when there's none.
   const ex = project("init-express", { scripts: { dev: "tsx watch server.ts" }, dependencies: { express: "5" } });
-  const exOut = run(ex, "init", "--time-zone", "Europe/Madrid");
+  // A voice agent texts the link: --deliver sms, never "message" (the model would read the URL out on the call).
+  assert.match(fails(ex, "init", "--deliver", "whatsapp"), /--deliver is "button", "message" or "sms"/);
+  const exOut = run(ex, "init", "--time-zone", "Europe/Madrid", "--deliver", "sms");
+  assert.match(read("init-express", "server/ui.ts"), /deliverLinks: "sms"/);
+  assert.match(read("init-express", "server/ui.ts"), /"sms": your code texts the link/);
+  assert.doesNotMatch(read("init-express", "server/ui.ts"), /\(MCP, SMS\)/);
   assert.match(exOut, /Setting up ui-calling for Express/);
   assert.match(exOut, /uiCallingNodeHandler\(ui, \{ dev:/);
   assert.match(exOut, /before any body parser/);
@@ -328,6 +333,23 @@ try {
   assert.match(run(nn, "new", "payslip"), /server\/ui\.ts and ui-calling\/surface-screen\.tsx still import/);
   assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/payslip\.server\.ts";/);
   nodeEsm.push("init-express-nodenext");
+  // The voice-agent recipe as a newcomer follows it (UIC-41..46): init --deliver sms, new, its two files pasted in.
+  // The final typecheck covers them; the check runs a whole simulated call, with no API key and no network.
+  const voice = project("voice-agent", { type: "module", dependencies: { express: "5" } });
+  assert.match(run(voice, "init", "--deliver", "sms"), /npx ui-calling guide voice-agent/);
+  run(voice, "new", "pick-slot");
+  const recipe = readFileSync(join(root, "packages/cli/recipes/voice-agent.md"), "utf8");
+  for (const file of ["server/voice.ts", "server/voice.check.ts"]) {
+    const block = recipe.match(new RegExp("```ts\\n(// " + file.replace(/\./g, "\\.") + ":[^]*?)```"))?.[1];
+    assert.ok(block, `voice-agent.md has a \`${file}\` block`);
+    writeFileSync(join(voice, file), block);
+  }
+  const env = { ...process.env, ANTHROPIC_API_KEY: "", TWILIO_ACCOUNT_SID: "" };
+  const checked = execFileSync("npx", ["tsx", "-C", "ui-calling-source", "server/voice.check.ts"], { cwd: voice, stdio: "pipe", env }).toString();
+  assert.match(checked, /^ok: /m, checked);
+  assert.match(checked, /\[sms to \+34600000001\] Abrir: http:\/\/localhost:\d+\/s\//, "the SMS has the link's label, in the caller's language");
+  nodeEsm.push("voice-agent");
+  console.log("ok         voice-agent recipe: its server typechecks and passes its own check");
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
   const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {

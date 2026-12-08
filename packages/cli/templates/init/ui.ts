@@ -16,7 +16,8 @@ export const ui = createUiCalling({
   // Sessions, events and files: see store.ts, which your own server code can use too.
   store,
   // "button": your code shows each link (a WhatsApp button, a button in your own web chat), so it never depends on the
-  // model. "message": the model writes the URL in its reply, for channels you can't attach a button to (MCP, SMS).
+  // model. "message": the model writes the URL in its reply, for channels you can't attach a button to (MCP).
+  // "sms": your code texts the link (a voice call, or SMS): the model never sees the URL, so it can't read one out.
   deliverLinks: "__DELIVER__",
   // The business's time zone: times the agent reads are written in it (see moment.time() in summarize).
   timeZone: "__TIME_ZONE__",

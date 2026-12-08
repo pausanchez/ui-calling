@@ -166,7 +166,17 @@ export type SurfaceLink = {
 
 /** The outcome of `runTool`: what to send back to the model, and the link if one was made. */
 export type ToolRun =
-  | { ok: true; silent?: false; content: string; link: SurfaceLink; summary?: string }
+  | {
+      ok: true;
+      silent?: false;
+      content: string;
+      link: SurfaceLink;
+      /**
+       * What the screen shows, as `summarize` wrote it: English, for the agent. Never show it to the user (an SMS, a
+       * button): use `link.label`, in the session's language.
+       */
+      summary?: string;
+    }
   /** The model called `stay_silent` on a woken turn: send nothing to the user this turn, whatever text follows. */
   | { ok: true; silent: true; content: string; reason: string }
   | { ok: false; content: string; error: { code: string; message: string } };

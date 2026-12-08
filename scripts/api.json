@@ -113,6 +113,11 @@
   "@ui-calling/twilio/sms": [
     "sendSms"
   ],
+  "@ui-calling/twilio/testing": [
+    "fakeTwilioApi",
+    "simulateCall",
+    "twilioSignature"
+  ],
   "createUiCalling()": [
     "agentContent",
     "call",
