@@ -454,10 +454,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   const MS_PER_LETTER = 80;
   const PAUSE_MS = 1300;
   /**
-   * How long after its audio ends a `tokensPlayed` report comes: 0.4 s and 1.4 s on a recorded call. Twilio sends no
-   * time with it, so pacing takes its audio to have ended this long before the report: the least seen, so the
-   * estimate is never ahead of the audio (more would send early on call A, and a comment would wait behind one more
-   * sentence), and runs at most about 1 s late instead of 1.4 s.
+   * How long after its audio ends a `tokensPlayed` report usually comes: 0.4 s and 1.4 s on the paced call. Twilio
+   * sends no time with it, so pacing takes its audio to have ended this long before the report. It's an estimate:
+   * with the least lag seen, a report 0.4–1.4 s late puts it at most about 1 s behind the audio (1.4 s without), and
+   * more would send early on the paced call, where a comment would wait behind one more sentence. A report that comes
+   * before its audio ends (one did on call A) puts it ahead, as it did before.
    */
   const REPORT_LAG_MS = 400;
 
@@ -614,7 +615,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
    * When the audio at Twilio is estimated to end. The sentence playing counts from the last report
    * inside it, or from when it started; each one after it follows a short gap, or starts once it has been made.
    * Reports come 0.4–1.4 s after their audio, so they count from `REPORT_LAG_MS` before they came: this runs up to
-   * 1 s late, and Twilio has that much less than `aheadMs` left when the next sentence goes. `speechMs` estimating
+   * 1 s late (or ahead, after a report that came before its audio ended), and Twilio has that much less than `aheadMs` left when the next sentence goes. `speechMs` estimating
    * fast (0.4 s at a comma, against up to 1.8 s on calls) makes up for it.
    */
   function queuedUntil(): number | undefined {
@@ -737,6 +738,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     // One character at a time, as advance() reads our text: "İ" and a final "Σ" lowercase differently in a string.
     const words = [...segment.normalize("NFC")].filter((c) => WORD.test(c)).map((c) => c.toLowerCase());
     const endsInMark = /[^\p{L}\p{N}\s]\s*$/u.test(segment);
+    // Two clocks: `lastSegmentAt` is when reports arrive (stall estimates and `onPlay` times count from it, as before);
+    // `reportAt` and `startAts` below are when the audio is estimated to have ended, for `queuedUntil()`.
     const at = lastSegmentAt;
     lastSegmentAt = now;
     if (!words.length) return;
@@ -758,14 +761,15 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       begin(m, Math.max(m.sentAt, at || m.sentAt));
       m.reportedFrom = m.pos;
       m.pos = step.end;
-      m.reportAt = Math.max(heardAt, m.sentAt);
-      // The sentences after the last one this report finished started when its audio ended, once they had been sent.
-      m.ends.forEach((e, i) => e <= m.pos && i + 1 < m.ends.length && (m.startAts[i + 1] ??= Math.max(heardAt, m.sentAts[i + 1]!)));
+      m.reportAt = Math.max(heardAt, m.sentAt + 400);
+      // The sentences after the last one this report finished started when its audio ended, but not before they could
+      // play: sent, plus the 400 ms `queuedUntil()` gives text to speech everywhere else.
+      m.ends.forEach((e, i) => e <= m.pos && i + 1 < m.ends.length && (m.startAts[i + 1] ??= Math.max(heardAt, m.sentAts[i + 1]! + 400)));
       rest = rest.slice(step.used);
       if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
       playedOut = msgs.shift()!.text;
       // The next message, already at Twilio, follows without a gap.
-      if (msgs[0]) (msgs[0].startAts[0] ??= Math.max(heardAt, msgs[0].sentAt)), begin(msgs[0], now);
+      if (msgs[0]) (msgs[0].startAts[0] ??= Math.max(heardAt, msgs[0].sentAt + 400)), begin(msgs[0], now);
     }
     pump();
   }
