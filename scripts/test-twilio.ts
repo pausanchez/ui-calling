@@ -1347,7 +1347,7 @@ await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one 
 });
 
 /** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
-async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.") {
+async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true) {
   const form = defineSurface({
     name: "case_form",
     description: "Lets the caller attach the invoice of their billing problem.",
@@ -1370,7 +1370,7 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   const c = fakeCall();
   const turns: ScreenEventsTurn[] = [];
   const start = () =>
-    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen: true, turn: (t) => (turns.push(t), answer) });
+    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen, turn: (t) => (turns.push(t), answer) });
   /** Holds the conversation's turn, as the caller's own turn would, until the returned function is called. */
   const hold = () => {
     let release!: () => void;
@@ -1469,4 +1469,67 @@ await check("speakScreenEvents wakeOnOpen: stop() while the open's turn waits fo
   await tick(20);
   assert.equal(turns.length, 0);
   assert.deepEqual(c.tokens(), []);
+});
+
+await check("speakScreenEvents unseen(): an open before the caller speaks is in their turn, and not again in the next wake", async () => {
+  const { ui, token, turns, start } = await openCall("CA8", "Ya veo la factura.", false);
+  const screen = start();
+  assert.equal(await screen.unseen(), "", "nothing yet");
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await tick(20);
+  assert.equal(turns.length, 0, "an open doesn't wake it without wakeOnOpen");
+  const pending = await screen.unseen();
+  assert.match(pending, /<ui_events/);
+  assert.match(pending, /User opened the screen/);
+  assert.match(pending, /\] left:/, "the caller's turn hears they left it too");
+  assert.doesNotMatch(pending, /phone call|stay_silent/, "not a woken turn");
+  assert.equal(await screen.unseen(), "", "read once");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["invoice_attached"], "the wake doesn't read the open again");
+  screen.stop();
+});
+
+await check("speakScreenEvents unseen(): what a wake read isn't returned, and what the caller's turn read doesn't wake", async () => {
+  const { ui, token, turns, start, hold } = await openCall("CA9", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "invoice_attached"]);
+  assert.equal(await screen.unseen(), "", "the wake read them");
+
+  // The caller's turn holds the conversation, the tap's wake waits for it, and unseen() inside it reads the tap.
+  const release = hold();
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "invoice_attached", {});
+  await tick(5);
+  const pending = await screen.unseen();
+  assert.match(pending, /Typed a note/);
+  assert.match(pending, /Attached the invoice/);
+  assert.doesNotMatch(pending, /User opened the screen/, "the wake read it");
+  release();
+  await tick(20);
+  assert.equal(turns.length, 1, "the waiting wake finds nothing new: the caller's turn already told the agent");
+  screen.stop();
+});
+
+await check("speakScreenEvents unseen(): leaves out events from before the call; stop() works as before", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA10", "Ya veo la factura.", false);
+  await ui.emit(token, "opened");
+  await tick(5);
+  const screen = start();
+  assert.equal(typeof screen, "function", "still callable as the stop function");
+  assert.equal(await screen.unseen(), "", "the open was before the call");
+  await ui.emit(token, "note_typed", {});
+  screen(); // the old way
+  assert.equal(await screen.unseen(), "", "nothing once stopped");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 0);
+  assert.deepEqual(c.tokens(), []);
+  screen.stop(); // twice is fine
 });

@@ -98,7 +98,7 @@ import { STAY_SILENT } from "@ui-calling/core";
 import { speakScreenEvents } from "@ui-calling/twilio/voice";
 
 // In onSetup, once you know the call:
-const stop = speakScreenEvents(ui, relay, {
+const screen = speakScreenEvents(ui, relay, {
   conversationId: setup.callSid,
   turn: async ({ prompt, who }) => {
     // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
@@ -112,10 +112,19 @@ const stop = speakScreenEvents(ui, relay, {
     return text;
   },
 });
-ws.on("close", () => (stop(), relay.close()));
+ws.on("close", () => (screen.stop(), relay.close()));
 ```
 
 `answer()` above already runs in `ui.turn`, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
+
+Events that don't wake the agent (opening the link, leaving it, coming back, a step without `wake`) reach it only with the next woken turn, so when the caller asks "I have it open, do you see it?" the agent doesn't know yet. Give the caller's own turn what happened on the screen since the agent last looked: prepend `await screen.unseen()` to their prompt in `answer()`.
+
+```ts
+const events = await screen.unseen(); // "" when nothing new
+history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
+```
+
+It's `formatEventsForAgent(events, { channel: "voice" })`, and it shares the cursor with the woken turns: an event the caller's turn read doesn't wake a turn of its own afterwards, and one a woken turn already read isn't returned again. Events from before the call stay out. Check: `scripts/test-twilio.ts`, "speakScreenEvents unseen()".
 
 Opening the link doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` and the first `opened` of each link runs a turn too, with the same rules as a tap (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining, so the line waits for the end of that reply. When nothing else happened on the screen yet, the prompt tells the agent the caller just opened it: it says one short line ("I see you have it open: start with the invoice") or calls `stay_silent`. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link. Check: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
 
