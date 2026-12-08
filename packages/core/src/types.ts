@@ -76,6 +76,8 @@ export type UiEvent = {
   at: string;
   /** False when the event's definition leaves its payload out of what the agent reads (`includePayload: false`). */
   payloadForAgent?: boolean;
+  /** The files the event's payload points at (its definition's `files`), in payload order: what they are, never their bytes. */
+  files?: UiFileRef[];
   /** The link's `traceparent` (`traceContext`), so a turn this event wakes can join the trace the link started in. */
   traceparent?: string;
 };

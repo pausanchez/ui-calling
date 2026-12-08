@@ -159,7 +159,7 @@ function Steps({ data }: { data: Data }) {
 - **The furthest step isn't a free pass.** A user can go back and change an answer so a later step is needed again (a reason changed to "damaged" now needs photos). Cap how far they can jump at the first step with a missing answer, as above, and check everything again in the last handler.
 - **A skipped step can be the saved one.** If the draft's step dropped out of the path, `path.indexOf` gives -1; count it by its place in the full order, as `saved` does above.
 - **Resuming must not re-apply a prefill** over the user's own choice. See [prefill](prefill.md).
-- **Photos in a draft:** a draft outlives its link. `ctx.files(ids)` accepts this user's uploads from earlier links to the same surface, so the draft's photo IDs still work when the agent opens the screen again. See [file-upload](file-upload.md).
+- **Photos in a draft:** a draft outlives its link. an event's `files` (and `ctx.files(ids)`) accept this user's uploads from earlier links to the same surface, so the draft's photo IDs still work when the agent opens the screen again. See [file-upload](file-upload.md).
 - **Where drafts live:** in your database. In memory, a restart loses them; in a JSON file inside the project, `next dev` reloads the page on every save.
 
 ## In the ui-calling repo

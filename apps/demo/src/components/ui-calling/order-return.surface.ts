@@ -70,7 +70,9 @@ export const orderReturn = defineSurface({
     ),
     photos_added: event(z.object({ photos: z.array(z.string()).max(5) }), {
       describe: (p) => `Step 3 of 5: attached ${p.photos.length} photo${p.photos.length === 1 ? "" : "s"}`,
-      reasons: ["unknown_photo", "photos_required"],
+      // The runtime checks every ID is this user's upload ("unknown_file" otherwise) and lists the files for the agent.
+      files: ["photos"],
+      reasons: ["photos_required"],
     }),
     pickup_chosen: event(z.object({ refund, date: z.string(), window: z.string() }), {
       describe: (p) => `Step 4 of 5: chose ${p.refund.replace("_", " ")} as refund and pickup on ${p.date}, ${p.window}`,
