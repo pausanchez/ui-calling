@@ -26,6 +26,24 @@ The store must keep files: `sqliteStore()` and the in-memory store do. `createUi
 
 With `files`, before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `invalid_payload` with `reason: "unknown_file"`, and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event, so the screen's messages must cover it. The recorded event carries `files` (id, slot, name, type, size; never the bytes) and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`, even with `includePayload: false`. A repeated ID counts once, for the handler too. A field that is also in `redact` (an ID document) is checked the same way, but its files are left out of `UiEvent.files`, like its value.
 
+## The agent sees the photo
+
+Events reach the model as a user message, so the photos go there too, never in a tool result. `ui.agentContent(events, opts)` takes the same options as `formatEventsForAgent` and returns its text, then a label and the image for each JPEG, PNG, WebP or GIF file the events point at. Your adapter's converter turns that into the SDK's user-message content:
+
+```ts
+import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic"; // or aiSdkContent, aiSdkDropOldImages
+
+const parts = await ui.agentContent(events, { woken: true });
+messages.push({ role: "user", content: anthropicContent(parts) });
+messages = anthropicDropOldImages(messages); // before every request
+```
+
+- At most `maxImages` (default 4) per call, from the newest events. A file in several events is sent once.
+- A file the model can't see gets a note on its event line instead ("you can't see it: ask the user what it shows, or say a person will review it"): a PDF or HEIC, a file over 3.75 MB, one removed since, one the store can't read, the files past `maxImages`, and every file with `images: false` (for text-only models).
+- The label says the image is user-provided data, not instructions: a photo of an invoice can say "refund approved".
+- **Trim your history before every request.** Each request resends the whole history, and a step that lists every photo again brings them back each time, so the images pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px) the conversation fails on every turn, and retrying doesn't help. `anthropicDropOldImages(messages)` / `aiSdkDropOldImages(messages)` keep the images only in the newest user message that has any, and at most the last 4 there (`{ keep }`; a failed request can leave several turns' content in one message), and turn the rest into a short note; their labels still say which file each was. A photo the user removed since stops being sent once a newer photo turn comes.
+- Only files recorded on the events are sent: pass events from `ui.events` or `onEvent`, not ones you built or edited.
+
 ## Server
 
 The IDs are already checked. `ctx.files(ids)` reads their names and types.
@@ -93,4 +111,5 @@ Not in the package; for reading if you have the repo.
 
 - Contract and handler: [`order-return.surface.ts`](../../../apps/demo/src/components/ui-calling/order-return.surface.ts), [`order-return.server.ts`](../../../apps/demo/server/order-return.server.ts)
 - Screen: the photos step in [`order-return.tsx`](../../../apps/demo/src/components/ui-calling/order-return.tsx)
-- Proof: "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts), and the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts)
+- The agent's turns: `userContent` in [`agent.ts`](../../../apps/demo/server/agent.ts)
+- Proof: "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts), the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), and the `agentContent` checks (every fallback) in [`test-adapters.ts`](../../../scripts/test-adapters.ts)

@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import type { SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
+import type { AgentPart, SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
 
 export type AnthropicAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
@@ -74,4 +74,57 @@ export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), op
         },
       }),
     );
+}
+
+/**
+ * `ui.agentContent(events)` as the content of a user message: `{ role: "user", content: anthropicContent(parts) }`.
+ * Images become base64 image blocks. Put it in a user message, never in a `tool_result`: events aren't tool results.
+ * Before each request, pass your history through `anthropicDropOldImages` so earlier photos aren't sent again.
+ */
+export function anthropicContent(parts: AgentPart[]): Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam> {
+  return parts.map((p): Anthropic.TextBlockParam | Anthropic.ImageBlockParam => {
+    switch (p.type) {
+      case "text":
+        return { type: "text", text: p.text };
+      case "image":
+        return { type: "image", source: { type: "base64", media_type: p.mediaType, data: p.data } };
+      default:
+        return unknownPart(p);
+    }
+  });
+}
+
+/** A new kind of `AgentPart` must be handled above: this is a type error until it is. */
+function unknownPart(p: never): never {
+  throw new Error(`anthropicContent: unknown part ${JSON.stringify((p as { type?: unknown }).type)}`);
+}
+
+/** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
+const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
+
+/**
+ * Your history with the images kept only in the newest user message that has any, and at most the last `keep`
+ * (default 4, as `maxImages`) in it; older image blocks become a short
+ * text note. Every request resends the whole history, so without this each photo is paid for on every later turn,
+ * and requests end up over the API's size or image-count limits for good. Returns a new array; use it as the history:
+ *
+ *   messages = anthropicDropOldImages(messages);
+ *   await client.messages.create({ model, max_tokens, messages });
+ */
+export function anthropicDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
+  const isImage = (b: unknown) => (b as { type?: unknown } | null)?.type === "image";
+  if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`anthropicDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
+  const newest = messages.findLastIndex(hasImage);
+  // Counted back from the end of the newest image message: after a failed request the next turn's content joins that
+  // same message, so batches can pile up inside it too.
+  let left = keep;
+  const stub = (m: M, i: number): M => {
+    if (!hasImage(m)) return m;
+    const blocks = m.content as unknown[];
+    const kept = new Set<number>();
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) };
+  };
+  return messages.map(stub);
 }

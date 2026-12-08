@@ -56,11 +56,15 @@
     "postgresStore"
   ],
   "@ui-calling/anthropic": [
+    "anthropicContent",
+    "anthropicDropOldImages",
     "anthropicRunnableTools",
     "anthropicToolResult",
     "anthropicTools"
   ],
   "@ui-calling/ai-sdk": [
+    "aiSdkContent",
+    "aiSdkDropOldImages",
     "aiSdkTools"
   ],
   "@ui-calling/openai": [
@@ -102,6 +106,7 @@
     "sendSms"
   ],
   "createUiCalling()": [
+    "agentContent",
     "call",
     "deleteFile",
     "device",
