@@ -6,7 +6,7 @@ Full example: the photos step of the demo's `order_return`.
 
 ## Contract
 
-Declare a slot. The screen uploads into it; the event only carries file IDs.
+Declare a slot. The screen uploads into it; the event only carries file IDs, and its `files` names the payload fields that hold them.
 
 ```ts
 defineSurface({
@@ -15,21 +15,24 @@ defineSurface({
   events: {
     photos_added: event(z.object({ photos: z.array(z.string()).max(5) }), {
       describe: (p) => `Step 3 of 5: attached ${p.photos.length} photo${p.photos.length === 1 ? "" : "s"}`,
+      files: ["photos"], // a field holding one ID (string) or several (string[]); a typo doesn't compile
+      reasons: ["photos_required"],
     }),
   },
 });
 ```
 
-The store must keep files: `sqliteStore()` and the in-memory store do. `createUiCalling` refuses to start otherwise.
+The store must keep files: `sqliteStore()` and the in-memory store do. `createUiCalling` refuses to start otherwise, and when an event lists `files` on a surface without file slots.
+
+With `files`, before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `invalid_payload` with `reason: "unknown_file"`, and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event, so the screen's messages must cover it. The recorded event carries `files` (id, slot, name, type, size; never the bytes) and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`.
 
 ## Server
 
-`ctx.files(ids)` returns the files this user may use: uploaded through this link, or through their earlier links to the same surface. Compare lengths, so an ID from anyone else is refused.
+The IDs are already checked. `ctx.files(ids)` reads their names and types.
 
 ```ts
 photos_added: async ({ photos }, ctx) => {
   const files = await ctx.files(photos);
-  if (files.length !== photos.length) throw new SurfaceError("unknown_photo", "A photo isn't from this screen", { refused: true });
   if (files.length === 0) throw new SurfaceError("photos_required", "Damaged items need at least one photo", { refused: true });
   return saveDraft(id, ctx.subject, { photos: files.map((f) => ({ id: f.id, name: f.name })) }, "pickup");
 },
@@ -78,7 +81,8 @@ By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `
 
 ## Watch out
 
-- **Uploading records no event.** The step that uses the files reports them, so the agent reads "attached 2 photos", not one line per upload.
+- **A stored upload records no event.** The step that uses the files reports them, so the agent reads "attached 2 photos", not one line per upload.
+- **A refused upload is recorded, quietly.** When `ui.upload` refuses a file (`file_too_large`, `file_type_not_allowed`, `too_many_files`…), the agent gets an `error` event (`action: "upload:photos"`, the reason as its `code`) on its next turn. It doesn't wake the agent, in a chat or on a call: the screen explains it to the user, who is still there.
 - **`image/*` never matches SVG,** which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP.
 - **Next.js serves GET, POST and DELETE** on the API route; `init` writes all three. Without DELETE, removing a photo fails.
 - **Big files:** `sqliteStore()` keeps files as blobs in the same database, fine for photos on one machine. For more, implement `putFile`, `getFile`, `listFiles` and `deleteFile` on object storage.

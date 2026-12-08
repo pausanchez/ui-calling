@@ -1,7 +1,7 @@
 // In-process smoke test of the whole loop: chat → link → screen events → agent context.
 // No ports, no API key (scripted agent). Run: npm run smoke -w @ui-calling/demo
 import assert from "node:assert/strict";
-import type { UiEvent } from "@ui-calling/core";
+import { formatEventsForAgent, type UiEvent } from "@ui-calling/core";
 
 process.env.AGENT = "scripted";
 process.env.ABANDON_AFTER_MS = "0";
@@ -214,11 +214,27 @@ await check("returns: photos upload through the link, a step only takes this use
   const up = await app.request(`/api/ui/sessions/${t}/files/photos`, { method: "POST", body });
   assert.equal(up.status, 200);
   const { file } = (await up.json()) as { file: { id: string } };
-  assert.equal((await event(t, "photos_added", { photos: [file.id, "someone-elses"] })).json.reason, "unknown_photo");
+  // A file that isn't a photo: refused, and the agent reads it on its next turn without being woken.
+  const agentSaid = (await chat()).chat.filter((m) => m.from === "agent").length;
+  const notPhoto = new FormData();
+  notPhoto.append("file", new Blob(["%PDF-1.4"], { type: "application/pdf" }), "label.pdf");
+  const rejected = await app.request(`/api/ui/sessions/${t}/files/photos`, { method: "POST", body: notPhoto });
+  assert.equal(((await rejected.json()) as Json).reason, "file_type_not_allowed");
+  await settled(CONVERSATION);
+  const rejection = (await chat()).timeline.filter((e) => e.kind === "error").at(-1)!;
+  const { action, code } = rejection.payload as { action: string; code: string };
+  assert.deepEqual([action, code, rejection.wake], ["upload:photos", "file_type_not_allowed", false]);
+  assert.match(formatEventsForAgent([rejection]), /Attempted: upload "label\.pdf" \(application\/pdf, 8 B\) into "photos"\. file_type_not_allowed/);
+  assert.equal((await chat()).chat.filter((m) => m.from === "agent").length, agentSaid, "a rejected upload doesn't wake the agent");
+  // The runtime checks the IDs (the event's `files`): the handler never sees someone else's.
+  assert.equal((await event(t, "photos_added", { photos: [file.id, "someone-elses"] })).json.reason, "unknown_file");
   const ok = await event(t, "photos_added", { photos: [file.id] });
   assert.equal(ok.json.data.draft.step, "pickup");
   assert.deepEqual(ok.json.data.uploaded.map((f: Json) => f.id), [file.id]);
-  assert.match((await lastEvent("photos_added")).state ?? "", /Photos: 1/);
+  const added = await lastEvent("photos_added");
+  assert.match(added.state ?? "", /Photos: 1/);
+  assert.deepEqual(added.files, [{ id: file.id, slot: "photos", name: "lid.jpg", type: "image/jpeg", size: 200 }]);
+  assert.match(formatEventsForAgent([added]), new RegExp(`files: "lid\\.jpg" \\(image/jpeg, 200 B, id ${file.id}\\)`));
   // The agent opens the screen again: the draft's photo is still there, through the new link.
   const again = token((await ui.call("show_order_return", { order_id: "A-0987" }, { conversationId: "again", subject: (await chat()).inbound!.subject })).url);
   assert.deepEqual((await call("GET", `/api/ui/sessions/${again}`)).json.data.uploaded.map((f: Json) => f.id), [file.id]);
@@ -455,7 +471,7 @@ await check("jobs: anyone can apply without linking; steps are quiet, the photo 
   body.append("file", new Blob([new Uint8Array(200).fill(7)], { type: "image/jpeg" }), "dni.jpg");
   const up = await app.request(`/api/ui/sessions/${t}/files/document`, { method: "POST", body });
   const { file } = (await up.json()) as { file: { id: string } };
-  assert.equal((await event(t, "document_added", { files: ["someone-elses"] })).json.reason, "unknown_photo");
+  assert.equal((await event(t, "document_added", { files: ["someone-elses"] })).json.reason, "unknown_file");
   assert.equal((await event(t, "document_added", { files: [file.id] })).json.data.draft.step, "review");
   const steps = (await chat()).timeline.filter((e) => e.surface === "job_application" && e.kind === "domain");
   assert.ok(steps.every((e) => !e.wake), "steps don't wake the agent");

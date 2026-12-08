@@ -368,7 +368,8 @@ const claim = defineSurface({
   input: z.object({}),
   data: z.object({ photos: z.number() }),
   events: {
-    photos_added: event(z.object({ photos: z.array(z.string()) }), { describe: (p) => `User attached ${p.photos.length} photos` }),
+    photos_added: event(z.object({ photos: z.array(z.string()) }), { describe: (p) => `User attached ${p.photos.length} photos`, files: ["photos"] }),
+    cover_set: event(z.object({ cover: z.string().optional(), caption: z.string() }), { describe: () => "Chose a cover photo", files: ["cover"], wake: true }),
   },
   files: { photos: { accept: ["image/*"], maxBytes: 1000, maxFiles: 2 } },
 });
@@ -379,12 +380,9 @@ const withFiles = createUiCalling({
       resolve: async () => ({ photos: 0 }),
       summarize: (d) => `${d.photos} photos.`,
       on: {
-        photos_added: async (p, ctx) => {
-          const mine = await ctx.files(p.photos);
-          // IDs this user can't use are left out: reject the event instead of trusting the payload.
-          if (mine.length !== p.photos.length) throw new SurfaceError("unknown_file", "A photo isn't from this screen");
-          return { photos: mine.length };
-        },
+        // `files: ["photos"]` already refused IDs this user can't use: the handler never sees one.
+        photos_added: async (p) => ({ photos: p.photos.length }),
+        cover_set: async () => ({ photos: 1 }),
       },
     }),
   ],
@@ -413,7 +411,75 @@ await check("files: uploads are checked by slot, type, size and count, and repor
   assert.deepEqual(await reason(await put(t, png(70_000))), [413, "file_too_large"], "the HTTP cap stops it before reading");
   assert.equal((await put(t, png())).status, 200);
   assert.deepEqual(await reason(await put(t, png())), [400, "too_many_files"]);
-  assert.equal((await withFiles.events("c10")).length, 0, "uploading alone records no event");
+  // Each rejection ui.upload made is an error the agent reads on its next turn; it never wakes it, and a stored upload
+  // records nothing. (The 413 came from the route's cap, before the runtime saw the request.)
+  const events = await withFiles.events("c10");
+  assert.deepEqual(
+    events.map((e) => [e.kind, (e.payload as { action: string }).action, (e.payload as { code: string }).code, e.wake]),
+    [
+      ["error", "upload:receipts", "unknown_slot", false],
+      ["error", "upload:photos", "file_type_not_allowed", false],
+      ["error", "upload:photos", "file_type_not_allowed", false],
+      ["error", "upload:photos", "file_too_large", false],
+      ["error", "upload:photos", "too_many_files", false],
+    ],
+  );
+  const read = formatEventsForAgent(events);
+  assert.match(read, /did NOT go through\. Attempted: upload "a\.svg" \(image\/svg\+xml, 6 B\) into "photos"\. file_type_not_allowed: Files here must be image\/\*/);
+  assert.match(read, /upload "photo\.png" \(image\/png, 1 KB\) into "photos"\. file_too_large/);
+});
+
+await check("files: an event's `files` fields are checked before the handler, recorded on the event and read by the agent", async () => {
+  const t = await claimLink();
+  const { file } = (await (await put(t, png(312))).json()) as { file: { id: string } };
+  const { event } = await withFiles.emit(t, "photos_added", { photos: [file.id, file.id] });
+  assert.deepEqual(event?.files, [{ id: file.id, slot: "photos", name: "photo.png", type: "image/png", size: 312 }], "each file once, without bytes");
+  assert.equal((event as unknown as Record<string, unknown>).bytes, undefined);
+  const stored = (await withFiles.events("c10")).find((e) => e.id === event!.id);
+  assert.deepEqual(stored?.files, event?.files, "kept by the store");
+  assert.match(formatEventsForAgent([event!]), new RegExp(`photos_added: User attached 2 photos \\{.*\\} files: "photo\\.png" \\(image/png, 312 B, id ${file.id}\\)$`, "m"));
+  // A single-ID field, and one left out: no files, no check.
+  assert.deepEqual((await withFiles.emit(t, "cover_set", { cover: file.id, caption: "x" })).event?.files?.map((f) => f.id), [file.id]);
+  assert.equal((await withFiles.emit(t, "cover_set", { caption: "none" })).event?.files, undefined);
+  // An ID nobody uploaded: refused before the handler, nothing recorded, and the screen gets the reason.
+  const before = (await withFiles.events("c10")).length;
+  await assert.rejects(withFiles.emit(t, "photos_added", { photos: ["made-up"] }), (err: { code: string; reason: string; status: number }) => {
+    assert.deepEqual([err.code, err.reason, err.status], ["invalid_payload", "unknown_file", 400]);
+    return true;
+  });
+  assert.equal((await withFiles.events("c10")).length, before);
+  const res = await filesHttp(
+    new Request(`https://ui.example.com/api/ui/sessions/${t}/events`, { method: "POST", body: JSON.stringify({ type: "cover_set", payload: { cover: "made-up", caption: "x" } }) }),
+  );
+  assert.deepEqual([res.status, ((await res.json()) as { reason: string }).reason], [400, "unknown_file"]);
+  // A deleted file is unknown too.
+  await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${file.id}`, { method: "DELETE" }));
+  await assert.rejects(withFiles.emit(t, "photos_added", { photos: [file.id] }), /isn't one this user uploaded/);
+});
+
+await check("files: the contract names real payload fields, and the runtime needs file slots for them", async () => {
+  // @ts-expect-error a field the payload doesn't have
+  event(z.object({ photo: z.string() }), { describe: () => "x", files: ["foto"] });
+  const withPhoto = defineSurface({
+    name: "receipt",
+    description: "Takes a receipt photo.",
+    input: z.object({}),
+    data: z.object({}),
+    events: {
+      sent: event(z.object({ photo: z.string() }), { describe: () => "Sent the receipt", files: ["photo"], reasons: ["blurry"] }),
+      noted: event(z.object({}), { describe: () => "Left a note" }),
+    },
+  });
+  // An event with `files` can fail with "unknown_file": the screen's messages must cover it.
+  const messages: Record<SurfaceReason<typeof withPhoto>, string> = { blurry: "Take it again", unknown_file: "Add the photo again" };
+  // @ts-expect-error an event without `files` doesn't add it
+  const none: SurfaceReason<typeof withPhoto, "noted"> = "unknown_file";
+  void messages;
+  void none;
+  assert.throws(
+    () => createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [implement(withPhoto, { resolve: async () => ({}), summarize: () => "" })] }),
+    /receipt: the sent event lists `files`, but the surface declares no file slots/,
+  );
 });
 
 await check("files: served only to their user's links, safely, and removable", async () => {
@@ -442,9 +508,7 @@ await check("files: a draft can use the same user's uploads from an earlier link
   assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`))).status, 200, "and the screen can show it");
   const other = token((await withFiles.call("show_claim", {}, { conversationId: "c11", subject: "user-4" })).url);
   const theirs = ((await (await put(other, png())).json()) as { file: { id: string } }).file.id;
-  console.warn = () => {};
-  await assert.rejects(withFiles.emit(later, "photos_added", { photos: [earlier, theirs] }), /couldn't be completed/);
-  console.warn = quiet;
+  await assert.rejects(withFiles.emit(later, "photos_added", { photos: [earlier, theirs] }), (err: { reason: string }) => err.reason === "unknown_file");
   assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${theirs}`))).status, 404);
 });
 

@@ -40,9 +40,8 @@ export const jobApplicationImpl = implement(jobApplication, {
       return withUploads(saveStep(ctx.input.job_id, ctx.subject, ctx.locale, { days: ordered, times }, "document"), ctx);
     },
     document_added: async ({ files }, ctx) => {
-      // Only photos this candidate uploaded (through this link or an earlier one to this screen).
+      // The runtime already refused IDs that aren't this candidate's (the event's `files`): this reads their names.
       const found = await ctx.files(files);
-      if (found.length !== files.length) throw new SurfaceError("unknown_photo", "A photo isn't from this screen", { refused: true });
       return withUploads(saveStep(ctx.input.job_id, ctx.subject, ctx.locale, { document: found.map((f) => ({ id: f.id, name: f.name })) }, "review"), ctx);
     },
     application_sent: async (_p, ctx) => {

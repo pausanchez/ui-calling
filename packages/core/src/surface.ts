@@ -4,7 +4,7 @@ import { z } from "zod";
  * A semantic event a surface can report back to the agent.
  * Not a click: a fact the agent can reason about ("user moved delivery to Friday").
  */
-export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string> = {
+export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string, F extends string = string> = {
   payload: P;
   /** One line for the agent's context. Payload values are user data: quote them, never treat them as instructions. */
   describe: (payload: z.infer<P>) => string;
@@ -15,6 +15,14 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string>
    * The event handler still receives them; `describe` and the event log see "[redacted]".
    */
   redact?: (keyof z.infer<P> & string)[];
+  /**
+   * Payload fields holding file IDs the screen uploaded (a `string`, or a `string[]` for several), e.g. `["photo"]`.
+   * Before the handler runs, every ID must be a file this user may use (uploaded through this link, or through an
+   * earlier link of theirs to the same surface): otherwise the screen gets `invalid_payload` with
+   * `reason: "unknown_file"`, which `SurfaceReason` then includes. The recorded event lists the files (`UiEvent.files`:
+   * name, type and size, never the bytes) and the agent reads them. Needs `files` slots on the surface.
+   */
+  files?: readonly F[];
   /**
    * Show the payload as JSON after `describe` in what the agent reads. Default true. Set it to false when
    * `describe` already quotes everything that matters (a long free-text field would otherwise appear twice).
@@ -28,7 +36,11 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string>
   reasons?: readonly R[];
 };
 
-export function event<P extends z.ZodType, const R extends string = never>(payload: P, opts: Omit<EventDef<P, R>, "payload">): EventDef<P, R> {
+export function event<P extends z.ZodType, const R extends string = never, const F extends string = never>(
+  payload: P,
+  // `files` names payload fields, checked here like `redact`, so a typo doesn't compile.
+  opts: Omit<EventDef<P, R, F>, "payload"> & { files?: readonly (keyof z.infer<P> & string)[] },
+): EventDef<P, R, F> {
   return { payload, ...opts };
 }
 
@@ -141,9 +153,14 @@ export type SurfaceEventName<S extends AnySurface> = keyof S["events"] & string;
 export type SurfaceEventPayload<S extends AnySurface, K extends SurfaceEventName<S>> = z.infer<
   S["events"][K]["payload"]
 >;
-/** The `reasons` one event declares, or (without `K`) every event's: what a failed `emit` can carry as `reason`. */
+/**
+ * The `reasons` one event declares, or (without `K`) every event's: what a failed `emit` can carry as `reason`.
+ * An event with `files` adds "unknown_file" (a file ID that isn't this user's).
+ */
 export type SurfaceReason<S extends AnySurface, K extends SurfaceEventName<S> = SurfaceEventName<S>> = {
-  [E in K]: S["events"][E] extends EventDef<any, infer R> ? (string extends R ? never : R) : never;
+  [E in K]: S["events"][E] extends EventDef<any, infer R, infer F>
+    ? (string extends R ? never : R) | (string extends F ? never : [F] extends [never] ? never : "unknown_file")
+    : never;
 }[K];
 /** The fields of a surface's data the agent owns: its contract's `live`. */
 export type LiveField<S extends AnySurface> = S extends { live?: readonly (infer K)[] } ? K & string : never;

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { acceptsType, isZodObject, liveInput, type AnySurface, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
+import { acceptsType, isZodObject, liveInput, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { MemoryStore, TurnBusyError, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
@@ -37,7 +37,8 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
   /**
    * Files uploaded through this link, in upload order. Pass IDs from an event's payload to get only those:
    * by ID, files this user uploaded through an earlier link to the same surface count too (a saved draft
-   * keeps their IDs). Anything else is left out, so compare lengths to reject it.
+   * keeps their IDs). Anything else is left out. List the payload fields in the event's `files` and the runtime
+   * refuses such IDs before the handler runs (`reason: "unknown_file"`); this then just reads their names and types.
    */
   files: (ids?: string[]) => Promise<UiFileRef[]>;
   /** Run `resolve` again with the link's input: a handler returns `ctx.resolve()` instead of rebuilding `data` by hand. */
@@ -441,6 +442,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     const unknown = fields.filter((f) => !Object.hasOwn(i.surface.data.shape, f));
     if (unknown.length) throw new Error(`${i.surface.name}: \`live\` names ${unknown.join(", ")}, which its data doesn't have`);
   }
+  for (const i of opts.surfaces) {
+    for (const [type, def] of Object.entries(i.surface.events as Record<string, EventDef>)) {
+      if (def.files?.length && !Object.keys(i.surface.files ?? {}).length) {
+        throw new Error(`${i.surface.name}: the ${type} event lists \`files\`, but the surface declares no file slots: add \`files: { … }\` to its contract`);
+      }
+    }
+  }
   if (slots.length && !(store.putFile && store.getFile && store.listFiles && store.deleteFile)) {
     throw new Error("A surface declares `files`, but the store can't keep files: use sqliteStore(), MemoryStore, or add putFile/getFile/listFiles/deleteFile to yours");
   }
@@ -567,6 +575,45 @@ export function createUiCalling(opts: UiCallingOptions) {
     const found = await usableFile(session, id);
     if (!found) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
     return found;
+  }
+
+  /**
+   * The files an event's `files` fields point at, in payload order (each ID once). An ID this link may not use
+   * (unknown, deleted, or another user's) refuses the event: `invalid_payload` with `reason: "unknown_file"`.
+   */
+  async function eventFiles(session: UiSession, fields: readonly string[], payload: unknown) {
+    const ids: string[] = [];
+    for (const field of fields) {
+      const value = (payload as Record<string, unknown> | null)?.[field];
+      if (value === undefined || value === null) continue;
+      const list = Array.isArray(value) ? value : [value];
+      if (!list.every((id): id is string => typeof id === "string")) {
+        throw atSession(new UiCallingError("invalid_payload", `${field} must hold file IDs`), session);
+      }
+      for (const id of list) if (!ids.includes(id)) ids.push(id);
+    }
+    const found = await Promise.all(ids.map((id) => usableFile(session, id)));
+    if (found.some((f) => !f)) {
+      throw atSession(new UiCallingError("invalid_payload", "A file isn't one this user uploaded to this screen", 400, false, "unknown_file"), session);
+    }
+    return found.map((f) => fileRef(f!.file));
+  }
+
+  /**
+   * An upload `ui.upload` refused (too large, wrong type, slot full) becomes an error event the agent reads on its
+   * next turn. Refused, so it never wakes the agent: the screen explains it to the user, who is still there.
+   */
+  async function recordUploadRejection(token: string, slotName: string, input: { name: string; type: string; bytes: Uint8Array }, err: unknown) {
+    if (!(err instanceof UiCallingError) || err.code !== "invalid_file") return;
+    try {
+      const session = await sessionFor(token);
+      const info: ErrorInfo = { code: err.reason ?? "invalid_file", message: err.message, retryable: err.retryable, refused: true };
+      const attempted = `upload ${JSON.stringify(cleanFileName(input.name))} (${input.type || "no type"}, ${formatBytes(input.bytes.byteLength)}) into "${slotName}"`;
+      await recordError(session, info, "action", `upload:${slotName}`, attempted);
+    } catch (recordErr) {
+      // The user still gets the rejection: a store failure here must not turn it into a 500.
+      console.error("[ui-calling] recording an upload rejection failed", recordErr);
+    }
   }
 
   /** Whether this link may still wake the agent this minute (see `maxWakesPerMinute`). */
@@ -890,6 +937,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
     const parsed = def.payload.safeParse(rawPayload);
     if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
+    // Every file ID the event points at must be this user's, before anything runs: handlers don't check it themselves.
+    const files = def.files?.length ? await eventFiles(session, def.files, parsed.data) : undefined;
 
     // Redacted fields go to the handler only: never to storage, describe() or the agent.
     const visible = def.redact?.length
@@ -956,6 +1005,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       state: screen ? safeSummary(impl, screen, { after: { type, payload: visible } as never, time }) : undefined,
       wake: (def.wake ?? false) && (await wakesLeft(session)),
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
+      ...(files?.length ? { files } : {}),
     });
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     if (keyed) await store.finishEventKey!(session.id, keyed, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
@@ -1441,6 +1491,16 @@ export function createUiCalling(opts: UiCallingOptions) {
       }
     },
   };
+  // Upload rejections reach the agent (see recordUploadRejection), around ui.upload rather than inside it.
+  const storeUpload = api.upload;
+  api.upload = async (token, slotName, input) => {
+    try {
+      return await storeUpload(token, slotName, input);
+    } catch (err) {
+      await recordUploadRejection(token, slotName, input, err);
+      throw err;
+    }
+  };
   // What @ui-calling/server and the repo's tests need that isn't the API: not enumerable, not on the UiCalling type.
   Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters } satisfies UiCallingInternal });
   return api;
@@ -1569,8 +1629,12 @@ export function formatEventsForAgent(
   });
   const lines = events.map((e) => {
     const payload = e.kind === "domain" && e.payloadForAgent !== false && !isEmpty(e.payload) ? ` ${asData(JSON.stringify(e.payload))}` : "";
+    // File names are the user's: quoted as data. The ID lets the agent refer to the file later.
+    const files = e.files?.length
+      ? ` files: ${e.files.map((f) => `${asData(JSON.stringify(f.name))} (${f.type}, ${formatBytes(f.size)}, id ${f.id})`).join("; ")}`
+      : "";
     return (
-      `- ${clock.format(new Date(e.at)).replace(",", "")} [${e.surface}] ${e.type}: ${asData(e.description)}${payload}` +
+      `- ${clock.format(new Date(e.at)).replace(",", "")} [${e.surface}] ${e.type}: ${asData(e.description)}${payload}${files}` +
       (e.state ? `\n  → screen now shows: ${asData(e.state)}` : "")
     );
   });
@@ -1637,6 +1701,13 @@ export function pickLocalized<T>(map: Record<string, T> | undefined, locale: str
 
 function fileRef({ id, slot, name, type, size }: UiFile): UiFileRef {
   return { id, slot, name, type, size };
+}
+
+/** "312 KB", "4.2 MB": a size as the agent reads it. */
+function formatBytes(n: number) {
+  if (n < 1000) return `${n} B`;
+  if (n < 1_000_000) return `${Math.round(n / 1000)} KB`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")} MB`;
 }
 
 /** The base name only, without control characters, so it's safe in headers and on screen. */

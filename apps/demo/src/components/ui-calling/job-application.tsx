@@ -43,7 +43,7 @@ const JOB_APPLICATION_MESSAGES = {
     failed: "That didn't go through. Your assistant already knows.",
     tryAgain: "Try again",
     // One message per reason the contract declares.
-    errors: { incomplete: "A step is missing. Go back and fill it in.", unknown_photo: "Upload the photo again." } satisfies Record<Reason, string>,
+    errors: { incomplete: "A step is missing. Go back and fill it in.", unknown_file: "Upload the photo again." } satisfies Record<Reason, string>,
     unavailable: "This page isn't available right now",
     unavailableBody: "Your assistant already knows and will follow up in the chat.",
     refused: "This job isn't open any more",
@@ -81,7 +81,7 @@ const JOB_APPLICATION_MESSAGES = {
     offline: "No hemos podido conectar. Comprueba tu conexión e inténtalo de nuevo.",
     failed: "No se ha podido completar. Tu asistente ya lo sabe.",
     tryAgain: "Reintentar",
-    errors: { incomplete: "Falta un paso. Vuelve atrás y rellénalo.", unknown_photo: "Vuelve a subir la foto." } satisfies Record<Reason, string>,
+    errors: { incomplete: "Falta un paso. Vuelve atrás y rellénalo.", unknown_file: "Vuelve a subir la foto." } satisfies Record<Reason, string>,
     unavailable: "Esta página no está disponible ahora mismo",
     unavailableBody: "Tu asistente ya lo sabe y te escribirá por el chat.",
     refused: "Esta oferta ya no está abierta",
