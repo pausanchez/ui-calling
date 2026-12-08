@@ -1672,3 +1672,115 @@ await check("speakScreenEvents: a woken turn that calls unseen() doesn't wait on
   assert.match(inside[1]!, /Typed a note/);
   screen.stop();
 });
+
+/** A call with a form that takes a photo (`photo_added` wakes the agent; `photo_kept` doesn't) and a PDF. */
+async function photoCall(conversationId: string, answer = (t: ScreenEventsTurn) => (t.content.some((p) => p.type === "image") ? "Ya veo el cargo de 49,90 dos veces." : "Vale.")) {
+  const form = defineSurface({
+    name: "invoice_form",
+    description: "Lets the caller send a photo of their invoice.",
+    input: z.object({}),
+    data: z.object({}),
+    events: {
+      photo_added: event(z.object({ photo: z.string() }), { describe: () => "Sent a photo of the invoice", files: ["photo"], wake: true }),
+      photo_kept: event(z.object({ photo: z.string() }), { describe: () => "Kept a photo for later", files: ["photo"] }),
+      pdf_added: event(z.object({ doc: z.string() }), { describe: () => "Attached the invoice as a PDF", files: ["doc"], wake: true }),
+      note_typed: event(z.object({}), { describe: () => "Typed a note", wake: true }),
+    },
+    files: {
+      photo: { accept: ["image/png", "image/jpeg"], maxBytes: 100_000, maxFiles: 5 },
+      doc: { accept: ["application/pdf"], maxBytes: 100_000, maxFiles: 1 },
+    },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [implement(form, { resolve: async () => ({}), summarize: () => "A form to send the invoice.", on: { photo_added: async () => {}, photo_kept: async () => {}, pdf_added: async () => {}, note_typed: async () => {} } })],
+  });
+  // Counts the store reads for files: a batch without them mustn't make any.
+  let contentCalls = 0;
+  const agentContent = ui.agentContent.bind(ui);
+  ui.agentContent = (...args) => (contentCalls++, agentContent(...args));
+  const link = await ui.call("show_invoice_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
+  const token = new URL(link.url).pathname.split("/").pop()!;
+  const png = new Uint8Array(32).fill(7);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const pdf = new TextEncoder().encode("%PDF-1.7 an invoice");
+  const upload = (slot: "photo" | "doc", name: string, bytes: Uint8Array, type: string) => ui.upload(token, slot, { name, type, bytes });
+  const c = fakeCall();
+  const turns: ScreenEventsTurn[] = [];
+  const screen = speakScreenEvents(ui, c.relay, { conversationId, turn: (t) => (turns.push(t), answer(t)) });
+  return { ui, token, c, turns, screen, upload, png, pdf, contentCalls: () => contentCalls };
+}
+const texts = (parts: { type: string; text?: string }[]) => parts.flatMap((p) => (p.type === "text" ? [p.text!] : [])).join("\n");
+
+await check("speakScreenEvents photo: the woken turn's content carries the image, and the comment on it is said once", async () => {
+  const { ui, token, c, turns, screen, upload, png, contentCalls } = await photoCall("CA20");
+  // A tap without files: content is the prompt, and the store isn't read for it.
+  await ui.emit(token, "note_typed", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.content, [{ type: "text", text: turns[0]!.prompt }]);
+  assert.equal(contentCalls(), 0, "no files, no agentContent");
+  assert.doesNotMatch(turns[0]!.prompt, /Never read a document aloud/);
+  c.playAll();
+  await tick(5);
+
+  const photo = await upload("photo", "factura.png", png, "image/png");
+  await ui.emit(token, "photo_added", { photo: photo.id });
+  await tick(20);
+  assert.equal(turns.length, 2);
+  const t = turns[1]!;
+  assert.equal(contentCalls(), 1);
+  const images = t.content.filter((p) => p.type === "image");
+  assert.deepEqual(images.map((p) => [p.fileId, p.mediaType, p.name]), [[photo.id, "image/png", "factura.png"]]);
+  assert.deepEqual(Buffer.from(images[0]!.data, "base64"), Buffer.from(png));
+  // The guidance comes last, after the image, as a voice turn's, with the line for photos.
+  const last = t.content.at(-1)!;
+  assert.equal(last.type, "text");
+  assert.match(last.type === "text" ? last.text : "", /phone call/);
+  assert.match(last.type === "text" ? last.text : "", /Of the images above, say in one or two short sentences only what matters.*Never read a document aloud/);
+  assert.equal(texts(t.content).match(/Never read a document aloud/g)!.length, 1);
+  assert.doesNotMatch(t.prompt, /Never read a document aloud/, "the text-only prompt has no image to talk about");
+  await tick(5);
+  c.playAll();
+  await tick(20);
+  assert.deepEqual(c.tokens(), ["Vale.", "|", "Ya veo el cargo de 49,90 dos veces.", "|"], "the comment on the photo, said once");
+  assert.equal(turns.length, 2, "and no turn of its own for anything it already read");
+  assert.deepEqual(await screen.unseenContent(), [], "the woken turn read the photo");
+  screen.stop();
+});
+
+await check("speakScreenEvents photo: unseenContent() carries an image the woken turn didn't read; a refused upload never wakes", async () => {
+  const { ui, token, turns, screen, upload, png, pdf } = await photoCall("CA21");
+  // A photo with an event that doesn't wake, and an upload the screen refused (bytes that aren't the PNG declared).
+  const kept = await upload("photo", "otra.png", png, "image/png");
+  await ui.emit(token, "photo_kept", { photo: kept.id });
+  await assert.rejects(upload("photo", "fake.png", new TextEncoder().encode("<html>"), "image/png"), /type/);
+  await tick(20);
+  assert.equal(turns.length, 0, "neither wakes the call");
+
+  const parts = await screen.unseenContent();
+  assert.deepEqual(parts.filter((p) => p.type === "image").map((p) => p.fileId), [kept.id], "the caller's turn sees the photo");
+  const text = texts(parts);
+  assert.match(text, /\[invoice_form\] photo_kept: Kept a photo for later/);
+  assert.match(text, /invoice_form\] error: .*file_type_mismatch/, "the refusal reaches the agent here");
+  assert.doesNotMatch(text, /phone call/, "the caller's turn isn't a woken one");
+  assert.deepEqual(await screen.unseenContent(), [], "read once");
+  assert.equal(await screen.unseen(), "", "the same cursor as unseen()");
+
+  // A PDF wakes a turn whose content is text only, with the note that the agent can't see it.
+  const doc = await upload("doc", "factura.pdf", pdf, "application/pdf");
+  await ui.emit(token, "pdf_added", { doc: doc.id });
+  await tick(20);
+  assert.equal(turns.length, 1);
+  const t = turns[0]!;
+  assert.deepEqual(t.events.map((e) => e.type), ["pdf_added"], "not the photo the caller's turn already read");
+  assert.deepEqual(t.content.map((p) => p.type), ["text"]);
+  assert.match(texts(t.content), /application\/pdf files can't be shown to you; you can't see it/);
+  assert.doesNotMatch(texts(t.content), /Of the images above/, "no image, no line about one");
+
+  // Nothing new, or stopped: [] like unseen()'s "".
+  screen.stop();
+  await ui.emit(token, "note_typed", {});
+  assert.deepEqual(await screen.unseenContent(), []);
+});

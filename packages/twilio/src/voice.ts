@@ -5,7 +5,7 @@
  *
  * Message shapes follow Twilio's ConversationRelay docs as of December 2026.
  */
-import { cleanReply, formatEventsForAgent, type ReplyTiming, type UiCalling, type UiEvent, type Who } from "@ui-calling/core";
+import { cleanReply, formatEventsForAgent, type AgentPart, type ReplyTiming, type UiCalling, type UiEvent, type Who } from "@ui-calling/core";
 import { phoneSubject, twilioPost, type FetchOption, type TwilioCredentials } from "./index.js";
 
 // ---------------------------------------------------------------- TwiML
@@ -906,6 +906,13 @@ export type ScreenEventsTurn = {
   /** The events as the model reads them: `formatEventsForAgent(events, { woken: true, channel: "voice" })`. */
   prompt: string;
   /**
+   * The same turn with the photos the caller uploaded: `ui.agentContent(events, { woken: true, channel: "voice" })`.
+   * Use it in place of `prompt` with a model that takes images (`anthropicContent(content)` or your adapter's
+   * converter). A file the model can't see, such as a PDF, is a note on its event line. When no event in the batch
+   * has files it is `prompt` as one text part, and the store isn't read.
+   */
+  content: AgentPart[];
+  /**
    * Every event the agent hasn't read yet (since the last woken turn or `unseen()`), oldest first, leaving and coming
    * back to the screen included. At least one woke the agent.
    */
@@ -921,8 +928,8 @@ export type SpeakScreenEventsOptions = {
   /** The call's conversation: the `conversationId` your tools pass in `who` (e.g. the CallSid). */
   conversationId: string;
   /**
-   * Run your model on `prompt` and return what to say. Return nothing when it called `stay_silent`. Add `prompt` to
-   * your history as a user turn and the text you return as the agent's. Runs inside `ui.turn(conversationId)`:
+   * Run your model on `prompt` (or `content`, with the caller's photos) and return what to say. Return nothing when
+   * it called `stay_silent`. Add what you sent to your history as a user turn and the text you return as the agent's. Runs inside `ui.turn(conversationId)`:
    * run the caller's own turns there too, so the two never write to the history at once. When the comment replaces
    * the end of a reply, the relay's `onPreempted` says what the caller heard of it.
    */
@@ -947,7 +954,10 @@ export type SpeakScreenEventsOptions = {
   onError?: (err: unknown) => void;
 };
 
-/** What `speakScreenEvents` returns: call it (or `stop()`) to stop listening; `unseen()` for the caller's own turns. */
+/**
+ * What `speakScreenEvents` returns: call it (or `stop()`) to stop listening; `unseen()` (or `unseenContent()`, with
+ * the photos) for the caller's own turns.
+ */
 export type ScreenEvents = (() => void) & {
   /** Stops listening; call it when the WebSocket closes. The same as calling the object itself. */
   stop: () => void;
@@ -960,6 +970,13 @@ export type ScreenEvents = (() => void) & {
    * the events fails, `onError` gets it and this returns `""`.
    */
   unseen: () => Promise<string>;
+  /**
+   * `unseen()` with the photos: `ui.agentContent(events, { channel: "voice" })`, or `[]` when nothing is new. Same
+   * cursor: call one or the other per turn, never both. Put it before the caller's words in their user message, e.g.
+   * `[...anthropicContent(await screen.unseenContent()), { type: "text", text }]`. A photo that came with an event
+   * that doesn't wake the agent (or a refused upload, which never does) reaches the agent here.
+   */
+  unseenContent: () => Promise<AgentPart[]>;
 };
 
 /**
@@ -1030,7 +1047,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
       const started = Date.now();
       const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
       try {
-        const text = await opts.turn({ prompt, events, who: { conversationId, subject: woke.subject, woken: true } });
+        const content = await contentOf(events, prompt, true);
+        const text = await opts.turn({ prompt, content, events, who: { conversationId, subject: woke.subject, woken: true } });
         return { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
       } catch (err) {
         held = [...events, ...held];
@@ -1071,17 +1089,25 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     stopped = true;
     off();
   };
-  const unseen = async () => {
-    if (stopped) return "";
+  /** Only a batch with files reads the store: a call's taps stay as cheap as before. */
+  const contentOf = async (events: UiEvent[], text: string, woken: boolean): Promise<AgentPart[]> =>
+    events.some((e) => e.files?.length)
+      ? ui.agentContent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken, channel: "voice" })
+      : [{ type: "text", text }];
+  const unread = async <T>(empty: T, render: (events: UiEvent[], text: string) => T | Promise<T>): Promise<T> => {
+    if (stopped) return empty;
     try {
       const events = await take((events) => events.length > 0);
-      return events ? formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }) : "";
+      if (!events) return empty;
+      return await render(events, formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }));
     } catch (err) {
       onError(err);
-      return "";
+      return empty;
     }
   };
-  return Object.assign(stop, { stop, unseen });
+  const unseen = () => unread("", (_, text) => text);
+  const unseenContent = () => unread<AgentPart[]>([], (events, text) => contentOf(events, text, false));
+  return Object.assign(stop, { stop, unseen, unseenContent });
 }
 
 /** A model's reply as words to say: no URLs or drawn buttons (`cleanReply`), no markdown, one line. */
