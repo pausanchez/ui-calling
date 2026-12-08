@@ -425,10 +425,19 @@ function setUpReactRouter({ runtime, screen, done, todo }) {
 const OWN_SERVER = { "@remix-run/dev": "Remix", "@tanstack/react-start": "TanStack Start", "@sveltejs/kit": "SvelteKit", astro: "Astro", nuxt: "Nuxt", "vike": "Vike" };
 // Node servers: the API mounts with uiCallingNodeHandler, and the screens need a bundle of their own.
 const NODE_SERVER = { express: "Express", fastify: "Fastify", koa: "Koa" };
-// The hono majors @ui-calling/server accepts (its package.json; scripts/test-cli.mjs keeps the two in step). The API
-// server's Hono app must be the same copy as the server package's: a second major installs twice and fails to typecheck.
-const HONO_MAJORS = [4, 5];
-const HONO = `hono@^${Math.max(...HONO_MAJORS)}`;
+// The lowest hono of each major @ui-calling/server accepts (its package.json; scripts/test-cli.mjs keeps the two in step).
+// The API server's Hono app must be the same copy as the server package's: another version installs twice and fails to typecheck.
+const HONO_MIN = ["4.13.0", "5.0.0"];
+const versionParts = (v) => v.match(/(\d+)(?:\.(\d+))?(?:\.(\d+))?/)?.slice(1).map((n) => Number(n ?? 0));
+const HONO = `hono@^${versionParts(HONO_MIN.at(-1))[0]}`;
+/** The hono to install instead of `version`, or nothing when @ui-calling/server can share it. */
+function honoFix(version) {
+  const [major, minor, patch] = versionParts(version);
+  const min = HONO_MIN.find((m) => versionParts(m)[0] === major);
+  if (!min) return HONO;
+  const [, minMinor, minPatch] = versionParts(min);
+  return minor > minMinor || (minor === minMinor && patch >= minPatch) ? null : `hono@^${major}.${minMinor}`;
+}
 
 /** The port in the dev script (`--port 5320`, `-p 3001`), if it names one. */
 function devScriptPort(pkg) {
@@ -600,9 +609,12 @@ function init() {
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
   }
-  const honoMajor = Number(deps.hono?.match(/\d+/)?.[0]);
-  if (Number.isInteger(honoMajor) && !HONO_MAJORS.includes(honoMajor)) {
-    steps.push(`Your hono (${deps.hono}) isn't one @ui-calling/server accepts (${HONO_MAJORS.map((m) => `${m}.x`).join(" or ")}), so two copies would be installed and the API server won't typecheck: ${pm} ${HONO}`);
+  // The installed hono if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
+  const honoInstalled = existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono;
+  const honoNeeded = honoInstalled && versionParts(honoInstalled) && honoFix(honoInstalled);
+  if (honoNeeded) {
+    const accepted = HONO_MIN.map((m) => (m.endsWith(".0.0") ? `${m.split(".")[0]}.x` : `${m.replace(/\.0$/, "")}+`)).join(" or ");
+    steps.push(`Your hono (${honoInstalled}) isn't one @ui-calling/server accepts (${accepted}), so two copies would be installed and the API server won't typecheck: ${pm} ${honoNeeded}${honoNeeded === HONO ? "" : ` (or ${HONO})`}`);
   }
   if (postgres) {
     steps.push(
