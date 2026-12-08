@@ -709,7 +709,9 @@ export const useSurfaceName = useSurfaceSession;
  * goes to the previous step instead of closing the screen.
  *
  * - `steps` is the path the user will see now (leave out steps that don't apply). If the current step
- *   drops out of it, the step that took its place is shown. It must not be empty: that throws.
+ *   drops out of it, the step that took its place is shown. It must not be empty: that throws, and
+ *   `SurfaceProvider`'s error boundary shows the user its generic error screen and sends the agent an
+ *   `error` event with `source: "render"`.
  * - `initial` is where to start, usually the furthest step saved in your draft (`data.draft.step`).
  * - After a reload the step comes back from history. Opened fresh on a later step, the earlier steps are
  *   added behind it, so Back goes to them.
