@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { MemoryStore, createUiCalling, defineSurface, event, implement, type FileSlot } from "@ui-calling/core";
 import { SurfaceActionError } from "@ui-calling/react";
-import { PHOTO_MAX_EDGE, discardUpload, fitWithin, jpegHasMetadata, keepOriginal, shouldDownscale } from "../packages/cli/registry/parts/photo-picker";
+import { PHOTO_MAX_EDGE, discardUpload, type Discarded, fitWithin, jpegHasMetadata, keepOriginal, shouldDownscale } from "../packages/cli/registry/parts/photo-picker";
 
 // photo-picker: the size a photo is drawn at before uploading.
 assert.equal(PHOTO_MAX_EDGE, 1568);
@@ -60,34 +60,66 @@ assert.equal(jpegHasMetadata(new Uint8Array([0x89, 0x50])), true, "not a JPEG");
   assert.ok(run.ok && !run.silent);
   const token = run.link.url.split("/s/")[1];
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
-  // What useSurface().upload does for one File: the same key every time, until the server answers.
+  // What useSurface().upload does for one File: the same key on every try until the server answers, then a fresh one.
   const keys = new WeakMap<File, string>();
-  let lose = false;
+  let loseUpload = false;
+  let loseDelete = false;
   const upload = async (file: File) => {
     const key = keys.get(file) ?? `key-${Math.random().toString(16).slice(2, 14)}`;
     keys.set(file, key);
     const ref = await ui.upload(token, "photo", { name: file.name, type: file.type, bytes: png, key }).catch((err) => {
+      keys.delete(file); // a final answer frees the key
       throw new SurfaceActionError(err.message, err.code, false, err.reason);
     });
-    if (lose) throw new SurfaceActionError("Couldn't reach the server", "network", true);
+    if (loseUpload) throw new SurfaceActionError("Couldn't reach the server", "network", true); // stored; the answer is lost
+    keys.delete(file);
     return ref;
   };
-  const remove = (id: string) => ui.deleteFile(token, id);
+  const remove = async (id: string) => {
+    if (loseDelete) throw new SurfaceActionError("Couldn't reach the server", "network", true); // never reached it
+    await ui.deleteFile(token, id).catch((err) => {
+      throw new SurfaceActionError(err.message, err.code, false);
+    });
+  };
   const photo = () => new File([png], "image.png", { type: "image/png" });
+  const full = (e: SurfaceActionError) => e.reason === "too_many_files";
 
-  lose = true;
-  const b = photo();
-  await assert.rejects(upload(b), /reach the server/); // stored, but the screen shows "Not sent"
-  await assert.rejects(upload(photo()), (e: SurfaceActionError) => e.reason === "too_many_files", "the orphan fills the slot");
+  // The upload's answer is lost: the tile says "Not sent", and the user taps ✕.
+  loseUpload = true;
+  const b: Discarded = { file: photo() };
+  await assert.rejects(upload(b.file!), /reach the server/);
+  await assert.rejects(upload(photo()), full, "the orphan fills the slot");
   assert.equal(await discardUpload(b, upload, remove), false, "still offline: kept for the next try");
-  lose = false;
+  loseUpload = false;
   assert.equal(await discardUpload(b, upload, remove), true, "same key: the stored photo comes back, and goes");
   const c = await upload(photo());
   assert.ok(c.id, "the slot is free again");
-  // A file the server never got: discarding stores and removes it, and the slot stays as it was.
-  assert.equal(await discardUpload(photo(), upload, remove), true, "a full slot refuses it for good: nothing stored");
+
+  // A file the server never got: a full slot refuses it for good, so nothing is stored under its key.
+  assert.equal(await discardUpload({ file: photo() }, upload, remove), true);
   await remove(c.id);
-  assert.equal(await discardUpload(photo(), upload, remove), true);
+
+  // Lost response, then the DELETE is lost too: the ID is kept and only the delete is retried, never a new upload.
+  loseUpload = true;
+  const d: Discarded = { file: photo() };
+  await assert.rejects(upload(d.file!), /reach the server/);
+  loseUpload = false;
+  loseDelete = true;
+  assert.equal(await discardUpload(d, upload, remove), false, "the DELETE didn't get through");
+  assert.ok(d.id && !d.file, "the stored photo's ID is kept; its File (and so a new key) is not");
+  assert.equal(await discardUpload(d, upload, remove), false, "still failing: still not resent as an upload");
+  loseDelete = false;
+  assert.equal(await discardUpload(d, upload, remove), true);
+  const e = await upload(photo());
+  assert.ok(e.id, "the slot is free again");
+
+  // ✕ on an uploaded photo whose DELETE is lost: retried by ID; an ID already gone counts as done.
+  loseDelete = true;
+  const dropped: Discarded = { id: e.id };
+  assert.equal(await discardUpload(dropped, upload, remove), false);
+  loseDelete = false;
+  assert.equal(await discardUpload(dropped, upload, remove), true);
+  assert.equal(await discardUpload(dropped, upload, remove), true, "already deleted: not_found is done");
   assert.ok((await upload(photo())).id, "nothing left behind");
 }
 

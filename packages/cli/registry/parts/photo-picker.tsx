@@ -7,6 +7,9 @@ const LABELS = {
     camera: "Take a photo",
     gallery: "Choose from gallery",
     remove: "Remove",
+    removePhoto: (n: number) => `Remove photo ${n}`,
+    retryPhoto: (n: number) => `Try again: photo ${n}`,
+    notSentPhoto: (n: number) => `Photo ${n} not sent`,
     uploading: "Uploading…",
     notSent: "Not sent",
     retry: "Try again",
@@ -24,6 +27,9 @@ const LABELS = {
     camera: "Hacer una foto",
     gallery: "Elegir de la galería",
     remove: "Quitar",
+    removePhoto: (n: number) => `Quitar foto ${n}`,
+    retryPhoto: (n: number) => `Reintentar: foto ${n}`,
+    notSentPhoto: (n: number) => `Foto ${n} no enviada`,
     uploading: "Subiendo…",
     notSent: "No enviada",
     retry: "Reintentar",
@@ -185,19 +191,32 @@ function naturalSize(file: File): Promise<{ width: number; height: number }> {
 
 type Pending = { n: number; file: File; failed: boolean; preview?: string };
 
+/** A photo the user removed that the server may still hold: its File until its stored ID is known, then only the ID. */
+export type Discarded = { file?: File; id?: string };
+
+const transient = (err: unknown) =>
+  !(err instanceof SurfaceActionError) || err.retryable || ["network", "in_progress", "internal"].includes(err.code ?? "");
+
 /**
- * Forget an upload whose answer never came. The server may have stored it anyway (the response was lost),
- * and it would still count toward `maxFiles`: sending the same File again (same key) gets that file back,
- * or stores it now, and then it's removed. Resolves true once the server holds nothing of it.
+ * Clear a removed photo from the server, so it stops counting toward `maxFiles`. Resolves true once the server holds nothing of it.
+ * - Without an ID (its upload's answer never came): the same File again carries the same key, so the server returns the
+ *   copy it stored, or stores it now. The ID is then kept on `item`: the File's key is gone after that success,
+ *   and sending it again would be a new upload.
+ * - With an ID: only the delete, as often as it takes.
  */
-export async function discardUpload(file: File, upload: (file: File) => Promise<UiFileRef>, remove: (id: string) => Promise<void>) {
+export async function discardUpload(item: Discarded, upload: (file: File) => Promise<UiFileRef>, remove: (id: string) => Promise<void>) {
   try {
-    const ref = await upload(file);
-    await remove(ref.id);
+    if (!item.id) {
+      if (!item.file) return true;
+      item.id = (await upload(item.file)).id;
+      item.file = undefined;
+    }
+    await remove(item.id);
     return true;
   } catch (err) {
-    // Refused for good (too many, wrong type): nothing was stored under this key. Otherwise try again later.
-    return err instanceof SurfaceActionError && !err.retryable && !["network", "in_progress", "internal"].includes(err.code ?? "");
+    if (item.id) return err instanceof SurfaceActionError && err.code === "not_found"; // already gone
+    // The upload was refused for good (too many, wrong type): nothing is stored under this key.
+    return !transient(err);
   }
 }
 
@@ -246,20 +265,36 @@ export function PhotoPicker({
   current.current = photos;
   const tiles = useRef(pending);
   const seq = useRef(0);
-  // Removed tiles the server may still hold (their answer never came): cleared before the next upload.
-  const abandoned = useRef<File[]>([]);
+  // Removed photos the server may still hold: cleared in the background, and always before the next upload.
+  const abandoned = useRef<Discarded[]>([]);
+  const settling = useRef<Promise<void>>(Promise.resolve());
+  const later = useRef<{ timer?: ReturnType<typeof setTimeout>; tries: number }>({ tries: 0 });
   const setPending = (next: (p: Pending[]) => Pending[]) => {
     const before = tiles.current;
     tiles.current = next(before);
     for (const x of before) if (x.preview && !tiles.current.some((y) => y.preview === x.preview)) URL.revokeObjectURL(x.preview);
     setPendingState(tiles.current);
   };
-  useEffect(() => () => tiles.current.forEach((x) => x.preview && URL.revokeObjectURL(x.preview)), []);
+  useEffect(
+    () => () => {
+      tiles.current.forEach((x) => x.preview && URL.revokeObjectURL(x.preview));
+      clearTimeout(later.current.timer);
+    },
+    [],
+  );
 
-  async function settle() {
-    for (const file of [...abandoned.current]) {
-      if (await discardUpload(file, upload, remove)) abandoned.current = abandoned.current.filter((f) => f !== file);
-    }
+  /** One pass at a time; what's left is tried again with backoff (2 s, 4 s … 30 s) and before every upload. */
+  function settle() {
+    settling.current = settling.current.then(async () => {
+      clearTimeout(later.current.timer);
+      for (const item of [...abandoned.current]) {
+        if (await discardUpload(item, upload, remove)) abandoned.current = abandoned.current.filter((x) => x !== item);
+      }
+      if (!abandoned.current.length) return void (later.current.tries = 0);
+      const wait = Math.min(30_000, 2000 * 2 ** later.current.tries++);
+      later.current.timer = setTimeout(() => void settle(), wait);
+    });
+    return settling.current;
   }
 
   async function add(files: FileList | null) {
@@ -311,22 +346,27 @@ export function PhotoPicker({
   }
 
   function retry(item: Pending) {
+    // A second tap (or two taps in one frame) finds the tile already uploading.
+    if (!tiles.current.some((x) => x.n === item.n && x.failed)) return;
     // Another failed tile's message still applies until it's retried too.
     if (!tiles.current.some((x) => x.failed && x.n !== item.n)) setProblem(null);
     void send(item.n, item.file);
   }
 
   function discard(item: Pending) {
+    if (!tiles.current.some((x) => x.n === item.n && x.failed)) return;
     setPending((p) => p.filter((x) => x.n !== item.n));
     if (!tiles.current.some((x) => x.failed)) setProblem(null);
-    abandoned.current = [...abandoned.current, item.file];
+    abandoned.current = [...abandoned.current, { file: item.file }];
     void settle();
   }
 
   function drop(id: string) {
     current.current = current.current.filter((p) => p.id !== id);
     onChange(current.current);
-    void remove(id).catch(() => {});
+    // A lost DELETE would leave it counting toward the limit: it's retried like a discarded upload.
+    abandoned.current = [...abandoned.current, { id }];
+    void settle();
   }
 
   const full = photos.length + pending.length >= max;
@@ -337,11 +377,11 @@ export function PhotoPicker({
   return (
     <div className="flex flex-col gap-3">
       <div className="grid grid-cols-3 gap-2">
-        {photos.map((p) => (
+        {photos.map((p, i) => (
           <figure key={p.id} className="relative aspect-square overflow-hidden rounded-md border border-border bg-muted">
             {/* A background, not <img>: Next.js's lint flags <img>, and next/image can't load these private files. */}
             <div role="img" aria-label={p.name} className="size-full bg-cover bg-center" style={{ backgroundImage: `url("${fileUrl(p.id)}")` }} />
-            <button type="button" onClick={() => drop(p.id)} aria-label={`${t.remove}: ${p.name}`} className={close}>
+            <button type="button" onClick={() => drop(p.id)} aria-label={t.removePhoto(i + 1)} className={close}>
               <span className={closeDot}>✕</span>
             </button>
           </figure>
@@ -351,14 +391,14 @@ export function PhotoPicker({
             <div
               key={`up-${item.n}`}
               role="group"
-              aria-label={`${t.notSent}: ${item.file.name}`}
+              aria-label={t.notSentPhoto(photos.length + i + 1)}
               className="relative flex aspect-square flex-col justify-end overflow-hidden rounded-md border-2 border-destructive bg-muted bg-cover bg-center p-1"
               style={item.preview ? { backgroundImage: `url("${item.preview}")` } : undefined}
             >
               <button
                 type="button"
                 onClick={() => discard(item)}
-                aria-label={`${t.remove}: ${item.file.name}`}
+                aria-label={t.removePhoto(photos.length + i + 1)}
                 className={close}
               >
                 <span className={closeDot}>✕</span>
@@ -366,7 +406,7 @@ export function PhotoPicker({
               <button
                 type="button"
                 onClick={() => retry(item)}
-                aria-label={`${t.retry}: ${item.file.name} (${photos.length + i + 1})`}
+                aria-label={t.retryPhoto(photos.length + i + 1)}
                 className="flex h-11 w-full flex-col items-center justify-center rounded-md bg-background/95 text-xs font-medium leading-tight shadow"
               >
                 <span className="text-destructive">{t.notSent}</span>
