@@ -185,6 +185,37 @@ function takeSentences(buf: string): [string[], string] {
   return [sentences, buf.slice(start)];
 }
 
+/** One or two words, opening punctuation allowed before them, then a comma and more of the sentence. */
+const OPENER = /^([¿¡«"“(]*[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*)?),\s+(?=[¿¡«"“(]*[\p{L}\p{N}])/u;
+const wordsOf = (s: string) => s.split(/\s+/).map((w) => w.replace(/[^\p{L}\p{N}\p{M}'’-]/gu, "").toLowerCase()).filter(Boolean);
+
+/**
+ * The short opener a sentence starts with, and how many words its clause has after it (to the next , ; : . ! ? …), or
+ * `undefined`. Not one that ends in a number ("12, 13 y 14": a list) or whose last word comes again next ("No, no te
+ * hemos cobrado": joined, it reads as a double negative).
+ */
+function findOpener(sentence: string) {
+  const m = OPENER.exec(sentence);
+  if (!m) return undefined;
+  const opener = wordsOf(m[1]!);
+  const last = opener.at(-1)!;
+  const rest = sentence.slice(m[0].length);
+  const clause = wordsOf(rest.split(/[,;:.!?…]/)[0]!);
+  if (/\p{N}/u.test(last) || clause[0] === last) return undefined;
+  return { opener: m[1]!, clauseWords: clause.length, joined: `${m[1]} ${rest}` };
+}
+
+/** What `onOpener` reports: a turn that started with a short opener, and whether it was joined. */
+export type OpenerInfo = {
+  /** The opener, as the model wrote it: "Vale". */
+  opener: string;
+  /** Words from after the opener to the next , ; : . ! ? or …: what Twilio makes before the first audio, joined. */
+  clauseWords: number;
+  joined: boolean;
+  /** Why not: `joinOpener` is off, or the clause has more than its `maxWords`. */
+  skipped?: "off" | "long";
+};
+
 // ---------------------------------------------------------------- Relay
 
 /** The answer to what the caller just said, streamed in as the model writes it. */
@@ -267,6 +298,27 @@ export type ConversationRelayBaseOptions = {
    * prompt comes about 600 ms after they stop. Once it has come, the `say()` waits for your `reply()`. Default 1500 ms.
    */
   answerWaitMs?: number;
+  /**
+   * Say a turn's short opener and what follows it in one go. Twilio's text to speech splits at a comma: with nothing
+   * else to play, it says "Vale," at once, then goes quiet for 0.35–1.7 s (on real calls) while it makes the rest.
+   * With this on, the first sentence of a message sent while nothing of ours is playing or queued at Twilio (a
+   * reply's or a woken `say()`'s start) loses the comma after an opening one or two words: "Vale, veinte euros de
+   * más." goes as "Vale veinte euros de más.". No gap, but the first audio comes when the clause is ready: on the
+   * recorded call, 0.7–2 s later than "Vale," alone. The relay sends the sentence at the same moment either way.
+   *
+   * Only when the clause after the opener has at most `maxWords` words (default 10), so that wait stays short. Not
+   * after an opener that ends in a number ("12, 13 y 14") or whose last word comes again next ("No, no te…").
+   * Decided by word count and punctuation, not a word list: it works in languages that use the ASCII comma and
+   * leaves other scripts alone, and it also joins a non-interjection ("Tu pedido, el de ayer," loses its first
+   * comma). `reply.text` keeps the model's comma: keep it in your history when nothing was cut; `heard` (after an
+   * interrupt or a preempt) is what was sent, without it. Default off.
+   */
+  joinOpener?: boolean | { maxWords?: number };
+  /**
+   * A turn started with a short opener: whether it was joined (`joinOpener`), and the clause's length. Called with
+   * `joinOpener` off too (`skipped: "off"`), so you can log both sides of a comparison.
+   */
+  onOpener?: (info: OpenerInfo) => void;
 };
 
 export type SayOptions = {
@@ -349,6 +401,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   if (aheadSentences !== undefined && !(aheadSentences >= 1)) throw new RangeError("aheadSentences must be at least 1");
   if (!(Number.isFinite(aheadMs) && aheadMs >= 0)) throw new RangeError("aheadMs must be a finite number of ms, 0 or more");
   if (aheadSentences !== undefined && opts.aheadMs !== undefined) throw new TypeError("aheadMs and aheadSentences: pass one");
+  const maxOpenerClause = (typeof opts.joinOpener === "object" ? opts.joinOpener.maxWords : undefined) ?? 10;
   /** Twilio's Spanish voice on calls, a little fast so the estimate errs towards sending early. */
   const speechMs = (text: string) =>
     [...text].filter((c) => WORD.test(c)).length * 55 + (text.match(/[,:;]["»)]?\s/g) ?? []).length * 400;
@@ -429,9 +482,18 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   };
 
   function sendSentence(l: Line, sentence: string) {
+    let start = false;
     if (!l.msg) {
+      // A turn's start: Twilio has nothing to play while it makes this sentence.
+      start = !agentSpeaking && unplayed() === 0;
       l.msg = { line: l, text: "", ends: [], sentAts: [], startAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
+    }
+    const found = start ? findOpener(sentence) : undefined;
+    if (found) {
+      const skipped = !opts.joinOpener ? "off" : found.clauseWords > maxOpenerClause ? "long" : undefined;
+      if (!skipped) sentence = found.joined;
+      opts.onOpener?.({ opener: found.opener, clauseWords: found.clauseWords, joined: !skipped, ...(skipped && { skipped }) });
     }
     // With the space, Twilio's audio splits at the sentence end: "pantalla.Frase dos:" played as one segment.
     const token = sentence + " ";
