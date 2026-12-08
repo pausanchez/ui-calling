@@ -153,6 +153,13 @@ try {
   assert.match(run(hono46, "init"), /Your hono \(4\.6\.3\) isn't one[^\n]*npm install hono@\^4\.13 \(or hono@\^5\)/);
   writeFileSync(join(hono46, "node_modules/hono/package.json"), JSON.stringify({ name: "hono", version: "4.13.24" }));
   assert.doesNotMatch(run(hono46, "init"), /Your hono/, "an installed 4.13+ is fine under a ^4.6 range");
+  // A hono the app doesn't list (a dependency's) isn't the app's to change: no warning, and Vite still gets hono@^5.
+  const transitive = { "node_modules/hono/package.json": JSON.stringify({ name: "hono", version: "4.6.3" }) };
+  const viteTransitive = run(project("init-vite-hono-transitive", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src", "node_modules/hono"], transitive), "init");
+  assert.doesNotMatch(viteTransitive, /Your hono/);
+  assert.match(viteTransitive, /npm install [^\n]*hono@\^5 /);
+  const nextTransitive = project("init-next-hono-transitive", { dependencies: { next: "16", react: "19" } }, ["app", "node_modules/hono"], transitive);
+  assert.doesNotMatch(run(nextTransitive, "init"), /hono/);
   const hono4Range = project("init-vite-hono-4-range", { scripts: { dev: "vite" }, dependencies: { hono: "~4.12.0" }, devDependencies: { vite: "7" } }, ["src"]);
   assert.match(run(hono4Range, "init"), /Your hono \(~4\.12\.0\)[^\n]*hono@\^4\.13/);
   assert.match(read("init-vite", "server/ui.ts"), /http:\/\/localhost:5173/);

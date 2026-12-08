@@ -609,12 +609,13 @@ function init() {
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
   }
-  // The installed hono if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
-  const honoInstalled = existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono;
+  // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
+  // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
+  const honoInstalled = deps.hono && (existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono);
   const honoNeeded = honoInstalled && versionParts(honoInstalled) && honoFix(honoInstalled);
   if (honoNeeded) {
     const accepted = HONO_MIN.map((m) => (m.endsWith(".0.0") ? `${m.split(".")[0]}.x` : `${m.replace(/\.0$/, "")}+`)).join(" or ");
-    steps.push(`Your hono (${honoInstalled}) isn't one @ui-calling/server accepts (${accepted}), so two copies would be installed and the API server won't typecheck: ${pm} ${honoNeeded}${honoNeeded === HONO ? "" : ` (or ${HONO})`}`);
+    steps.push(`Your hono (${honoInstalled}) isn't one @ui-calling/server accepts (${accepted}), so two copies would be installed and your Hono app won't typecheck with uiCallingRoutes: ${pm} ${honoNeeded}${honoNeeded === HONO ? "" : ` (or ${HONO})`}`);
   }
   if (postgres) {
     steps.push(
