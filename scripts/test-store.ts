@@ -9,6 +9,7 @@ import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineS
 import { sqliteIdentity, sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
+import type { Pool } from "pg";
 import { pgServer, testDatabaseUrl } from "./pg-server";
 
 const dir = mkdtempSync(join(tmpdir(), "ui-calling-store-"));
@@ -413,6 +414,29 @@ async function twoInstances(name: string, another: () => UiStore) {
   });
 }
 
+/**
+ * Makes a race certain: a third connection holds a row lock (`sql`, in a transaction) until `waiters` queries are
+ * queued behind it, as pg_stat_activity shows, then rolls back so they all go at once.
+ */
+async function raced<T>(lock: Pool, sql: string, params: unknown[], waiters: number, run: () => Promise<T>[]): Promise<T[]> {
+  const holder = await lock.connect();
+  try {
+    await holder.query("BEGIN");
+    await holder.query(sql, params);
+    const all = Promise.all(run());
+    for (let waited = 0; ; waited += 10) {
+      const { rows } = await lock.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
+      if (rows[0].n >= waiters) break;
+      assert.ok(waited < 3000, `only ${rows[0].n} of ${waiters} queries reached the lock`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await holder.query("ROLLBACK");
+    return await all;
+  } finally {
+    holder.release();
+  }
+}
+
 /** What a single connection can't show: two pools on one server, at the same moment. */
 async function serverRaces(server: ReturnType<typeof pgServer>) {
   await check("postgres server: instances starting at once on an empty database both create the tables", async () => {
@@ -427,18 +451,25 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
 
   const db = await server.database();
   const [a, b] = [postgresStore(db.pool()), postgresStore(db.pool())];
+  const lock = db.pool();
   await Promise.all([a.ready, b.ready]);
 
   await check("postgres server: an event key claimed by two instances at once goes to one of them", async () => {
     for (let i = 0; i < 25; i++) {
-      const claims = await Promise.all([a.claimEventKey!("s-race", `k${i}`, 60_000), b.claimEventKey!("s-race", `k${i}`, 60_000)]);
+      const claims = await raced(lock, "INSERT INTO ui_event_keys (session_id, key, claimed_at) VALUES ('s-race', $1, now())", [`k${i}`], 2, () => [
+        a.claimEventKey!("s-race", `k${i}`, 60_000),
+        b.claimEventKey!("s-race", `k${i}`, 60_000),
+      ]);
       assert.deepEqual(claims.map((c) => c.status).sort(), ["claimed", "running"], `key k${i}`);
     }
   });
 
   await check("postgres server: a turn asked for by two instances at once is held by one", async () => {
     for (let i = 0; i < 25; i++) {
-      const got = await Promise.all([a.acquireTurn!(`c-race-${i}`, "a", 60_000), b.acquireTurn!(`c-race-${i}`, "b", 60_000)]);
+      const got = await raced(lock, "INSERT INTO ui_turns (conversation_id, holder, expires_at) VALUES ($1, 'lock', now())", [`c-race-${i}`], 2, () => [
+        a.acquireTurn!(`c-race-${i}`, "a", 60_000),
+        b.acquireTurn!(`c-race-${i}`, "b", 60_000),
+      ]);
       assert.equal(got.filter(Boolean).length, 1, `conversation c-race-${i}`);
     }
   });
@@ -447,14 +478,15 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
     await a.createSession(session("s-live"), "h-live");
     const n = 30;
     const at = new Date().toISOString();
-    const moved = await Promise.all([
+    // Each pool has 4 connections: 8 writes wait on the row at once, the rest queue in the pools behind them.
+    const moved = await raced<unknown>(lock, "SELECT 1 FROM ui_sessions WHERE id = 's-live' FOR UPDATE", [], 8, () => [
+      a.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
+      b.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
       ...Array.from({ length: n }, (_, i) => a.mergeLive!("s-live", { [`a${i}`]: i }, at)),
       ...Array.from({ length: n }, (_, i) => b.mergeLive!("s-live", { [`b${i}`]: i }, at)),
       ...Array.from({ length: n }, (_, i) => [a, b][i % 2].updateSession("s-live", { [`u${i}`]: i } as Partial<UiSession>)),
-      a.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
-      b.updateSessionIf!("s-live", "sent", { status: "opened", openedAt: at }),
     ]);
-    assert.equal(moved.slice(-2).filter(Boolean).length, 1, "one status move wins");
+    assert.equal(moved.slice(0, 2).filter(Boolean).length, 1, "one status move wins");
     const s = (await b.getSession("s-live")) as UiSession & Record<string, unknown>;
     assert.equal(s.status, "opened");
     assert.equal(s.live?.revision, 2 * n, "every merge counted");
@@ -467,16 +499,30 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
   });
 }
 
+await check("postgres: a failed table setup isn't kept, the next query tries again", async () => {
+  const inner = new PGlite();
+  let down = true;
+  const store = postgresStore({ query: (text, params) => (down ? Promise.reject(new Error("database starting")) : inner.query(text, params)) });
+  await assert.rejects(store.getSession("s-1"), /database starting/);
+  down = false;
+  await store.createSession(session("s-1"), "h-1");
+  assert.equal((await store.getSession("s-1"))?.id, "s-1");
+  await inner.close();
+});
+
 // PGlite is one connection: both instances share it. On a server, each instance is its own pg Pool.
 const shared = new PGlite();
 await twoInstances("postgres", () => postgresStore(shared));
 await shared.close();
 if (server) {
-  const db = await server.database();
-  await twoInstances("postgres server", () => postgresStore(db.pool()));
-  await serverRaces(server);
-  await server.close();
-}
+  try {
+    const db = await server.database();
+    await twoInstances("postgres server", () => postgresStore(db.pool()));
+    await serverRaces(server);
+  } finally {
+    await server.close();
+  }
+} else console.log("skip postgres server: TEST_DATABASE_URL not set");
 
 await pg.close();
 rmSync(dir, { recursive: true, force: true });

@@ -988,15 +988,19 @@ if (server) stores.push(["postgres server", async () => {
   const db = await server.database();
   return { store: postgresStore(db.pool()), another: () => postgresStore(db.pool()) };
 }]);
-for (const [name, fresh] of stores) {
-  await scenarios(name, async () => (await fresh()).store);
-  await uploadScenarios(name, async () => (await fresh()).store);
-  await liveScenarios(name, fresh);
+if (!server) console.log("skip postgres server: TEST_DATABASE_URL not set");
+try {
+  for (const [name, fresh] of stores) {
+    await scenarios(name, async () => (await fresh()).store);
+    await uploadScenarios(name, async () => (await fresh()).store);
+    await liveScenarios(name, fresh);
+  }
+} finally {
+  await server?.close();
 }
 await liveRoute();
 await sqliteAcrossProcesses(join(dir, "processes.db"));
 for (const pg of pgs) await pg.close();
-await server?.close();
 
 // The steps template: a draft saved by an older version of the screen, or naming an option that's gone.
 const { __const__Impl } = await import("../packages/cli/templates/steps/__name__.server");

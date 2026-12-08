@@ -35,16 +35,21 @@ export type PgQueryable = {
 export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } = {}): UiStore & { ready: Promise<void> } {
   // Created on first use, not at import: `next build` imports route modules and shouldn't touch the database.
   let schema: Promise<void> | undefined;
-  // One statement per query: drivers on the extended protocol (PGlite, some serverless ones) refuse several at once.
+  // One DO block: a single statement (drivers on the extended protocol, PGlite and some serverless ones, refuse
+  // several at once) and a single transaction, so the advisory lock covers all of it. Without the lock, instances
+  // starting together on an empty database race inside CREATE TABLE IF NOT EXISTS and one fails on Postgres's
+  // catalog (pg_type_typname_nsp_index). A failure isn't kept: the next query tries again.
   const ready = () =>
     (schema ??=
       opts.createTables === false
         ? Promise.resolve()
-        : POSTGRES_SCHEMA.split(";")
-            .map((sql) => sql.trim())
-            .filter(Boolean)
-            .reduce<Promise<unknown>>((done, sql) => done.then(() => db.query(sql)), Promise.resolve())
-            .then(() => undefined));
+        : db.query(`DO $$ BEGIN PERFORM pg_advisory_xact_lock(${SCHEMA_LOCK}); ${POSTGRES_SCHEMA} END $$`).then(
+            () => undefined,
+            (e) => {
+              schema = undefined;
+              throw e;
+            },
+          ));
   const q = async (text: string, params: unknown[] = []) => {
     await ready();
     return db.query(text, params);
@@ -216,6 +221,9 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
 function parseJson<T>(value: unknown): T {
   return (typeof value === "string" ? JSON.parse(value) : value) as T;
 }
+
+// Any fixed number: instances creating the tables take this lock, so they do it one after another.
+const SCHEMA_LOCK = 7_301_966_412;
 
 /** The tables `postgresStore` uses, for your migrations when you pass `{ createTables: false }`. Safe to run twice. */
 export const POSTGRES_SCHEMA = `
