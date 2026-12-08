@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { acceptsType, type FileSlot, type UiFileRef } from "@ui-calling/core";
 import { SurfaceActionError } from "@ui-calling/react";
 
@@ -18,6 +18,7 @@ const LABELS = {
     empty_file: "That file is empty.",
     unknown_file: "That photo is no longer here. Add it again.",
     failed: "That photo didn't upload. Check your connection and try again.",
+    failedServer: "That photo didn't upload. Try again.",
   },
   es: {
     camera: "Hacer una foto",
@@ -34,6 +35,7 @@ const LABELS = {
     empty_file: "Ese archivo está vacío.",
     unknown_file: "Esa foto ya no está. Vuelve a añadirla.",
     failed: "No se ha podido subir la foto. Comprueba tu conexión e inténtalo de nuevo.",
+    failedServer: "No se ha podido subir la foto. Inténtalo de nuevo.",
   },
 };
 export type PhotoPickerLabels = (typeof LABELS)["en"];
@@ -53,18 +55,44 @@ export function fitWithin(width: number, height: number, max = PHOTO_MAX_EDGE) {
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
 
-/** Re-encode this file before uploading? Still images only (a GIF would lose its animation), and only when the slot takes JPEG. */
+/**
+ * Re-encode this file before uploading? Only when the slot takes JPEG, and not GIFs, which would lose their animation.
+ * An animated WebP, APNG or AVIF does lose it (a rare photo); transparency is flattened onto white.
+ */
 export function shouldDownscale(slot: FileSlot, type: string) {
   return type.startsWith("image/") && type !== "image/gif" && type !== "image/svg+xml" && acceptsType(slot, "image/jpeg");
 }
 
 /**
- * Send the original instead of the re-encoded JPEG? Only when the original is already a type models read,
- * no larger than `max`, and smaller: a HEIC or a 4000 px photo is always replaced.
+ * Send the original instead of the re-encoded JPEG? Only a JPEG with no metadata segment (so no GPS),
+ * no larger than `max`, and smaller: a HEIC, a PNG, a 4000 px photo or one with EXIF is always replaced.
  */
-export function keepOriginal(original: { type: string; size: number; width: number; height: number }, jpegSize: number, max = PHOTO_MAX_EDGE) {
-  const readable = ["image/jpeg", "image/png", "image/webp"].includes(original.type);
-  return readable && Math.max(original.width, original.height) <= max && original.size <= jpegSize;
+export function keepOriginal(
+  original: { type: string; size: number; width: number; height: number; metadata: boolean },
+  jpegSize: number,
+  max = PHOTO_MAX_EDGE,
+) {
+  return original.type === "image/jpeg" && !original.metadata && Math.max(original.width, original.height) <= max && original.size <= jpegSize;
+}
+
+/**
+ * Whether a JPEG's header carries metadata that can hold a location: APP1 (EXIF, XMP) or APP13 (IPTC).
+ * Reads the segments before the image data; anything it can't follow counts as metadata.
+ */
+export function jpegHasMetadata(bytes: Uint8Array) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return true;
+  for (let i = 2; i + 3 < bytes.length; ) {
+    if (bytes[i] !== 0xff) return true;
+    const marker = bytes[i + 1];
+    if (marker === 0xff) {
+      i++; // fill byte
+      continue;
+    }
+    if (marker === 0xda || marker === 0xd9) return false; // the image data starts: no more metadata
+    if (marker === 0xe1 || marker === 0xed) return true;
+    i += 2 + ((bytes[i + 2] << 8) | bytes[i + 3]);
+  }
+  return true; // the header goes past what was read
 }
 
 /**
@@ -89,8 +117,9 @@ export async function downscalePhoto(file: File, max = PHOTO_MAX_EDGE, quality =
     decoded.bitmap.close(); // free the decoded pixels before encoding: a 48 MP photo is ~190 MB of them
     const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/jpeg", quality));
     if (!blob || blob.type !== "image/jpeg") return file;
-    if (keepOriginal({ type: file.type, size: file.size, width: decoded.width, height: decoded.height }, blob.size, max)) return file;
-    return new File([blob], file.name.replace(/\.[^./]*$/, "") + ".jpg", { type: "image/jpeg", lastModified: file.lastModified });
+    const metadata = file.type !== "image/jpeg" || jpegHasMetadata(new Uint8Array(await file.slice(0, 128 * 1024).arrayBuffer()));
+    if (keepOriginal({ type: file.type, size: file.size, width: decoded.width, height: decoded.height, metadata }, blob.size, max)) return file;
+    return new File([blob], (file.name.replace(/\.[^./]*$/, "") || "photo") + ".jpg", { type: "image/jpeg", lastModified: file.lastModified });
   } catch {
     return file;
   } finally {
@@ -110,12 +139,7 @@ async function decode(file: File, max: number): Promise<Decoded> {
     const target = fitWithin(size.width, size.height, max);
     if (target.width < size.width) {
       try {
-        const small = await createImageBitmap(file, {
-          imageOrientation: "from-image",
-          resizeWidth: target.width,
-          resizeHeight: target.height,
-          resizeQuality: "high",
-        });
+        const small = await upright(file, { resizeWidth: target.width, resizeHeight: target.height, resizeQuality: "high" });
         // A browser that rotates after resizing hands back the sides swapped (and stretched): decode in full instead.
         if (small.width === target.width && small.height === target.height) return { bitmap: small, ...size };
         small.close();
@@ -124,8 +148,18 @@ async function decode(file: File, max: number): Promise<Decoded> {
       }
     }
   }
-  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const bitmap = await upright(file, {});
   return { bitmap, width: bitmap.width, height: bitmap.height };
+}
+
+/** Safari before 16 throws on `imageOrientation: "from-image"`; it already turns blobs upright without it. */
+async function upright(file: File, options: ImageBitmapOptions) {
+  try {
+    return await createImageBitmap(file, { ...options, imageOrientation: "from-image" });
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    return createImageBitmap(file, options);
+  }
 }
 
 /** The photo's upright size from its header, without drawing it. */
@@ -136,7 +170,9 @@ function naturalSize(file: File): Promise<{ width: number; height: number }> {
     img.decoding = "async";
     img.onload = () => {
       URL.revokeObjectURL(url);
-      if (img.naturalWidth && img.naturalHeight) resolve({ width: img.naturalWidth, height: img.naturalHeight });
+      const size = { width: img.naturalWidth, height: img.naturalHeight };
+      img.src = ""; // let the browser drop the encoded photo now, not at the next GC
+      if (size.width && size.height) resolve(size);
       else reject(new Error("no size"));
     };
     img.onerror = () => {
@@ -147,14 +183,30 @@ function naturalSize(file: File): Promise<{ width: number; height: number }> {
   });
 }
 
-type Pending = { n: number; file: File; failed: boolean };
+type Pending = { n: number; file: File; failed: boolean; preview?: string };
+
+/**
+ * Forget an upload whose answer never came. The server may have stored it anyway (the response was lost),
+ * and it would still count toward `maxFiles`: sending the same File again (same key) gets that file back,
+ * or stores it now, and then it's removed. Resolves true once the server holds nothing of it.
+ */
+export async function discardUpload(file: File, upload: (file: File) => Promise<UiFileRef>, remove: (id: string) => Promise<void>) {
+  try {
+    const ref = await upload(file);
+    await remove(ref.id);
+    return true;
+  } catch (err) {
+    // Refused for good (too many, wrong type): nothing was stored under this key. Otherwise try again later.
+    return err instanceof SurfaceActionError && !err.retryable && !["network", "in_progress", "internal"].includes(err.code ?? "");
+  }
+}
 
 /**
  * Photos for a file slot: take one with the camera or pick from the gallery, see thumbnails, remove one.
- * Each photo is downscaled on the phone (1568 px, JPEG) before it uploads, which also drops its location.
+ * Each photo is downscaled on the phone (1568 px, JPEG) before it uploads, which also drops its EXIF, location included.
  * It checks type, size and count before uploading (the server checks again), and says why a photo was refused.
- * A photo that didn't reach the server keeps its tile with "Try again": the retry sends the same file and key,
- * so a response lost on the way back never stores it twice.
+ * A photo that didn't get an answer keeps its tile with "Try again": the retry sends the same file and key,
+ * so a response lost on the way back never stores it twice. Removing that tile also clears it on the server.
  *
  *   const { upload, removeFile, fileUrl, reportError } = useSurface(orderReturn);
  *   <PhotoPicker slot={orderReturn.files!.photos} photos={photos} onChange={setPhotos}
@@ -194,14 +246,26 @@ export function PhotoPicker({
   current.current = photos;
   const tiles = useRef(pending);
   const seq = useRef(0);
+  // Removed tiles the server may still hold (their answer never came): cleared before the next upload.
+  const abandoned = useRef<File[]>([]);
   const setPending = (next: (p: Pending[]) => Pending[]) => {
-    tiles.current = next(tiles.current);
+    const before = tiles.current;
+    tiles.current = next(before);
+    for (const x of before) if (x.preview && !tiles.current.some((y) => y.preview === x.preview)) URL.revokeObjectURL(x.preview);
     setPendingState(tiles.current);
   };
+  useEffect(() => () => tiles.current.forEach((x) => x.preview && URL.revokeObjectURL(x.preview)), []);
+
+  async function settle() {
+    for (const file of [...abandoned.current]) {
+      if (await discardUpload(file, upload, remove)) abandoned.current = abandoned.current.filter((f) => f !== file);
+    }
+  }
 
   async function add(files: FileList | null) {
     if (!files?.length) return;
     setProblem(null);
+    await settle();
     for (const file of Array.from(files)) {
       if (current.current.length + tiles.current.length >= max) return setProblem(t.too_many_files);
       if (!acceptsType(slot, file.type)) {
@@ -223,7 +287,7 @@ export function PhotoPicker({
 
   /** Upload one tile's file. The same File again means the same retry key (`upload()` keeps it per File). */
   async function send(n: number, file: File) {
-    setPending((p) => p.map((x) => (x.n === n ? { n, file, failed: false } : x)));
+    setPending((p) => p.map((x) => (x.n === n ? { ...x, file, failed: false } : x)));
     try {
       const ref = await upload(file);
       setPending((p) => p.filter((x) => x.n !== n));
@@ -232,22 +296,31 @@ export function PhotoPicker({
     } catch (err) {
       const e = err instanceof SurfaceActionError ? err : undefined;
       if (!e || e.retryable || e.code === "network" || e.code === "in_progress" || e.code === "internal") {
-        // Keep the tile: "Try again" resends the same file with the same key.
-        setPending((p) => p.map((x) => (x.n === n ? { n, file, failed: true } : x)));
-        setProblem(t.failed);
+        // Keep the tile, with a preview so several failed ones can be told apart: "Try again" resends the same file and key.
+        setPending((p) => p.map((x) => (x.n === n ? { ...x, file, failed: true, preview: x.preview ?? previewUrl(file) } : x)));
+        const offline = !e || e.code === "network";
+        setProblem(offline ? t.failed : t.failedServer);
         // The server records what it refused or failed at; a request that never reached it, only we know about.
-        if (!e || e.code === "network") report?.(err, "uploading a photo");
+        if (offline) report?.(err, "uploading a photo");
         return;
       }
       setPending((p) => p.filter((x) => x.n !== n));
       const known = e.reason && e.reason in LABELS.en ? (t[e.reason as keyof PhotoPickerLabels] as string) : undefined;
-      setProblem(known ?? t.failed);
+      setProblem(known ?? t.failedServer);
     }
   }
 
   function retry(item: Pending) {
-    setProblem(null);
+    // Another failed tile's message still applies until it's retried too.
+    if (!tiles.current.some((x) => x.failed && x.n !== item.n)) setProblem(null);
     void send(item.n, item.file);
+  }
+
+  function discard(item: Pending) {
+    setPending((p) => p.filter((x) => x.n !== item.n));
+    if (!tiles.current.some((x) => x.failed)) setProblem(null);
+    abandoned.current = [...abandoned.current, item.file];
+    void settle();
   }
 
   function drop(id: string) {
@@ -259,7 +332,8 @@ export function PhotoPicker({
   const full = photos.length + pending.length >= max;
   const pick = "flex h-11 cursor-pointer items-center justify-center rounded-md border border-border bg-card px-3 text-sm font-medium hover:bg-muted";
   const accept = slot.accept.join(",");
-  const close = "absolute right-1 top-1 grid size-8 place-items-center rounded-full bg-background/90 text-sm shadow";
+  const close = "absolute right-0.5 top-0.5 grid size-11 place-items-center rounded-full text-sm";
+  const closeDot = "grid size-8 place-items-center rounded-full bg-background/90 shadow";
   return (
     <div className="flex flex-col gap-3">
       <div className="grid grid-cols-3 gap-2">
@@ -268,24 +342,35 @@ export function PhotoPicker({
             {/* A background, not <img>: Next.js's lint flags <img>, and next/image can't load these private files. */}
             <div role="img" aria-label={p.name} className="size-full bg-cover bg-center" style={{ backgroundImage: `url("${fileUrl(p.id)}")` }} />
             <button type="button" onClick={() => drop(p.id)} aria-label={`${t.remove}: ${p.name}`} className={close}>
-              ✕
+              <span className={closeDot}>✕</span>
             </button>
           </figure>
         ))}
-        {pending.map((item) =>
+        {pending.map((item, i) =>
           item.failed ? (
-            <div key={`up-${item.n}`} className="relative flex aspect-square flex-col items-center justify-center gap-2 rounded-md border border-destructive/50 bg-muted p-2">
-              <span className="text-xs text-destructive">{t.notSent}</span>
-              <button type="button" onClick={() => retry(item)} className="h-9 rounded-md border border-border bg-card px-3 text-xs font-medium">
-                {t.retry}
-              </button>
+            <div
+              key={`up-${item.n}`}
+              role="group"
+              aria-label={`${t.notSent}: ${item.file.name}`}
+              className="relative flex aspect-square flex-col justify-end overflow-hidden rounded-md border-2 border-destructive bg-muted bg-cover bg-center p-1"
+              style={item.preview ? { backgroundImage: `url("${item.preview}")` } : undefined}
+            >
               <button
                 type="button"
-                onClick={() => setPending((p) => p.filter((x) => x.n !== item.n))}
+                onClick={() => discard(item)}
                 aria-label={`${t.remove}: ${item.file.name}`}
                 className={close}
               >
-                ✕
+                <span className={closeDot}>✕</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => retry(item)}
+                aria-label={`${t.retry}: ${item.file.name} (${photos.length + i + 1})`}
+                className="flex h-11 w-full flex-col items-center justify-center rounded-md bg-background/95 text-xs font-medium leading-tight shadow"
+              >
+                <span className="text-destructive">{t.notSent}</span>
+                <span>{t.retry}</span>
               </button>
             </div>
           ) : (
@@ -316,4 +401,9 @@ export function PhotoPicker({
       )}
     </div>
   );
+}
+
+/** A local preview of a photo that didn't upload; undefined where object URLs aren't available. */
+function previewUrl(file: File) {
+  return typeof URL.createObjectURL === "function" && file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
 }
