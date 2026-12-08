@@ -1140,6 +1140,48 @@ await check("interrupt: a reply that repeats the end of the one before, with no 
   assert.equal(r1.heard, undefined, "the first reply was heard whole");
 });
 
+await check("interrupt: a reply that repeats the end of one reported whole, gone from the list, isn't heard twice (UIC-51)", () => {
+  for (const [first, steps, utterance] of [
+    ["Hola. Te llamo luego. ", 3, "Hola.Te llamo luego."],
+    ["Vale. ", 2, "Vale."],
+  ] as const) {
+    const c = fakeCall();
+    const r1 = c.relay.reply();
+    r1.write(first);
+    r1.end();
+    const r2 = c.relay.reply();
+    r2.write(first.split(". ").at(-2) + ". ");
+    r2.end();
+    c.next(steps); // on, then every sentence of the first reported: it leaves the list
+    c.stall(); // the second one's audio, had it started, would be reported late
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 2000 });
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["", r2]], first);
+    assert.equal(r1.heard, undefined, `${first}: the first reply was heard whole`);
+  }
+});
+
+await check("interrupt: after a reply reported whole, the next one that really started keeps what was heard (UIC-51)", () => {
+  // Cut mid-word into the repeat, or after the repeat with a report on it: it had started.
+  for (const [second, report, utterance, heard] of [
+    ["Te llamo luego. ", undefined, "Hola.Te llamo luego.Te llamo lue", "Te llamo lue —"],
+    ["Te llamo luego. Un abrazo. ", "Te llamo luego.", "Hola.Te llamo luego.Te llamo luego.", "Te llamo luego. —"],
+  ] as const) {
+    const c = fakeCall();
+    const r1 = c.relay.reply();
+    r1.write("Hola. Te llamo luego. ");
+    r1.end();
+    const r2 = c.relay.reply();
+    r2.write(second);
+    r2.end();
+    c.next(3); // on, "Hola." and " Te llamo luego." reported: the first reply is over
+    if (report) c.next();
+    c.stall();
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 3000 });
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [[heard, r2]], utterance);
+    assert.equal(r1.heard, undefined, `${utterance}: the first reply was heard whole`);
+  }
+});
+
 await check("interrupt: \"heard to its end\" starts at a word (\"Vale.\" isn't the end of \"equivale\")", () => {
   const c = fakeCall();
   const r1 = c.relay.reply();
