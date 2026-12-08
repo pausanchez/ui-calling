@@ -318,6 +318,7 @@ export default defineConfig({ plugins: [react(), tailwindcss()] });
 
 ```tsx
 // ui-calling/screen.tsx: renders the screen the link's token points to.
+/// <reference types="vite/client" />
 import "./screen.css";
 import { createRoot } from "react-dom/client";
 import { SurfaceScreen } from "./surface-screen.tsx";
@@ -408,6 +409,7 @@ const cut = await simulateCall({ webhook, authToken: "check", quietMs });
 void cut.say("Quiero cambiar la hora de mi visita");
 await cut.speaking();
 const nothing = await cut.interrupt(MESSAGES.recall);
+assert.ok(nothing.startsWith(MESSAGES.said), `the next request failed: ${nothing}`);
 assert.ok(!nothing.includes(MESSAGES.opening) && !nothing.includes(MESSAGES.sent), nothing);
 await cut.hangUp();
 
@@ -551,5 +553,5 @@ In the ui-calling repo, `npx tsx -C ui-calling-source scripts/test-twilio.ts` pl
 Not in the package; for reading if you have the repo.
 
 - The helpers: [`voice.ts`](../../../packages/twilio/src/voice.ts), [`sms.ts`](../../../packages/twilio/src/sms.ts), [`index.ts`](../../../packages/twilio/src/index.ts), and the simulated Twilio [`testing.ts`](../../../packages/twilio/src/testing.ts)
-- This recipe's server and check: [`test-cli.mjs`](../../../scripts/test-cli.mjs) copies both blocks into a project made with `init --deliver sms` and `new`, typechecks them and runs the check
+- This recipe's server and check: [`test-cli.mjs`](../../../scripts/test-cli.mjs) copies its six files into a project made with `init --deliver sms` and `new`, typechecks them and runs the check
 - The relay against calls recorded from Twilio: [`test-twilio.ts`](../../../scripts/test-twilio.ts)
