@@ -906,12 +906,14 @@ export type ScreenEventsTurn = {
   /** The events as the model reads them: `formatEventsForAgent(events, { woken: true, channel: "voice" })`. */
   prompt: string;
   /**
-   * The same turn with the photos the caller uploaded: `ui.agentContent(events, { woken: true, channel: "voice" })`.
-   * Use it in place of `prompt` with a model that takes images (`anthropicContent(content)` or your adapter's
-   * converter). A file the model can't see, such as a PDF, is a note on its event line. When no event in the batch
-   * has files it is `prompt` as one text part, and the store isn't read.
+   * The same turn with the photos the caller uploaded: `ui.agentContent(events, { woken: true, channel: "voice" })`,
+   * built on the first call (the same promise after). Send it in place of `prompt`, not with it
+   * (`anthropicContent(await content())` or your adapter's converter). A file the model can't see is a note on its
+   * event line, so prefer it even with a text-only model (`images: false`): a PDF-only batch is one text part, `prompt`
+   * plus that note. When no event has files it is `prompt` as one text part, and the store isn't read. Not calling it
+   * loads no file.
    */
-  content: AgentPart[];
+  content: () => Promise<AgentPart[]>;
   /**
    * Every event the agent hasn't read yet (since the last woken turn or `unseen()`), oldest first, leaving and coming
    * back to the screen included. At least one woke the agent.
@@ -949,6 +951,10 @@ export type SpeakScreenEventsOptions = {
   wakeOnOpen?: boolean;
   /** For the times in `prompt`. Default `ui.timeZone`. */
   timeZone?: string;
+  /** For `content()` and `unseenContent()`: `false` describes every file as text, for a model that can't take images. */
+  images?: boolean;
+  /** For `content()` and `unseenContent()`: at most this many images per turn, the newest. Default 4. */
+  maxImages?: number;
   onSpoken?: (comment: SpokenComment) => void;
   /** Default: logged. */
   onError?: (err: unknown) => void;
@@ -972,7 +978,8 @@ export type ScreenEvents = (() => void) & {
   unseen: () => Promise<string>;
   /**
    * `unseen()` with the photos: `ui.agentContent(events, { channel: "voice" })`, or `[]` when nothing is new. Same
-   * cursor: call one or the other per turn, never both. Put it before the caller's words in their user message, e.g.
+   * cursor: call one or the other per turn, never both. With an image it ends with the line a woken turn has (one or
+   * two sentences on what matters in it, never read a document aloud): the caller's turn often takes a photo first. Put it before the caller's words in their user message, e.g.
    * `[...anthropicContent(await screen.unseenContent()), { type: "text", text }]`. A photo that came with an event
    * that doesn't wake the agent (or a refused upload, which never does) reaches the agent here.
    */
@@ -1046,8 +1053,9 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
       if (!events) return undefined;
       const started = Date.now();
       const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
+      let built: Promise<AgentPart[]> | undefined;
+      const content = () => (built ??= contentOf(events, prompt, true));
       try {
-        const content = await contentOf(events, prompt, true);
         const text = await opts.turn({ prompt, content, events, who: { conversationId, subject: woke.subject, woken: true } });
         return { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
       } catch (err) {
@@ -1092,15 +1100,18 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   /** Only a batch with files reads the store: a call's taps stay as cheap as before. */
   const contentOf = async (events: UiEvent[], text: string, woken: boolean): Promise<AgentPart[]> =>
     events.some((e) => e.files?.length)
-      ? ui.agentContent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken, channel: "voice" })
+      ? ui.agentContent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken, channel: "voice", images: opts.images, maxImages: opts.maxImages })
       : [{ type: "text", text }];
   const unread = async <T>(empty: T, render: (events: UiEvent[], text: string) => T | Promise<T>): Promise<T> => {
     if (stopped) return empty;
+    let events: UiEvent[] | undefined;
     try {
-      const events = await take((events) => events.length > 0);
+      events = await take((events) => events.length > 0);
       if (!events) return empty;
       return await render(events, formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }));
     } catch (err) {
+      // Taken but not handed over: back to the next reader, as a woken turn that throws does.
+      if (events) held = [...events, ...held];
       onError(err);
       return empty;
     }

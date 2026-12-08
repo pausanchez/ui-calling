@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mock } from "node:test";
 import { z } from "zod";
-import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type SurfaceUpdate, type TraceStep, type UiCallingInternal, type UiEvent } from "@ui-calling/core";
+import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type AgentPart, type SurfaceUpdate, type TraceStep, type UiCallingInternal, type UiEvent } from "@ui-calling/core";
 import { TwilioError, phoneSubject, validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
 import {
   callSubject,
@@ -1674,7 +1674,7 @@ await check("speakScreenEvents: a woken turn that calls unseen() doesn't wait on
 });
 
 /** A call with a form that takes a photo (`photo_added` wakes the agent; `photo_kept` doesn't) and a PDF. */
-async function photoCall(conversationId: string, answer = (t: ScreenEventsTurn) => (t.content.some((p) => p.type === "image") ? "Ya veo el cargo de 49,90 dos veces." : "Vale.")) {
+async function photoCall(conversationId: string, opts: { readContent?: boolean; images?: boolean; maxImages?: number } = {}) {
   const form = defineSurface({
     name: "invoice_form",
     description: "Lets the caller send a photo of their invoice.",
@@ -1696,10 +1696,15 @@ async function photoCall(conversationId: string, answer = (t: ScreenEventsTurn) 
     deliverLinks: "sms",
     surfaces: [implement(form, { resolve: async () => ({}), summarize: () => "A form to send the invoice.", on: { photo_added: async () => {}, photo_kept: async () => {}, pdf_added: async () => {}, note_typed: async () => {} } })],
   });
-  // Counts the store reads for files: a batch without them mustn't make any.
+  // Counts the store reads for files: a batch without them, or a turn that doesn't ask, mustn't make any.
   let contentCalls = 0;
+  let failContent = false;
   const agentContent = ui.agentContent.bind(ui);
-  ui.agentContent = (...args) => (contentCalls++, agentContent(...args));
+  ui.agentContent = (...args) => {
+    contentCalls++;
+    if (failContent) return (failContent = false), Promise.reject(new Error("render failed"));
+    return agentContent(...args);
+  };
   const link = await ui.call("show_invoice_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
   const token = new URL(link.url).pathname.split("/").pop()!;
   const png = new Uint8Array(32).fill(7);
@@ -1708,20 +1713,42 @@ async function photoCall(conversationId: string, answer = (t: ScreenEventsTurn) 
   const upload = (slot: "photo" | "doc", name: string, bytes: Uint8Array, type: string) => ui.upload(token, slot, { name, type, bytes });
   const c = fakeCall();
   const turns: ScreenEventsTurn[] = [];
-  const screen = speakScreenEvents(ui, c.relay, { conversationId, turn: (t) => (turns.push(t), answer(t)) });
-  return { ui, token, c, turns, screen, upload, png, pdf, contentCalls: () => contentCalls };
+  const contents: AgentPart[][] = [];
+  const errors: unknown[] = [];
+  const screen = speakScreenEvents(ui, c.relay, {
+    conversationId,
+    images: opts.images,
+    maxImages: opts.maxImages,
+    onError: (err) => void errors.push(err),
+    turn: async (t) => {
+      turns.push(t);
+      if (opts.readContent === false) return "Vale.";
+      const parts = await t.content();
+      assert.equal(await t.content(), parts, "built once");
+      contents.push(parts);
+      return parts.some((p) => p.type === "image") ? "Ya veo el cargo de 49,90 dos veces." : "Vale.";
+    },
+  });
+  /** Holds the conversation's turn, as the caller's own turn would, until the returned function is called. */
+  const hold = () => {
+    let release!: () => void;
+    void ui.turn(conversationId, () => new Promise<void>((r) => (release = r)));
+    return () => release();
+  };
+  return { ui, token, c, turns, contents, errors, screen, upload, png, pdf, hold, contentCalls: () => contentCalls, failNextContent: () => void (failContent = true) };
 }
-const texts = (parts: { type: string; text?: string }[]) => parts.flatMap((p) => (p.type === "text" ? [p.text!] : [])).join("\n");
+const texts = (parts: AgentPart[]) => parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+const IMAGE_LINE = /Of the images above, say in one or two short sentences only what matters.*Never read a document aloud/;
+const count = (s: string, re: RegExp) => s.match(new RegExp(re.source, "g"))?.length ?? 0;
 
 await check("speakScreenEvents photo: the woken turn's content carries the image, and the comment on it is said once", async () => {
-  const { ui, token, c, turns, screen, upload, png, contentCalls } = await photoCall("CA20");
+  const { ui, token, c, turns, contents, screen, upload, png, contentCalls } = await photoCall("CA20");
   // A tap without files: content is the prompt, and the store isn't read for it.
   await ui.emit(token, "note_typed", {});
   await tick(20);
   assert.equal(turns.length, 1);
-  assert.deepEqual(turns[0]!.content, [{ type: "text", text: turns[0]!.prompt }]);
+  assert.deepEqual(contents[0], [{ type: "text", text: turns[0]!.prompt }]);
   assert.equal(contentCalls(), 0, "no files, no agentContent");
-  assert.doesNotMatch(turns[0]!.prompt, /Never read a document aloud/);
   c.playAll();
   await tick(5);
 
@@ -1729,18 +1756,18 @@ await check("speakScreenEvents photo: the woken turn's content carries the image
   await ui.emit(token, "photo_added", { photo: photo.id });
   await tick(20);
   assert.equal(turns.length, 2);
-  const t = turns[1]!;
+  const parts = contents[1]!;
   assert.equal(contentCalls(), 1);
-  const images = t.content.filter((p) => p.type === "image");
+  const images = parts.filter((p) => p.type === "image");
   assert.deepEqual(images.map((p) => [p.fileId, p.mediaType, p.name]), [[photo.id, "image/png", "factura.png"]]);
   assert.deepEqual(Buffer.from(images[0]!.data, "base64"), Buffer.from(png));
-  // The guidance comes last, after the image, as a voice turn's, with the line for photos.
-  const last = t.content.at(-1)!;
+  // The guidance comes last, after the image, as a voice turn's, with the line for photos once.
+  const last = parts.at(-1)!;
   assert.equal(last.type, "text");
   assert.match(last.type === "text" ? last.text : "", /phone call/);
-  assert.match(last.type === "text" ? last.text : "", /Of the images above, say in one or two short sentences only what matters.*Never read a document aloud/);
-  assert.equal(texts(t.content).match(/Never read a document aloud/g)!.length, 1);
-  assert.doesNotMatch(t.prompt, /Never read a document aloud/, "the text-only prompt has no image to talk about");
+  assert.match(last.type === "text" ? last.text : "", IMAGE_LINE);
+  assert.equal(count(texts(parts), /Never read a document aloud/), 1);
+  assert.doesNotMatch(turns[1]!.prompt, /Never read a document aloud/, "the text-only prompt has no image to talk about");
   await tick(5);
   c.playAll();
   await tick(20);
@@ -1750,8 +1777,28 @@ await check("speakScreenEvents photo: the woken turn's content carries the image
   screen.stop();
 });
 
+await check("speakScreenEvents photo: the caller's turn that takes a waking photo first gets the image line, and no turn wakes", async () => {
+  const { ui, token, turns, screen, upload, png, hold } = await photoCall("CA22");
+  // They tap send while still talking: their turn holds the conversation and reads the photo before the wake can.
+  const release = hold();
+  const photo = await upload("photo", "factura.png", png, "image/png");
+  await ui.emit(token, "photo_added", { photo: photo.id });
+  await tick(5);
+  const parts = await screen.unseenContent();
+  release();
+  await tick(20);
+  assert.equal(turns.length, 0, "the caller's turn answers it");
+  assert.deepEqual(parts.filter((p) => p.type === "image").map((p) => p.fileId), [photo.id]);
+  const last = parts.at(-1)!;
+  assert.match(last.type === "text" ? last.text : "", /phone call/);
+  assert.match(last.type === "text" ? last.text : "", IMAGE_LINE, "after the image, as on a woken turn");
+  assert.equal(count(texts(parts), /Never read a document aloud/), 1);
+  assert.doesNotMatch(texts(parts), /stay_silent/, "not a woken turn's guidance");
+  screen.stop();
+});
+
 await check("speakScreenEvents photo: unseenContent() carries an image the woken turn didn't read; a refused upload never wakes", async () => {
-  const { ui, token, turns, screen, upload, png, pdf } = await photoCall("CA21");
+  const { ui, token, turns, contents, screen, upload, png, pdf } = await photoCall("CA21");
   // A photo with an event that doesn't wake, and an upload the screen refused (bytes that aren't the PNG declared).
   const kept = await upload("photo", "otra.png", png, "image/png");
   await ui.emit(token, "photo_kept", { photo: kept.id });
@@ -1764,7 +1811,7 @@ await check("speakScreenEvents photo: unseenContent() carries an image the woken
   const text = texts(parts);
   assert.match(text, /\[invoice_form\] photo_kept: Kept a photo for later/);
   assert.match(text, /invoice_form\] error: .*file_type_mismatch/, "the refusal reaches the agent here");
-  assert.doesNotMatch(text, /phone call/, "the caller's turn isn't a woken one");
+  assert.match(text, IMAGE_LINE);
   assert.deepEqual(await screen.unseenContent(), [], "read once");
   assert.equal(await screen.unseen(), "", "the same cursor as unseen()");
 
@@ -1773,14 +1820,51 @@ await check("speakScreenEvents photo: unseenContent() carries an image the woken
   await ui.emit(token, "pdf_added", { doc: doc.id });
   await tick(20);
   assert.equal(turns.length, 1);
-  const t = turns[0]!;
-  assert.deepEqual(t.events.map((e) => e.type), ["pdf_added"], "not the photo the caller's turn already read");
-  assert.deepEqual(t.content.map((p) => p.type), ["text"]);
-  assert.match(texts(t.content), /application\/pdf files can't be shown to you; you can't see it/);
-  assert.doesNotMatch(texts(t.content), /Of the images above/, "no image, no line about one");
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["pdf_added"], "not the photo the caller's turn already read");
+  assert.deepEqual(contents[0]!.map((p) => p.type), ["text"]);
+  assert.match(texts(contents[0]!), /application\/pdf files can't be shown to you; you can't see it/);
+  assert.doesNotMatch(texts(contents[0]!), /Of the images above/, "no image, no line about one");
 
   // Nothing new, or stopped: [] like unseen()'s "".
   screen.stop();
   await ui.emit(token, "note_typed", {});
   assert.deepEqual(await screen.unseenContent(), []);
+});
+
+await check("speakScreenEvents photo: content() loads nothing unless called; images and maxImages reach agentContent", async () => {
+  const lazy = await photoCall("CA23", { readContent: false });
+  const p1 = await lazy.upload("photo", "a.png", lazy.png, "image/png");
+  await lazy.ui.emit(lazy.token, "photo_added", { photo: p1.id });
+  await tick(20);
+  assert.equal(lazy.turns.length, 1);
+  assert.equal(lazy.contentCalls(), 0, "a turn that reads only prompt loads no photo");
+  lazy.screen.stop();
+
+  const textOnly = await photoCall("CA24", { images: false });
+  const p2 = await textOnly.upload("photo", "a.png", textOnly.png, "image/png");
+  await textOnly.ui.emit(textOnly.token, "photo_added", { photo: p2.id });
+  await tick(20);
+  assert.deepEqual(textOnly.contents[0]!.map((p) => p.type), ["text"]);
+  assert.match(texts(textOnly.contents[0]!), /images aren't shown to you here/);
+  textOnly.screen.stop();
+
+  const one = await photoCall("CA25", { maxImages: 1 });
+  const [a, b] = [await one.upload("photo", "a.png", one.png, "image/png"), await one.upload("photo", "b.png", one.png, "image/png")];
+  await one.ui.emit(one.token, "photo_kept", { photo: a.id });
+  await one.ui.emit(one.token, "photo_kept", { photo: b.id });
+  const parts = await one.screen.unseenContent();
+  assert.deepEqual(parts.filter((p) => p.type === "image").map((p) => p.fileId), [b.id], "only the newest");
+  one.screen.stop();
+});
+
+await check("speakScreenEvents photo: unseenContent() that fails to build keeps its events for the next read", async () => {
+  const { ui, token, screen, upload, png, errors, failNextContent } = await photoCall("CA26");
+  const photo = await upload("photo", "a.png", png, "image/png");
+  await ui.emit(token, "photo_kept", { photo: photo.id });
+  failNextContent();
+  assert.deepEqual(await screen.unseenContent(), []);
+  assert.equal(errors.length, 1);
+  const again = await screen.unseenContent();
+  assert.deepEqual(again.filter((p) => p.type === "image").map((p) => p.fileId), [photo.id], "nothing lost");
+  screen.stop();
 });

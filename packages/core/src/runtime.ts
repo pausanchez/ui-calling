@@ -1518,8 +1518,8 @@ export function createUiCalling(opts: UiCallingOptions) {
      * `maxImages`, default 4). A file the model can't see (a PDF, HEIC, over 3.75 MB, removed, `images: false`)
      * gets a note on its event line instead. Only files recorded on the events are sent: pass events from
      * `ui.events` or `onEvent`; a file an edited event points at is described, never loaded. On a woken turn with
-     * images, the guidance comes after them (on `channel: "voice"` it also asks for one or two sentences on what matters
-     * in them, never reading a document aloud). Put the result in the user message, never in a tool result; convert it
+     * images, the guidance comes after them. On `channel: "voice"`, woken or not, images are followed by a line asking for
+     * one or two sentences on what matters in them, never reading a document aloud. Put the result in the user message, never in a tool result; convert it
      * with your adapter's `anthropicContent` / `aiSdkContent`, and trim earlier images from your history with its
      * `…DropOldImages`. Times default to `ui.timeZone`. Throws if `maxImages` isn't a whole number ≥ 0.
      */
@@ -1687,10 +1687,7 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice", seesImages 
           `and what to look at or do first. Call ${STAY_SILENT} if you're already talking them through it. `
         : "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. ") +
       // Only when an image is in the turn (`ui.agentContent`): a model that sees an invoice tends to read it out whole.
-      (seesImages
-        ? "Of the images above, say in one or two short sentences only what matters for what they need " +
-          '(e.g. "I can see the 49.90 charge twice"). Never read a document aloud. '
-        : "") +
+      (seesImages ? `${VOICE_IMAGES} ` : "") +
       "Write only words to be spoken: no URLs, links, buttons, lists, markdown, emoji or IDs; say amounts and dates the way a person would. " +
       `Call ${STAY_SILENT} only if the events add nothing to what you've already said. Don't open the same screen again: they already have it.`
     );
@@ -1712,6 +1709,11 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice", seesImages 
     `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. Don't open the same screen again: they already have it.`
   );
 }
+
+/** On a call, after the images a turn carries, woken or the caller's own. */
+const VOICE_IMAGES =
+  "Of the images above, say in one or two short sentences only what matters for what they need " +
+  '(e.g. "I can see the 49.90 charge twice"). Never read a document aloud.';
 
 /**
  * The events as text for the agent's context, inside one `<ui_events>` block. Times carry their zone: pass the
@@ -1854,6 +1856,9 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
     parts.push(part);
   }
   if (opts.woken) parts.push({ type: "text", text: wokenGuidance(events, opts.channel ?? "chat", true) });
+  // The caller's own turn can take a photo first (a tap while they talk): it needs the same line, or the agent reads
+  // the whole invoice out.
+  else if (opts.channel === "voice") parts.push({ type: "text", text: `You're on a phone call with the user. ${VOICE_IMAGES}` });
   return parts;
 }
 
