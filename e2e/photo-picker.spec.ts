@@ -140,6 +140,47 @@ test("a lost upload answer shows Not sent, the retry stores it once, and a lost 
   expect(now).not.toContain(id);
 });
 
+test("after a reload the step shows what the server holds, not a removed draft photo, so new photos still fit", async ({ page, request }) => {
+  const photo = await cameraPhoto(page, 1200, 900);
+  const link = await askForScreen(request, "Hi, I'm looking for a job");
+  await skipToDocument(request, link.token);
+  await page.goto(link.path);
+  const upload = async (name: string) => {
+    const res = page.waitForResponse((r) => isUpload(r.url(), r.request().method()));
+    await page.getByLabel("Choose from gallery").setInputFiles({ name, mimeType: "image/jpeg", buffer: photo });
+    return ((await (await res).json()) as { file: { id: string } }).file.id;
+  };
+
+  // The step is saved with one photo, then the candidate goes back, removes it and adds two others.
+  const first = await upload("first.jpg");
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expect(page.getByText("Check and send")).toBeVisible();
+  await page.getByRole("button", { name: "Back" }).tap();
+  await page.getByRole("button", { name: "Remove photo 1" }).tap();
+  await expect.poll(() => storedPhotos(request, link.token)).toEqual([]);
+  const second = await upload("second.jpg");
+  const third = await upload("third.jpg");
+  await expect(page.getByText("2 of 2")).toBeVisible();
+
+  // iOS can drop the page while the camera is open. The draft still names the removed photo; the screen must not.
+  await page.reload();
+  await expect(page.getByText("Your ID or work permit")).toBeVisible();
+  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByRole("img", { name: /first/ })).toHaveCount(0);
+
+  // Swap one: the slot has room, nothing is refused, and the step sends exactly what's on screen.
+  await page.getByRole("button", { name: "Remove photo 2" }).tap();
+  await expect.poll(() => storedPhotos(request, link.token)).toEqual([second]);
+  const fourth = await upload("fourth.jpg");
+  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expect(page.getByText("Check and send")).toBeVisible();
+  const steps = (await chat(request)).timeline.filter((e) => e.type === "document_added");
+  expect(steps.map((e) => e.payload.files)).toEqual([[first], [second, fourth]]);
+  expect([first, third]).not.toContain(fourth);
+});
+
 for (const l of [
   {
     locale: "en",
