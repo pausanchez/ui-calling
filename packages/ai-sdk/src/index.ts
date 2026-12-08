@@ -1,5 +1,5 @@
-import { jsonSchema, tool, type ToolSet } from "ai";
-import type { SurfaceLink, UiCalling, Who } from "@ui-calling/core";
+import { jsonSchema, tool, type ToolSet, type UserContent } from "ai";
+import type { AgentPart, SurfaceLink, UiCalling, Who } from "@ui-calling/core";
 
 export type AiSdkAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
@@ -45,4 +45,13 @@ export function aiSdkTools(ui: UiCalling, who: Who | (() => Who), opts: AiSdkAda
         }),
       ]),
   );
+}
+
+/**
+ * `ui.agentContent(events)` as the content of a user message: `{ role: "user", content: aiSdkContent(parts) }`.
+ * Images become file parts with their media type (the v7 shape; `ImagePart` is deprecated). Put it in a user
+ * message, never in a tool result: events aren't tool results.
+ */
+export function aiSdkContent(parts: AgentPart[]): Exclude<UserContent, string> {
+  return parts.map((p) => (p.type === "text" ? { type: "text", text: p.text } : { type: "file", mediaType: p.mediaType, data: p.data }));
 }

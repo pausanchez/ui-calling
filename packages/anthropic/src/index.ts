@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import type { SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
+import type { AgentPart, SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
 
 export type AnthropicAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
@@ -74,4 +74,14 @@ export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), op
         },
       }),
     );
+}
+
+/**
+ * `ui.agentContent(events)` as the content of a user message: `{ role: "user", content: anthropicContent(parts) }`.
+ * Images become base64 image blocks. Put it in a user message, never in a `tool_result`: events aren't tool results.
+ */
+export function anthropicContent(parts: AgentPart[]): Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam> {
+  return parts.map((p) =>
+    p.type === "text" ? { type: "text", text: p.text } : { type: "image", source: { type: "base64", media_type: p.mediaType, data: p.data } },
+  );
 }
