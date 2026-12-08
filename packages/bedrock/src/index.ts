@@ -1,4 +1,5 @@
 import type { AgentImageType, AgentPart, ToolRun, UiCalling, Who } from "@ui-calling/core";
+import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 type Filter = (toolName: string) => boolean;
 // The SDK types schemas as JSON values (its DocumentType), so `Record<string, unknown>` would need a cast.
@@ -91,11 +92,16 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  *
  *   messages = bedrockDropOldImages(messages);
  *   await bedrock.send(new ConverseCommand({ modelId, messages, toolConfig }));
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
 // `content?: unknown`: the SDK types a message's role and content as optional, so its messages pass as they are.
-export function bedrockDropOldImages<M extends { role?: string; content?: unknown }>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
+export function bedrockDropOldImages<M extends { role?: string; content?: unknown }>(messages: M[], { keep = 4, removed }: DropOldImagesOptions = {}): M[] {
   const isImage = (b: unknown) => (b as { image?: unknown } | null)?.image !== undefined;
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`bedrockDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const gone = new Set(removed ?? []);
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
   const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
   const newest = messages.findLastIndex(hasImage);
   // Counted back from the end of the newest image message: after a failed request the next turn's content joins that
@@ -105,7 +111,7 @@ export function bedrockDropOldImages<M extends { role?: string; content?: unknow
     if (!hasImage(m)) return m;
     const blocks = m.content as unknown[];
     const kept = new Set<number>();
-    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
-    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { text: IMAGE_SHOWN_EARLIER } : b)) };
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j]) && !isGone(blocks, j)) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (!isImage(b) ? b : isGone(blocks, j) ? { text: IMAGE_NO_LONGER_AVAILABLE } : kept.has(j) ? b : { text: IMAGE_SHOWN_EARLIER })) };
   });
 }

@@ -1,5 +1,6 @@
 {
   "@ui-calling/core": [
+    "IMAGE_NO_LONGER_AVAILABLE",
     "LIFECYCLE_EVENTS",
     "MemoryStore",
     "STAY_SILENT",
@@ -14,6 +15,7 @@
     "event",
     "failureOf",
     "formatEventsForAgent",
+    "imageLabelFileId",
     "implement",
     "isZodObject",
     "liveInput",
@@ -133,6 +135,7 @@
     "onSilentWake",
     "open",
     "ready",
+    "removedImages",
     "runTool",
     "sendCode",
     "store",

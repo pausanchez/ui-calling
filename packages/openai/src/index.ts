@@ -1,4 +1,5 @@
 import type { AgentPart, ToolRun, UiCalling, Who } from "@ui-calling/core";
+import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 type Filter = (toolName: string) => boolean;
 /**
@@ -130,9 +131,12 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  *   await openai.responses.create({ model, input, tools });
  *
  * Not needed with `previous_response_id`: there the API keeps the history, and you send only the new turn.
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function openaiResponsesDropOldImages<M extends object>(items: M[], { keep = 4 }: { keep?: number } = {}): M[] {
-  return dropOldImages("openaiResponsesDropOldImages", items, keep, "input_image", "input_text");
+export function openaiResponsesDropOldImages<M extends object>(items: M[], opts: DropOldImagesOptions = {}): M[] {
+  return dropOldImages("openaiResponsesDropOldImages", items, opts, "input_image", "input_text");
 }
 
 /**
@@ -143,13 +147,18 @@ export function openaiResponsesDropOldImages<M extends object>(items: M[], { kee
  *
  *   messages = openaiChatDropOldImages(messages);
  *   await openai.chat.completions.create({ model, messages, tools });
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function openaiChatDropOldImages<M extends object>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
-  return dropOldImages("openaiChatDropOldImages", messages, keep, "image_url", "text");
+export function openaiChatDropOldImages<M extends object>(messages: M[], opts: DropOldImagesOptions = {}): M[] {
+  return dropOldImages("openaiChatDropOldImages", messages, opts, "image_url", "text");
 }
 
-function dropOldImages<M extends object>(fn: string, messages: M[], keep: number, imageType: string, textType: string): M[] {
+function dropOldImages<M extends object>(fn: string, messages: M[], { keep = 4, removed }: DropOldImagesOptions, imageType: string, textType: string): M[] {
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`${fn}: keep must be a whole number, 0 or more (got ${keep})`);
+  const gone = new Set(removed ?? []);
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
   const isImage = (b: unknown) => (b as { type?: unknown } | null)?.type === imageType;
   const blocksOf = (m: M) => {
     const { role, content } = m as { role?: unknown; content?: unknown };
@@ -163,7 +172,7 @@ function dropOldImages<M extends object>(fn: string, messages: M[], keep: number
     const blocks = blocksOf(m);
     if (!blocks) return m;
     const kept = new Set<number>();
-    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
-    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { type: textType, text: IMAGE_SHOWN_EARLIER } : b)) };
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j]) && !isGone(blocks, j)) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (!isImage(b) ? b : isGone(blocks, j) ? { type: textType, text: IMAGE_NO_LONGER_AVAILABLE } : kept.has(j) ? b : { type: textType, text: IMAGE_SHOWN_EARLIER })) };
   });
 }

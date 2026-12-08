@@ -519,8 +519,9 @@ async function runClaude(c: Conversation, woken = false) {
   let cta: ChatMessage["cta"];
   // Photos stay only in the newest turn that brought some, at most 4 (after a failed request, the next turn's content
   // joins the same message): resending every earlier one would cost tokens on every turn and end up over the API's
-  // request limits for good. Saved this way too, so demo.db doesn't keep them.
-  c.messages = anthropicDropOldImages(c.messages);
+  // request limits for good. Saved this way too, so demo.db doesn't keep them. A photo the user removed on the
+  // screen since stops being sent at once, even from the newest turn.
+  c.messages = anthropicDropOldImages(c.messages, { removed: await ui.removedImages(c.messages) });
 
   for (let step = 0; step < 5; step++) {
     // Until the user is linked, the only screens that run are the one that links them and the job application,

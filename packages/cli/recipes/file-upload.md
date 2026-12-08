@@ -150,15 +150,15 @@ convo.messages.push({ role: "user", content: aiSdkContent(woken) });
 const quiet = events.length ? await ui.agentContent(events) : [];
 convo.messages.push({ role: "user", content: [...aiSdkContent(quiet), { type: "text", text: userText }] });
 
-// Before every model call:
-convo.messages = aiSdkDropOldImages(convo.messages);
+// Before every model call (`removed`: photos the user took off the screen since, which stop being sent):
+convo.messages = aiSdkDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });
 ```
 
 ```ts
 import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic";
 
 messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
-messages = anthropicDropOldImages(messages); // before every request
+messages = anthropicDropOldImages(messages, { removed: await ui.removedImages(messages) }); // before every request
 ```
 
 Whatever the SDK, when the history already ends in a user message (a turn that ended with `stay_silent` leaves its tool result last; a failed request leaves your content), add to that message instead of pushing another: most APIs refuse two user messages in a row.
@@ -170,7 +170,7 @@ Whatever the SDK, when the history already ends in a user message (a turn that e
 | `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input)` |
 | `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages)` |
 | `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages)` |
-| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents)` in `beforeModelCallback` |
+| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents)` in an async `beforeModelCallback` |
 
 Pass the events from `ui.events` (the cursor) or `onEvent`, not ones you built or edited: only files recorded on the events are loaded. The guide's "Wiring the agent" has each adapter's whole loop.
 
@@ -180,7 +180,7 @@ What the model gets:
 - **Everything else is a note on the event's line** ("you can't see it: ask the user what it shows, or say a person will review it"): a PDF or HEIC, a file over 3.75 MB, one removed since, one the store can't read, the files past `maxImages`, and every file with `images: false`. The agent still knows a file came and what it's called, so it asks instead of guessing.
 - **Text-only models:** still use `ui.agentContent`, with `{ images: false }`: every file gets the note, so the agent knows there's a file it can't see, and no file is loaded. Its result is then one text part (`parts[0].text`). Don't keep `formatEventsForAgent` for this: it lists the file's name and type without the note, and the model may describe a photo it never saw.
 
-**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. A photo the user removed since stops being sent once a newer photo turn comes. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
+**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. Pass `{ removed: await ui.removedImages(history) }` too: it finds the images still attached by their labels, checks the store, and each `…DropOldImages` turns those whose file is gone (the user tapped ✕ on the screen, or a retention policy deleted it) into a note saying it's no longer available, even in the newest message, so the agent stops describing a photo the user took back. A store that can't be read leaves the image. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
 
 ## 5. On a phone call
 

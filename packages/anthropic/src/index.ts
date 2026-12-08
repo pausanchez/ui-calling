@@ -1,6 +1,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
 import type { AgentPart, SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
+import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 export type AnthropicAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
@@ -110,10 +111,15 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  *
  *   messages = anthropicDropOldImages(messages);
  *   await client.messages.create({ model, max_tokens, messages });
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function anthropicDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
+export function anthropicDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4, removed }: DropOldImagesOptions = {}): M[] {
   const isImage = (b: unknown) => (b as { type?: unknown } | null)?.type === "image";
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`anthropicDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const gone = new Set(removed ?? []);
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
   const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
   const newest = messages.findLastIndex(hasImage);
   // Counted back from the end of the newest image message: after a failed request the next turn's content joins that
@@ -123,8 +129,8 @@ export function anthropicDropOldImages<M extends { role: string; content?: unkno
     if (!hasImage(m)) return m;
     const blocks = m.content as unknown[];
     const kept = new Set<number>();
-    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
-    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) };
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j]) && !isGone(blocks, j)) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (!isImage(b) ? b : isGone(blocks, j) ? { type: "text", text: IMAGE_NO_LONGER_AVAILABLE } : kept.has(j) ? b : { type: "text", text: IMAGE_SHOWN_EARLIER })) };
   };
   return messages.map(stub);
 }

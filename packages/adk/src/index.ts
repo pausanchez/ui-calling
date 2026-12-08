@@ -1,5 +1,6 @@
 import { BaseTool, BaseToolset, type Context, type ReadonlyContext, type RunAsyncToolRequest } from "@google/adk";
 import type { AgentPart, SurfaceLink, ToolSpec, UiCalling, Who } from "@ui-calling/core";
+import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 /**
  * Pass as `stateDelta` on a turn a screen event started: `runner.runAsync({ userId, sessionId, newMessage, stateDelta: WOKEN_TURN })`.
@@ -118,9 +119,12 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  * over the model's limits for good. Returns a new array and leaves the session as it is. Set it before each model call:
  *
  *   new LlmAgent({ ..., beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)) });
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
 // `parts?: unknown`: genai types a content's role and parts as optional, so `request.contents` passes as it is.
-export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4 }: { keep?: number } = {}): C[] {
+export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4, removed }: DropOldImagesOptions = {}): C[] {
   // Inline bytes, as adkContent makes them, or a file reference you added yourself: both are billed on every call.
   const isImage = (p: unknown) => {
     const part = p as { inlineData?: { mimeType?: unknown }; fileData?: { mimeType?: unknown } } | null;
@@ -128,6 +132,8 @@ export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(c
     return typeof type === "string" && type.startsWith("image/");
   };
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`adkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const gone = new Set(removed ?? []);
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
   const hasImage = (c: C) => c.role === "user" && Array.isArray(c.parts) && c.parts.some(isImage);
   const newest = contents.findLastIndex(hasImage);
   // Counted back from the end of the newest image content, so `keep` holds even when one content carries several batches.
@@ -136,7 +142,7 @@ export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(c
     if (!hasImage(c)) return c;
     const parts = c.parts as unknown[];
     const kept = new Set<number>();
-    if (i === newest) for (let j = parts.length - 1; j >= 0 && left > 0; j--) if (isImage(parts[j])) kept.add(j), left--;
-    return { ...c, parts: parts.map((p, j) => (isImage(p) && !kept.has(j) ? { text: IMAGE_SHOWN_EARLIER } : p)) };
+    if (i === newest) for (let j = parts.length - 1; j >= 0 && left > 0; j--) if (isImage(parts[j]) && !isGone(parts, j)) kept.add(j), left--;
+    return { ...c, parts: parts.map((p, j) => (!isImage(p) ? p : isGone(parts, j) ? { text: IMAGE_NO_LONGER_AVAILABLE } : kept.has(j) ? p : { text: IMAGE_SHOWN_EARLIER })) };
   });
 }

@@ -195,7 +195,7 @@ A woken turn pushes the events as a user message, with any photos they point at 
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
 convo.messages.push({ role: "user", content: anthropicContent(parts) });
-convo.messages = anthropicDropOldImages(convo.messages);   // only the newest images are resent
+convo.messages = anthropicDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // only the newest images are resent, and none the user removed
 ```
 
 On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
@@ -251,7 +251,7 @@ for (let round = 0; round < 6; round++) {
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
 convo.items.push({ role: "user", content: openaiResponsesContent(parts) });
-convo.items = openaiResponsesDropOldImages(convo.items);   // only the newest images are resent
+convo.items = openaiResponsesDropOldImages(convo.items, { removed: await ui.removedImages(convo.items) });   // only the newest images are resent, and none the user removed
 ```
 
 With Chat Completions it's `openaiChatContent(parts)` and `openaiChatDropOldImages(messages)`; a `tool` message takes only text, so images always go in a user message. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
@@ -286,7 +286,7 @@ const content = bedrockContent(await ui.agentContent(events, { woken: true }));
 const last = convo.messages.at(-1);
 if (last?.role === "user") last.content = [...(last.content ?? []), ...content];
 else convo.messages.push({ role: "user", content });
-convo.messages = bedrockDropOldImages(convo.messages);   // Converse takes at most 20 images a request
+convo.messages = bedrockDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // Converse takes at most 20 images a request
 ```
 
 `woken` is `true` on those and `false` when the user wrote, so `stay_silent` stays listed on every turn and is refused on the user's.
@@ -303,7 +303,7 @@ const agent = new LlmAgent({
   name: "shop", model: "gemini-3.5-flash-lite", instruction: SYSTEM_PROMPT,
   tools: [adkToolset(ui, { onLink: (l, ctx) => links.get(ctx.sessionId)?.push(l) })],
   // ADK sends the session's whole history on every model call: send only the newest photos (the session keeps them all).
-  beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)),
+  beforeModelCallback: async ({ request }) => void (request.contents = adkDropOldImages(request.contents, { removed: await ui.removedImages(request.contents) })),
 });
 // The session ID is your chat's conversation ID, so its first message creates it.
 const runner = new Runner({ appName: "shop", agent, sessionService: new InMemorySessionService(), autoCreateSession: true });
@@ -619,6 +619,7 @@ defineSurface({
 
   "Wiring the agent" shows each one in its loop.
 - **What the model can't see becomes a note.** At most `maxImages` images per call (default 4, the newest). A PDF, a HEIC, a file over 3.75 MB, one removed since, one the store can't read, and the files past `maxImages` get a note on their event's line instead: the agent can't see it, so it asks the user what it shows or says a person will review it. PDFs are stored and served to the screen like photos; only the model doesn't get them. For a text-only model pass `{ images: false }`: every file becomes that note and no file is loaded.
+- **A photo removed later stops being sent.** An image already in your history stays there; pass `{ removed: await ui.removedImages(history) }` to your adapter's `…DropOldImages` before every request, and an image whose file is gone (the user tapped ✕, or it was deleted) becomes a note that it's no longer available, even in the newest turn.
 - **Storage.** `sqliteStore()` keeps files in its database, fine for photos on one machine; `postgresStore()` keeps them in Postgres, for several machines. For object storage, see "Persistence".
 
 ### Screens the agent changes while they're open
