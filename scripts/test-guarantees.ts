@@ -644,6 +644,135 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
   });
 }
 
+/** A screen that takes one photo, on a store whose `putFile` can be made to fail or hang. */
+const photoSlot = defineSurface({
+  name: "photo_slot",
+  description: "Takes one photo.",
+  input: z.object({}),
+  data: z.object({}),
+  events: { done: event(z.object({}), { describe: () => "Done" }) },
+  files: { photo: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 1 } },
+});
+// The smallest real PNG header: uploads are checked against their bytes, not their declared type.
+const pngBytes = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+
+function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
+  const behave = { fail: false, hang: undefined as Promise<void> | undefined, puts: 0 };
+  const store = new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === "putFile") {
+        return async (...args: Parameters<NonNullable<UiStore["putFile"]>>) => {
+          behave.puts++;
+          if (behave.hang) await behave.hang;
+          if (behave.fail) throw new Error("connection reset");
+          return target.putFile!(...args);
+        };
+      }
+      const v = Reflect.get(target, prop, receiver);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, { resolve: async () => ({}), summarize: () => "A photo." })], ...more });
+  const handler = uiCallingHandler(ui);
+  // Through the fetch handler, or through the Node handler on a real socket when `origin` is set.
+  const upload = async (t: string, key?: string, origin?: string) => {
+    const body = new FormData();
+    body.append("file", new Blob([pngBytes()], { type: "image/png" }), "photo.png");
+    if (key !== undefined) body.append("key", key);
+    const url = `${origin ?? "https://ui.example.com"}/api/ui/sessions/${t}/files/photo`;
+    const res = origin ? await fetch(url, { method: "POST", body }) : await handler(new Request(url, { method: "POST", body }));
+    return { status: res.status, json: (await res.json()) as any };
+  };
+  const open = async () => {
+    const run = await ui.runTool("show_photo_slot", { locale: "en" }, who);
+    assert.ok(run.ok && !run.silent);
+    return run.link.url.split("/s/")[1];
+  };
+  const stored = async () => (await inner.listFiles!((await inner.listSessions!({}))[0].id)).length;
+  return { ui, upload, open, behave, stored };
+}
+
+async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
+  await check(`${name}: a retried upload (same key) is stored once and gets the same file, even in a full slot`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const first = await s.upload(t, "up-key-0001");
+    assert.equal(first.status, 200);
+    // The response was lost and the screen sends it again: the slot holds one file, and it's this one.
+    const again = await s.upload(t, "up-key-0001");
+    assert.equal(again.status, 200, again.json.reason);
+    assert.equal(again.json.file.id, first.json.file.id);
+    assert.equal(s.behave.puts, 1);
+    assert.equal(await s.stored(), 1);
+    // A new key is a new file: the slot is full.
+    const other = await s.upload(t, "up-key-0002");
+    assert.equal(other.json.reason, "too_many_files");
+    assert.equal((await s.upload(t)).json.reason, "too_many_files", "without a key, as before");
+  });
+
+  await check(`${name}: a retry while the first upload is still being stored gets 409 in_progress, then the file`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    let finish!: () => void;
+    s.behave.hang = new Promise((r) => (finish = r));
+    const slow = s.upload(t, "up-slow-001");
+    await sleep(20);
+    const meanwhile = await s.upload(t, "up-slow-001");
+    assert.equal(meanwhile.status, 409);
+    assert.equal(meanwhile.json.error, "in_progress");
+    assert.equal(meanwhile.json.retryable, true);
+    finish();
+    const first = await slow;
+    assert.equal(first.status, 200);
+    assert.equal((await s.upload(t, "up-slow-001")).json.file.id, first.json.file.id);
+    assert.equal(await s.stored(), 1);
+  });
+
+  await check(`${name}: a failing putFile frees the key, so the retry stores the file`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    s.behave.fail = true;
+    const log = console.error;
+    console.error = () => {}; // the server logs the failure: expected here
+    const failed = await s.upload(t, "up-fail-001").finally(() => (console.error = log));
+    assert.equal(failed.status, 500);
+    assert.equal(failed.json.error, "internal", "the screen retries internal errors");
+    s.behave.fail = false;
+    const retried = await s.upload(t, "up-fail-001");
+    assert.equal(retried.status, 200, retried.json.reason);
+    assert.equal(await s.stored(), 1);
+  });
+
+  await check(`${name}: a key is per link, and a bad key is refused before anything is stored`, async () => {
+    const s = bootUploads(await fresh());
+    const a = await s.open();
+    const b = await s.open();
+    const fromA = await s.upload(a, "up-same-001");
+    const fromB = await s.upload(b, "up-same-001");
+    assert.equal(fromB.status, 200);
+    assert.notEqual(fromB.json.file.id, fromA.json.file.id);
+    assert.equal((await s.upload(a, "short")).json.error, "invalid_payload");
+    assert.equal(s.behave.puts, 2);
+  });
+
+  await check(`${name}: the Node handler takes the key too`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const server = createServer(uiCallingNodeHandler(s.ui));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const first = await s.upload(t, "up-node-001", origin);
+      const again = await s.upload(t, "up-node-001", origin);
+      assert.equal(again.status, 200, again.json.reason);
+      assert.equal(again.json.file.id, first.json.file.id);
+      assert.equal(await s.stored(), 1);
+    } finally {
+      server.close();
+    }
+  });
+}
+
 const dir = mkdtempSync(join(tmpdir(), "ui-calling-guarantees-"));
 let n = 0;
 const pgs: PGlite[] = [];
@@ -665,6 +794,7 @@ const stores: [string, Fresh][] = [
 ];
 for (const [name, fresh] of stores) {
   await scenarios(name, async () => (await fresh()).store);
+  await uploadScenarios(name, async () => (await fresh()).store);
   await liveScenarios(name, fresh);
 }
 await liveRoute();
