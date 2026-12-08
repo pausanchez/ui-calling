@@ -1,0 +1,7 @@
+{
+  // The code the CLI copies into projects, checked by scripts/typecheck-strict.mjs with the options `tsc --init`
+  // turns on (exactOptionalPropertyTypes, noUncheckedIndexedAccess). Not for `tsc -p`: that would check the packages'
+  // own sources with them too, which projects never do (they get the .d.ts).
+  "extends": "./tsconfig.json",
+  "include": ["packages/cli/registry", "packages/cli/templates/surface", "packages/cli/templates/steps", "packages/cli/templates/init/store.postgres.ts"]
+}

@@ -13,9 +13,9 @@ export function ActionBar({
   primary,
   problem,
 }: {
-  back?: { label: string; onClick: () => void };
+  back?: { label: string; onClick: () => void } | undefined;
   primary: { label: string; onClick: () => void; disabled?: boolean; busy?: boolean };
-  problem?: { message: string; retry?: { label: string; onClick: () => void } } | null;
+  problem?: { message: string; retry?: { label: string; onClick: () => void } | undefined } | null | undefined;
 }) {
   const btn =
     "inline-flex h-11 items-center justify-center rounded-md px-4 text-sm font-medium transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";

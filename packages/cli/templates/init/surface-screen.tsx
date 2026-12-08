@@ -26,7 +26,8 @@ export function SurfaceLoading() {
  * Renders whichever surface the link's token points to. Mount it on your `/s/:token` route.
  * `returnUrl` is where "Back to chat" goes, e.g. `https://wa.me/<your number>` or your web chat.
  */
-export function SurfaceScreen({ token, returnUrl }: { token: string; returnUrl?: string }) {
+// `| undefined`: pages pass an optional env var on, also under `exactOptionalPropertyTypes` (tsc --init sets it).
+export function SurfaceScreen({ token, returnUrl }: { token: string; returnUrl?: string | undefined }) {
   // The token is in this page's address: keep it out of the Referer sent to anything the screen links to or loads.
   useEffect(() => {
     if (document.querySelector('meta[name="referrer"]')) return;

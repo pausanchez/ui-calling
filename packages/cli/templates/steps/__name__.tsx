@@ -111,7 +111,7 @@ function Steps({ data, t }: { data: Data; t: __Component__Messages }) {
   const [details, setDetails] = useState(data.draft.details);
   const [choice, setChoice] = useState(data.draft.choice);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<null | { message: string; retry?: { label: string; onClick: () => void } }>(null);
+  const [problem, setProblem] = useState<null | { message: string; retry?: { label: string; onClick: () => void } | undefined }>(null);
 
   // TODO: leave out steps that don't apply to this user, e.g. __const__Steps.filter((s) => s !== "choice" || needsChoice).
   const path: Step[] = [...__const__Steps];
@@ -122,7 +122,7 @@ function Steps({ data, t }: { data: Data; t: __Component__Messages }) {
   const firstMissing = path.findIndex((s) => !valid[s]);
   const reached = firstMissing === -1 ? saved : Math.min(saved, firstMissing);
   // Resumes there; Back and the phone's back button go to the step before.
-  const nav = useSurfaceSteps(path, { initial: path[reached] });
+  const nav = useSurfaceSteps(path, { initial: path[reached]! }); // reached is an index into path
 
   function go(to: Step) {
     setProblem(null);

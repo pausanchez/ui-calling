@@ -31,7 +31,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 ```bash
 npm install
 npm test                   # typecheck + generator test + in-process demo smoke test (no ports, no API key)
-npm run typecheck          # the whole monorepo, including registry blocks and templates
+npm run typecheck          # the whole monorepo, including registry blocks and templates (also with tsc --init's strict options)
 npm run test:e2e           # Playwright on WebKit (iPhone) and Chromium drives the demo's screens ("Verifying changes")
 npm run dev                # demo at http://localhost:5173 (API on 8787); reads ANTHROPIC_API_KEY from .env
 npm run dev:whatsapp       # the same, reachable from a real WhatsApp number: tunnel + Meta webhook (docs/getting-started.md, "On your own WhatsApp")

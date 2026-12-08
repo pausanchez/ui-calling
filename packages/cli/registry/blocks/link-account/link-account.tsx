@@ -103,7 +103,7 @@ export function LinkAccount({
 }) {
   const { status, data, errorCode, locale, emit, complete, returnUrl } = useSurface(linkAccount);
   // Your strings only for the language they're written in: no English label on a Spanish screen.
-  const own = locales?.[locale] ?? locales?.[locale.split("-")[0]];
+  const own = locales?.[locale] ?? locales?.[locale.split("-")[0] ?? locale];
   const byKind = kind === "email" ? undefined : pickLocalized(IDENTIFIER_TEXT, locale)?.[kind];
   const t: LinkAccountMessages = { ...pickLocalized(LINK_ACCOUNT_MESSAGES, locale)!, ...byKind, ...own, ...messages };
   const [identifier, setIdentifier] = useState("");
