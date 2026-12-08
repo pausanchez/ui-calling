@@ -726,7 +726,8 @@ export function useSurfaceSteps<S extends string>(steps: readonly S[], options: 
   });
   const found = steps.indexOf(pos.step);
   const index = found === -1 ? Math.min(pos.index, steps.length - 1) : found;
-  // Typed S, also when this source is checked with `noUncheckedIndexedAccess`: index is clamped into the path.
+  // Typed S, as the built .d.ts says, also when this source is checked with `noUncheckedIndexedAccess`. An empty path
+  // makes it undefined: UIC-48.
   const step = steps[index] as S;
 
   const path = useRef(steps);

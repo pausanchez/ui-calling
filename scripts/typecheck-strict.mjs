@@ -15,6 +15,7 @@ const program = ts.createProgram({ rootNames: config.fileNames, options: config.
 const own = new Set(config.fileNames.map((f) => resolve(f)));
 const diagnostics = [
   ...program.getOptionsDiagnostics(),
+  ...program.getGlobalDiagnostics(),
   ...program.getSourceFiles().filter((f) => own.has(resolve(f.fileName))).flatMap((f) => [...program.getSyntacticDiagnostics(f), ...program.getSemanticDiagnostics(f)]),
 ];
 if (diagnostics.length) fail(diagnostics);

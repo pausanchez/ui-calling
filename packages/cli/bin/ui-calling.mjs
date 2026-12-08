@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -97,6 +97,16 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
+/** The file an `extends` entry names: a path, or a package found like tsc finds it, in node_modules up the folders. */
+function extendsTarget(fromFile, base) {
+  const file = (from) => [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+  if (base.startsWith(".") || isAbsolute(base)) return file(resolve(dirname(fromFile), base));
+  for (let dir = dirname(fromFile); ; dir = dirname(dir)) {
+    const found = file(join(dir, "node_modules", base));
+    if (found || dir === dirname(dir)) return found;
+  }
+}
+
 /** tsconfig.json with the files it `extends` (relative or from node_modules) after it: the first match of a key wins. */
 function tsconfigText(file, seen = new Set()) {
   if (!existsSync(file) || seen.has(file)) return "";
@@ -109,8 +119,7 @@ function tsconfigText(file, seen = new Set()) {
   const value = t.match(/"extends"\s*:\s*("[^"]+"|\[[^\]]*\])/)?.[1];
   const bases = value ? [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1]).reverse() : [];
   const parents = bases.map((base) => {
-    const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
-    const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+    const parent = extendsTarget(file, base);
     return parent ? tsconfigText(parent, seen) : "";
   });
   return [t, ...parents].join("\n");
@@ -572,11 +581,17 @@ function init() {
   if (importStyle === "ts" && !tsconfig) {
     todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true and "allowImportingTsExtensions": true.`);
   }
+  // A tsconfig resolving like Node reads .ts files as CommonJS unless package.json says "type": "module" (`npm init`
+  // writes "commonjs"): tsc then refuses every import the generated files write (TS1295, TS1287). Changing "type" can
+  // break the project's own .js files, so it's the user's call.
+  if (importStyle && (tsconfig || workspaceTsconfig()) && pkg.type !== "module") {
+    todo.unshift(`Set "type": "module" in package.json${pkg.type ? ` (it says "${pkg.type}")` : ""}: your tsconfig.json resolves like Node, which reads the generated .ts files as CommonJS without it, and tsc refuses their imports (TS1295). Any .js file of yours that uses require() then needs renaming to .cjs.`);
+  }
   if (importStyle === "js") todo.push(JS_IMPORTS_HINT);
   // `tsc --init` writes `"types": []`: the server code's `process` then fails to typecheck (TS2591).
-  const types = tsconfig.match(/"types"\s*:\s*\[([^\]]*)\]/)?.[1];
+  const types = tsconfig.match(/"types"\s*:\s*\[([^\]]*)\]/)?.[1]?.replace(/\s+/g, " ").trim();
   if (types !== undefined && !/"node"/.test(types)) {
-    todo.push(`tsconfig.json sets "types": [${types.trim()}] without "node": add "node" to it, or the server code's process.env won't typecheck.`);
+    todo.push(`tsconfig.json sets "types": [${types}] without "node": add "node" to it, or the server code's process.env won't typecheck.`);
   }
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
@@ -640,13 +655,13 @@ function init() {
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
   const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : [];
   const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg", "@types/pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
-  // A TypeScript project typechecks the server code, which reads process.env: it needs Node's types.
-  if (tsconfig && !deps["@types/node"]) wanted.push("@types/node");
   const missing = wanted.filter((d) => !deps[d]).map((d) => (d === "hono" ? HONO : d));
   const steps = [];
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
   }
+  // A TypeScript project typechecks the server code, which reads process.env: it needs Node's types, for development only.
+  if (tsconfig && !deps["@types/node"]) steps.push(`${pm} -D @types/node`);
   // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
   // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
   const honoInstalled = deps.hono && (existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono);

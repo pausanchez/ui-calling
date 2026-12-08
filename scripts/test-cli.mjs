@@ -375,8 +375,29 @@ try {
   });
   const initTsOut = run(initTs, "init", "--framework", "other");
   assert.match(initTsOut, /"types": \[\] without "node"/);
-  assert.match(initTsOut, /npm install [^\n]*@types\/node/);
-  console.log("generated  extends-shared-base (both orders, as tsc --showConfig), extends-missing-package, init-tsc-init");
+  assert.match(initTsOut, /npm install -D @types\/node/, "a dev dependency, on its own install line");
+  assert.doesNotMatch(initTsOut, /"type": "module" in package\.json/);
+  // `npm init -y` writes "type": "commonjs" (and no "type" reads the same): under a Node-resolving tsconfig, tsc reads
+  // the generated files as CommonJS and refuses their imports. init says to set "type": "module", first.
+  for (const [name, pkg] of [["init-tsc-init-commonjs", { type: "commonjs" }], ["init-tsc-init-no-type", {}]]) {
+    const dir = project(name, pkg, [], { "tsconfig.json": '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [\n      "node"\n    ]\n  }\n}\n' });
+    const out = run(dir, "init", "--framework", "other");
+    assert.match(out, /\d\. Set "type": "module" in package\.json[^]*\d\. Imports end in \.js/, `${name}: says so, before the import notes`);
+    if (pkg.type) assert.match(out, /\(it says "commonjs"\)/);
+    assert.doesNotMatch(out, /without "node"/);
+    assert.equal(JSON.parse(read(name, "package.json")).type, pkg.type, "package.json is the user's to change");
+  }
+  // A bundler tsconfig doesn't care about "type".
+  assert.doesNotMatch(run(project("init-bundler-commonjs", { type: "commonjs" }, [], { "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types: ["a", "b"] } }) }), "init", "--framework", "other"), /"type": "module"/);
+  // An `extends` package hoisted to the workspace root, as npm installs it: found up the folders, as tsc finds it.
+  project("hoisted", { workspaces: ["apps/*"] }, ["node_modules/@tsconfig/node16"], {
+    "node_modules/@tsconfig/node16/tsconfig.json": JSON.stringify({ compilerOptions: { module: "node16", moduleResolution: "node16" } }),
+  });
+  const hoisted = project("hoisted/apps/api", { type: "module" }, [], { "tsconfig.json": JSON.stringify({ extends: "@tsconfig/node16/tsconfig.json", files: [] }) });
+  assert.equal(JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: hoisted }).toString()).compilerOptions.moduleResolution, "node16");
+  run(hoisted, "init", "--framework", "other");
+  assert.match(read("hoisted/apps/api", "server/ui.ts"), /from "\.\/store\.js";/);
+  console.log("generated  extends-shared-base (both orders, as tsc --showConfig), extends-missing-package, hoisted extends, init-tsc-init (module, commonjs, no type), init-bundler-commonjs");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
