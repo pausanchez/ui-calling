@@ -327,9 +327,30 @@ export type ConversationRelayBaseOptions = {
   onOpener?: (info: OpenerInfo) => void;
 };
 
-export type SayOptions = {
-  preempt?: boolean;
-  cutIn?: boolean;
+export type SayOptions = SayBaseOptions &
+  (
+    | { preempt?: boolean; cutIn?: boolean; dropIfBusy?: false }
+    | {
+        preempt?: false;
+        cutIn?: false;
+        /**
+         * For a line that only fits in a pause ("I see you have it open"): said only into silence, or never. If, when
+         * it would go out, the agent is speaking (our reply, still playing, queued at Twilio or being written, or
+         * audio we can't follow), the caller is speaking or their answer is due (they just spoke), or the last thing
+         * we said was a question they haven't answered yet, it's dropped instead of queued behind them, where it would
+         * land in the caller's time to answer. Otherwise it goes once both sides have been quiet for `quietMs`
+         * (default 1500, not the relay's `quietMs`), and is dropped if either starts in the meantime, or if the caller
+         * starts speaking after it was sent and before its audio started (Twilio drops it then). Implies `dropIfCut`.
+         * Dropped, it's as `dropIfCut`: `onInterrupt("")` (take it out of your history), `onPlay(undefined)`, and the
+         * `say()` resolves `false`. Trade-off: after a question nobody answers, the line is never said; after
+         * anything else, a caller who takes longer than `quietMs` to start speaking hears it first. Not with
+         * `preempt` or `cutIn`.
+         */
+        dropIfBusy: true | { quietMs?: number };
+      }
+  );
+
+export type SayBaseOptions = {
   /** Called once: with the time its audio started, or `undefined` if Twilio didn't say within `audioTimeoutMs`. */
   onPlay?: (at: number | undefined) => void;
   /**
@@ -345,16 +366,6 @@ export type SayOptions = {
    * `onPlay(undefined)`, and the `say()` resolves `false` if it hadn't resolved yet.
    */
   dropIfCut?: boolean;
-  /**
-   * For a line that only fits in a pause ("I see you have it open"): said only into silence, or never. If, when it
-   * would go out, the agent is speaking (our reply, still playing, queued at Twilio or being written, or audio we
-   * can't follow), the caller is speaking or their answer is due (they just spoke), it's dropped instead of queued
-   * behind them, where it would land in the caller's time to answer. Otherwise it goes once both sides have been
-   * quiet for `quietMs` (default 1500: a moment to answer a question the agent just asked), and is dropped if either
-   * starts in the meantime. Implies `dropIfCut`. Dropped, it's as `dropIfCut`: `onInterrupt("")` (take it out of your history),
-   * `onPlay(undefined)`, and the `say()` resolves `false`. Not with `preempt` or `cutIn`.
-   */
-  dropIfBusy?: boolean | { quietMs?: number };
 };
 
 export type ConversationRelay = {
@@ -505,6 +516,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   let segmentsSeen = false;
   /** When the last `tokensPlayed` arrived: about when the segment it reports ended. */
   let lastSegmentAt = 0;
+  /**
+   * The last sentence we sent ended in a question and the caller hasn't spoken since: the silence after it is theirs
+   * to answer, however long they take (`dropIfBusy`).
+   */
+  let asked = false;
   /** The oldest message with audio still to play (Twilio plays it next), and since when it is. */
   let front: Msg | undefined;
   let frontSince = 0;
@@ -535,6 +551,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     l.msg.ends.push(l.msg.text.trimEnd().length);
     l.msg.sentAts.push(Date.now());
     out({ type: "text", token, last: false, interruptible: true, preemptible: false });
+    asked = /\?["»)']*$/.test(sentence.trimEnd());
     atFront();
   }
 
@@ -560,8 +577,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     onPlay?.(at);
   }
   /** A `dropIfCut` line the caller cut into before it played: never said, and never again. */
-  function drop(l: Line) {
-    if (lines.includes(l)) l.done?.(false);
+  function drop(l: Line, queued = lines.includes(l)) {
+    if (queued) l.done?.(false);
     l.onInterrupt?.("");
     notify(l);
   }
@@ -643,10 +660,13 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   /** `dropIfBusy` lines not sent yet, when someone is speaking or about to: their pause is gone, so they never go. */
   function dropBusy() {
     const busy = lines.filter(
-      (l, i) => l.quietMs !== undefined && !l.msg && (i > 0 || callerSpeaking || agentSpeaking || Date.now() < answerDue || unplayed() > 0),
+      (l, i) =>
+        l.quietMs !== undefined && !l.msg && (i > 0 || asked || callerSpeaking || agentSpeaking || Date.now() < answerDue || unplayed() > 0),
     );
-    for (const l of busy) drop(l);
-    if (busy.length) lines = lines.filter((l) => !busy.includes(l));
+    if (!busy.length) return;
+    // Out of the queue first: an `onInterrupt` that calls `say()` pumps again, and must not find them.
+    lines = lines.filter((l) => !busy.includes(l));
+    for (const l of busy) drop(l, true);
   }
 
   /** Sends what can go now, in order; sets a timer when only time will tell. */
@@ -826,7 +846,18 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
             callerSpeaking = on;
             answerDue = on ? Infinity : Date.now() + (promptPending ? 10_000 : answerWaitMs);
             if (!on) quiet();
-            else dropBusy();
+            else {
+              asked = false;
+              // Twilio drops text it hasn't started saying when the caller speaks, with no `interrupt` if nothing of
+              // ours was playing: a `dropIfBusy` line sent at the end of its pause is gone, not heard.
+              const unheard = msgs.filter((m) => m.line.quietMs !== undefined && !m.started);
+              if (unheard.length) {
+                msgs = msgs.filter((m) => !unheard.includes(m));
+                front = undefined;
+                for (const m of unheard) clearTimeout(m.timer), drop(m.line, false);
+              }
+              dropBusy();
+            }
           } else if (msg.name === "agentSpeaking") {
             agentSpeaking = on;
             if (on) {
@@ -942,7 +973,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           onInterrupt: sayOpts.onInterrupt,
           // Cut before it played, its pause is gone too.
           dropIfCut: sayOpts.dropIfCut || !!sayOpts.dropIfBusy,
-          quietMs: sayOpts.dropIfBusy ? ((typeof sayOpts.dropIfBusy === "object" ? sayOpts.dropIfBusy.quietMs : undefined) ?? 1500) : undefined,
+          quietMs: sayOpts.dropIfBusy ? ((typeof sayOpts.dropIfBusy === "object" ? sayOpts.dropIfBusy.quietMs : undefined) ?? BUSY_QUIET_MS) : undefined,
         };
         if (sayOpts.cutIn) {
           const i = lines.findIndex((l) => !l.msg);
@@ -981,6 +1012,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 }
 
 const WORD = /[\p{L}\p{N}]/u;
+/**
+ * `dropIfBusy`'s default pause: a moment for the caller to answer something that wasn't a question. Not the relay's
+ * `quietMs`, which is only how long a `say()` waits to avoid talking over unknown audio.
+ */
+const BUSY_QUIET_MS = 1500;
 
 /** Letters and digits of `s`, lowercased one at a time, with the index in `s` where each one is. */
 function lettersOf(s: string) {
@@ -1134,10 +1170,11 @@ export type SpeakScreenEventsOptions = {
   wakeOnOpen?: boolean;
   /**
    * The line on the link opening alone (`wakeOnOpen`) is said only into silence (`SayOptions.dropIfBusy`): if the
-   * agent is still speaking when it's ready, or the caller is speaking or answering, it's dropped instead of queued
-   * behind the reply, where it would land in the caller's time to answer the agent's question. Otherwise it goes
-   * once both sides have been quiet for `quietMs` (default 1500). Dropped, your `onInterrupt` gets `""` (take it out
-   * of your history) and no `onSpoken` comes. Default `true`; `false` queues it behind the reply, as before.
+   * agent is still speaking when it's ready, the caller is speaking or answering, or the agent's last sentence was a
+   * question they haven't answered, it's dropped instead of queued behind the reply, where it would land in the
+   * caller's time to answer. Otherwise it goes once both sides have been quiet for `quietMs` (default 1500). Dropped,
+   * your `onInterrupt` gets `""` (take it out of your history) and no `onSpoken` comes. Default `true` (since UIC-50;
+   * before, the line queued behind the reply); `false` queues it behind the reply.
    */
   dropOpenLineIfBusy?: boolean | { quietMs?: number };
   /** For the times in `prompt`. Default `ui.timeZone`. */
@@ -1282,9 +1319,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     const ifBusy = greeting && (opts.dropOpenLineIfBusy ?? true);
     let dropped = false;
     const sent = await relay.say(ran.text, {
-      preempt: !openOnly && (opts.preempt ?? true),
+      ...(ifBusy ? { dropIfBusy: ifBusy } : { preempt: !openOnly && (opts.preempt ?? true) }),
       dropIfCut: greeting,
-      ...(ifBusy && { dropIfBusy: ifBusy }),
       onPlay: (at) => heard(at),
       onInterrupt: (h) => {
         if (greeting && !h) dropped = true;

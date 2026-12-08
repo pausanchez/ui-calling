@@ -1891,7 +1891,7 @@ await check("say dropIfCut: a line still waiting for its moment is dropped too; 
 });
 
 await check("say dropIfBusy: dropped behind a reply still playing, over the caller, or before their answer; said into silence", async () => {
-  const outcome = (c: ReturnType<typeof fakeCall>, opts: SayOptions = {}) => {
+  const outcome = (c: ReturnType<typeof fakeCall>, opts: { dropIfBusy?: true | { quietMs?: number } } = {}) => {
     const cut: string[] = [];
     let played: number | undefined = -1;
     const p = c.relay.say("Ya veo que lo tienes abierto.", { dropIfBusy: true, onInterrupt: (h) => cut.push(h), onPlay: (at) => (played = at), ...opts });
@@ -1968,7 +1968,79 @@ await check("say dropIfBusy: dropped behind a reply still playing, over the call
   await tick(20);
   assert.deepEqual(f.tokens(), ["Ya veo que lo tienes abierto.", "|"], "not sent again");
 
+  // A type error, and a TypeError for JavaScript.
+  // @ts-expect-error not with preempt
   assert.throws(() => d.relay.say("x", { dropIfBusy: true, preempt: true }), TypeError);
+});
+
+await check("say dropIfBusy: after a question the caller hasn't answered, dropped however long the silence; after a statement, said", async () => {
+  const quietly = { dropIfBusy: { quietMs: 20 } } as const;
+  // The agent asked, its audio ended, and the caller is reading the screen: the silence is theirs to answer.
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Te he enviado un enlace por SMS. ¿Qué factura es? ");
+  r.end();
+  c.playAll();
+  await tick(60);
+  const cut: string[] = [];
+  assert.equal(await c.relay.say("Ya veo que lo tienes abierto.", { ...quietly, onInterrupt: (h) => cut.push(h) }), false);
+  assert.deepEqual(cut, [""]);
+  // Once the caller has spoken, a line may go again.
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick(5);
+  const after = c.relay.say("Ya veo la factura.", quietly);
+  await tick(40);
+  assert.equal(await after, true);
+  assert.equal(c.tokens().at(-2), "Ya veo la factura.");
+
+  // A statement: said once the pause is over.
+  const s2 = fakeCall();
+  const r2 = s2.relay.reply();
+  r2.write("Te he enviado un enlace por SMS. ");
+  r2.end();
+  s2.playAll();
+  const p = s2.relay.say("Ya veo que lo tienes abierto.", quietly);
+  await tick(40);
+  assert.equal(await p, true);
+  assert.equal(s2.tokens().at(-2), "Ya veo que lo tienes abierto.");
+});
+
+await check("say dropIfBusy: the caller starts speaking after it was sent, before its audio: dropped, not left in the history", async () => {
+  const c = fakeCall();
+  const cut: string[] = [];
+  let played: number | undefined = -1;
+  const p = c.relay.say("Ya veo que lo tienes abierto.", { dropIfBusy: { quietMs: 0 }, onInterrupt: (h) => cut.push(h), onPlay: (at) => (played = at) });
+  assert.equal(await p, true, "sent at the end of its pause");
+  // Twilio drops it silently: no `interrupt`, since nothing of ours was playing.
+  c.speaking("client", true);
+  assert.deepEqual(cut, [""]);
+  assert.equal(played, undefined);
+  c.speaking("client", false);
+  await tick(20);
+  assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"], "not sent again");
+  // A line whose audio had started isn't touched: the caller's interrupt says what they heard.
+  const d = fakeCall();
+  const heard: string[] = [];
+  await d.relay.say("Ya veo que lo tienes abierto.", { dropIfBusy: { quietMs: 0 }, onInterrupt: (h) => heard.push(h) });
+  d.next(1);
+  d.speaking("client", true);
+  assert.deepEqual(heard, []);
+});
+
+await check("say dropIfBusy: an onInterrupt that says something else is called once", async () => {
+  const c = fakeCall();
+  c.speaking("client", true);
+  const cut: string[] = [];
+  const p = c.relay.say("Ya veo que lo tienes abierto.", {
+    dropIfBusy: true,
+    onInterrupt: (h) => {
+      cut.push(h);
+      void c.relay.say("Otra cosa.");
+    },
+  });
+  assert.equal(await p, false);
+  assert.deepEqual(cut, [""]);
 });
 
 await check("speakScreenEvents wakeOnOpen: by default the open's line is dropped while the agent asks a question, said into silence (UIC-50)", async () => {
@@ -2024,6 +2096,21 @@ await check("speakScreenEvents wakeOnOpen: by default the open's line is dropped
     await tick(5);
     assert.equal(spoken.length, 1);
     assert.deepEqual(cut, []);
+    stop();
+  }  // Sent at the end of its pause, then the caller starts speaking before its audio: never heard, no onSpoken.
+  {
+    const { ui, token, c, turns, start } = await openCall("CA3h");
+    const cut: string[] = [];
+    const spoken: SpokenComment[] = [];
+    const stop = start({ dropOpenLineIfBusy: { quietMs: 0 }, onInterrupt: (h) => cut.push(h), onSpoken: (s) => spoken.push(s) });
+    await ui.emit(token, "opened");
+    await tick(20);
+    assert.equal(turns.length, 1);
+    assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
+    c.speaking("client", true);
+    await tick(20);
+    assert.deepEqual(cut, [""]);
+    assert.deepEqual(spoken, []);
     stop();
   }
 });
