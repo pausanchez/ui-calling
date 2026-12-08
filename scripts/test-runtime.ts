@@ -757,6 +757,29 @@ await check("files: a draft's photo listed by a step is sent once a later link s
   await ui.deleteFile(a, r.id);
 });
 
+await check("files: a link marked completed whose completed event was never recorded protects every photo listed before (UIC-38)", async () => {
+  class LosesCompleted extends MemoryStore {
+    override async appendEvent(e: Parameters<MemoryStore["appendEvent"]>[0]) {
+      if (e.type === "completed") throw new Error("disk on fire");
+      return super.appendEvent(e);
+    }
+  }
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store: new LosesCompleted(),
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-lost", subject: "user-lost" })).url);
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) });
+  const b = await link();
+  await ui.emit(b, "opened").catch(() => {}); // B's last event, older than A's listing below
+  await new Promise((r) => setTimeout(r, 5));
+  await ui.emit(a, "photos_added", { photos: [p.id] });
+  await ui.emit(b, "completed").catch(() => {}); // the status is set, then recording the event fails
+  await assert.rejects(ui.deleteFile(a, p.id), (err: { code: string }) => err.code === "not_found");
+});
+
 await check("files: a store without listSessions keeps each link to its own uploads, so no link deletes another's sent photo (UIC-38)", async () => {
   const store = new MemoryStore();
   (store as { listSessions?: unknown }).listSessions = undefined;

@@ -651,13 +651,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     const links = (await store.listSessions({ subject: deleting.subject })).filter((s) => s.subject === deleting.subject && s.surface === deleting.surface);
     const events = new Map<string, UiEvent[]>();
     for (const s of links) events.set(s.id, await store.listEvents({ sessionId: s.id }));
-    // When the last of the user's links of this surface completed (its `completed` event; failing that, its last one).
+    // When the last of the user's links of this surface completed: its `completed` event. A completed link without one
+    // (the status was set, then recording the event failed) could have completed any time: every listing counts.
     let submitted: string | undefined;
     for (const s of links) {
       if (s.status !== "completed") continue;
-      const own = events.get(s.id) ?? [];
-      const at = (own.findLast((e) => e.type === "completed" && e.kind === "lifecycle") ?? own.at(-1))?.at;
-      if (at && (!submitted || at > submitted)) submitted = at;
+      const at = (events.get(s.id) ?? []).findLast((e) => e.type === "completed" && e.kind === "lifecycle")?.at ?? "\uffff";
+      if (!submitted || at > submitted) submitted = at;
     }
     if (!submitted) return false;
     for (const own of events.values()) {
@@ -1525,7 +1525,8 @@ export function createUiCalling(opts: UiCallingOptions) {
       const session = await verifiedSession(token);
       const { file } = await sessionFile(session, id);
       // Accepted race: a link completing between this check and the delete. Only the same user, with two links of
-      // the same screen open at once, could hit it, and only for a photo they're taking back on the other one.
+      // the same screen open at once, could hit it, and only for a photo they're taking back on the other one. Clock
+      // skew between instances is the same family: event times from different clocks only order roughly.
       if (await sentFile(file, session)) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
       await store.deleteFile!(file.id);
     },
