@@ -12,7 +12,7 @@ Print one with `npx ui-calling guide <recipe>`. They build on:
 | [`show-and-act`](show-and-act.md) | Seeing beats reading (an order, a booking), and the user may change something from there |
 | [`pick-from-options`](pick-from-options.md) | The user picks one of a few things that can run out: shifts, slots, seats |
 | [`multistep-form`](multistep-form.md) | The user gives several answers in order and may stop and come back |
-| [`file-upload`](file-upload.md) | The user has to send a photo or a document |
+| [`file-upload`](file-upload.md) | The user has to send a photo or a document, and the agent should see it (in a chat or on a call) |
 | [`prefill`](prefill.md) | The user already said in the chat what the screen asks for |
 | [`link-account`](link-account.md) | You must know which customer this WhatsApp user is before showing anything personal |
 | [`verify-before-showing`](verify-before-showing.md) | The screen shows what only that person should see (a payslip, a contract), and phones get shared |

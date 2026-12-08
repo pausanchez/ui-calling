@@ -114,11 +114,36 @@ function tsconfigText(file, seen = new Set()) {
   return [t, ...parents].join("\n");
 }
 const tsconfig = tsconfigText(join(root, "tsconfig.json"));
-const tsOption = (key) => tsconfig.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|true|false)`, "i"))?.[1].replace(/"/g, "").toLowerCase();
+const optionIn = (text, key) => text.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|true|false)`, "i"))?.[1].replace(/"/g, "").toLowerCase();
+const tsOption = (key) => optionIn(tsconfig, key);
+
+/**
+ * The tsconfig.json of the workspace this project belongs to, when it has none of its own: a monorepo's apps are often
+ * typechecked by the root's (this repo's apps/demo is). The nearest package.json above decides; its `workspaces` must
+ * list this folder (exactly, or as `dir/*`). "" otherwise.
+ */
+function workspaceTsconfig() {
+  for (let dir = dirname(root); dir !== dirname(dir); dir = dirname(dir)) {
+    if (!existsSync(join(dir, "package.json"))) continue;
+    let ws;
+    try {
+      ws = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).workspaces;
+    } catch {
+      return "";
+    }
+    const rel = relative(dir, root).split(sep).join("/");
+    const member = (Array.isArray(ws) ? ws : ws?.packages ?? []).some(
+      (g) => typeof g === "string" && (g.replace(/\/$/, "") === rel || (g.endsWith("/*") && posix.dirname(rel) === g.slice(0, -2))),
+    );
+    return member ? tsconfigText(join(dir, "tsconfig.json")) : "";
+  }
+  return "";
+}
 
 /**
  * How relative imports end, so the generated code compiles and runs where it lands:
- * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one).
+ * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one, the project's own or,
+ *   for a workspace member without one, the workspace's).
  * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code tsc compiles.
  * - "ts": the file's own name (`./store.ts`). Node runs .ts files itself (type stripping) and only finds a file by its
  *   real name. Chosen when a Node-resolving tsconfig allows it (`allowImportingTsExtensions`,
@@ -127,7 +152,10 @@ const tsOption = (key) => tsconfig.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|t
  * create-vite's tsconfig.node.json only covers vite.config, so only tsconfig.json (and what it extends) counts.
  */
 const importStyle = (() => {
-  if (!tsconfig) {
+  // A workspace member without a tsconfig follows the workspace's, like the typecheck that covers it.
+  const config = tsconfig || workspaceTsconfig();
+  const option = (key) => optionIn(config, key);
+  if (!config) {
     const pkg = existsSync(join(root, "package.json")) ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")) : {};
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
     if (deps.next || deps["@react-router/dev"]) return "";
@@ -135,8 +163,8 @@ const importStyle = (() => {
     const esm = pkg.type === "module" || /\.mjs\b/.test(JSON.stringify([pkg.main, pkg.scripts])) || mjs(root) || mjs(join(root, "src"));
     return esm ? "ts" : "";
   }
-  if (!/^node(16|18|20|next)$/.test(tsOption("moduleResolution") ?? tsOption("module") ?? "")) return "";
-  return tsOption("allowImportingTsExtensions") === "true" || tsOption("rewriteRelativeImportExtensions") === "true" ? "ts" : "js";
+  if (!/^node(16|18|20|next)$/.test(option("moduleResolution") ?? option("module") ?? "")) return "";
+  return option("allowImportingTsExtensions") === "true" || option("rewriteRelativeImportExtensions") === "true" ? "ts" : "js";
 })();
 
 /** For "js": Node itself can't run these imports, so say how to get ones it can. */
