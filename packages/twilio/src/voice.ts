@@ -487,6 +487,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   let lines: Line[] = [];
   /** Messages whose audio hasn't been seen to finish, oldest first. */
   let msgs: Msg[] = [];
+  /** The text of the last message that left `msgs` played in full: an interrupt's utterance may end in it. */
+  let playedOut: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   /** Twilio sends `tokensPlayed` with text on this call: we can follow its audio, so we can pace what we send. */
@@ -508,6 +510,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     if (!l.msg) {
       // A turn's start: Twilio has nothing to play while it makes this sentence.
       start = !agentSpeaking && unplayed() === 0;
+      // An interrupt's utterance covers only what Twilio has played since it last had nothing.
+      if (start) playedOut = undefined;
       l.msg = { line: l, text: "", ends: [], sentAts: [], startAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
     }
@@ -689,7 +693,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     const k = msgs.findIndex((m) => advance(m, words, endsInMark) !== undefined);
     if (k < 0) return; // not ours: the welcome greeting
     // Older messages are over, whatever we missed of them.
-    for (const old of msgs.splice(0, k)) (old.pos = old.text.length), begin(old, at || old.sentAt);
+    for (const old of msgs.splice(0, k)) {
+      old.pos = old.text.length;
+      begin(old, at || old.sentAt);
+      playedOut = old.text;
+    }
     let rest = words;
     while (rest.length && msgs.length) {
       const m = msgs[0]!;
@@ -704,7 +712,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       m.ends.forEach((e, i) => e <= m.pos && i + 1 < m.ends.length && (m.startAts[i + 1] ??= now));
       rest = rest.slice(step.used);
       if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
-      msgs.shift();
+      playedOut = msgs.shift()!.text;
       // The next message, already at Twilio, follows without a gap.
       if (msgs[0]) begin(msgs[0], now);
     }
@@ -740,7 +748,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         case "interrupt": {
           // Twilio drops everything it had. The message the caller cut into is the one the utterance ends in: reports
           // come late, so the oldest one may have finished playing without our knowing.
-          const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "");
+          const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "", playedOut);
+          playedOut = undefined;
           const heard = heardText(into?.heard ?? msg.utteranceUntilInterrupt ?? "");
           // With nothing of ours at Twilio, the reply still here (being written, or held), not one that played out.
           const reply = into ? into.msg.line.owner : lines.find((l) => l.owner === current)?.owner;
@@ -812,7 +821,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
             } else {
               // Twilio played all it had.
               for (const m of msgs) if (m.started) m.pos = m.text.length;
-              msgs = msgs.filter((m) => !m.started || lines.includes(m.line));
+              const left: Msg[] = [];
+              for (const m of msgs) {
+                if (!m.started || lines.includes(m.line)) left.push(m);
+                else playedOut = m.text;
+              }
+              msgs = left;
               quiet();
             }
           } else if (msg.name === "tokensPlayed") {
@@ -976,11 +990,13 @@ function lettersOf(s: string) {
  * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
  * `none`: nothing of it was heard (`heard` is ""), only ever for a message no `tokensPlayed` has reached: the
  * utterance ends where an earlier message ends (one whose late reports kept it listed, or one already gone), so its
- * audio hadn't started, though we took it to follow without a gap.
+ * audio hadn't started, though we took it to follow without a gap. `gone`: the text of the last message that left the
+ * list played in full.
  */
 function cutInto<M extends { text: string; reportAt?: number }>(
   msgs: M[],
   utterance: string,
+  gone?: string,
 ): { msg: M; heard?: string; matched: boolean; none?: boolean } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
@@ -1000,6 +1016,17 @@ function cutInto<M extends { text: string; reportAt?: number }>(
     const own = lettersOf(msgs[k]!.text).text;
     return !!own && u.text.endsWith(own) && wordStart(u.text.length - own.length);
   };
+  // The utterance ends with the message that left the list, and not with it then all of the next: the cut came before
+  // the next, though it may repeat that end ("Hola. Te llamo luego." then "Te llamo luego.", "Vale." twice). A
+  // message a report reached had started: it is matched below. Text alone can't tell this from the next's first
+  // sentence played with its report late ("Vale." then "Vale. Te digo algo.", cut at "Vale.Vale."): as for
+  // messages still listed, the one with no report is taken as not heard.
+  if (gone && unreported(msgs[0])) {
+    const g = lettersOf(gone).text;
+    const both = g + lettersOf(msgs[0]!.text).text;
+    const endsWith = (s: string) => u.text.endsWith(s) && wordStart(u.text.length - s.length);
+    if (g && endsWith(g) && !endsWith(both)) return nothingOf(msgs[0]!);
+  }
   for (let len = Math.min(12, u.text.length); len >= 4; len--) {
     const tail = u.text.slice(-len);
     for (let k = msgs.length - 1; k >= 0; k--) {
