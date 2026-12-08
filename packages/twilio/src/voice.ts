@@ -1152,7 +1152,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   let cursor: string | undefined;
   // Core records `opened` once per link (later opens are `returned`), with `wake: false` unless `createUiCalling`'s
   // `wakeOnOpen` is on: this option wakes the call on it either way.
-  const wakes = (e: UiEvent) => e.wake || (opts.wakeOnOpen === true && e.type === "opened");
+  // Not an open stored late, after the caller acted on the screen: that isn't "I see you have it open".
+  const wakes = (e: UiEvent) => e.wake || (opts.wakeOnOpen === true && e.type === "opened" && !(e.payload as { late?: boolean }).late);
   // Only events from now on: a conversation that spans calls has older ones the caller already knows about.
   const since = Date.now();
   const ready = ui

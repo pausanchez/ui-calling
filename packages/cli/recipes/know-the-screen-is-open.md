@@ -27,7 +27,7 @@ The first `opened` of each link is then recorded with `wake: true`, so `onEvent`
 | Opened it and acted before the turn ran (a step, a submit, an error) | The action decides | The usual woken guidance: no "just opened" |
 | Opened it while another link took a step that didn't wake the agent (a quiet step, a submit past `maxWakesPerMinute`) | Yes, for the open | "Just opened", then the usual guidance for the other screen: reply if they reported a problem, otherwise `stay_silent` |
 
-The open never counts toward `maxWakesPerMinute`: a link opens once, so it adds at most one turn per link, and a real action right after it still wakes the agent. If storing the first `opened` fails, the link isn't marked opened: the next load (a reload, the screen retrying) is recorded as the first `opened`, with its snapshot and its wake.
+The open never counts toward `maxWakesPerMinute`: a link opens once, so it adds at most one turn per link, and a real action right after it still wakes the agent. A load counts as the first open until an `opened` event is stored: if storing it fails, the next load (a reload, opening the link again; the screen doesn't resend it) is recorded as the first `opened`, with its snapshot and its wake. If they acted on the screen before that, it's stored without waking the agent (`payload.late`), since the agent already heard about those actions.
 
 ## Prompt
 

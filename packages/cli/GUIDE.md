@@ -1153,7 +1153,7 @@ type UiEvent = {
 
 | Event | When | Wakes |
 |---|---|---|
-| `opened` | The screen loads; carries `state`, what the user saw. Recorded once per link: later loads are `returned` (if storing the first one fails, the next load is the first) | Only with `wakeOnOpen: true` |
+| `opened` | The screen loads; carries `state`, what the user saw. Recorded once per link: later loads are `returned` (if storing the first one fails, the next load is the first; after an action, without waking: `payload.late`) | Only with `wakeOnOpen: true` |
 | `left` | The tab is hidden or closed | No |
 | `returned` | The user comes back to a screen they'd left | No |
 | `completed` | `complete()` is called; the link closes | No |

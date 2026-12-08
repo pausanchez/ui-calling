@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, implement, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteStore } from "@ui-calling/sqlite";
@@ -90,18 +90,14 @@ function boot(store: UiStore, more: Partial<UiCallingOptions> = {}) {
   return { ui, post, open, runs, behave, domain, booked: () => booked };
 }
 
-/**
- * A store whose event writes fail while `broken` is on: storage down right after the handler ran. `openedBroken`:
- * only the `opened` event fails, after the link was marked opened.
- */
+/** A store whose event writes fail while `broken` is on: storage down right after the handler ran. */
 function breakable(inner: UiStore) {
-  const state = { broken: false, openedBroken: false };
+  const state = { broken: false };
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       if (prop === "appendEvent") {
         return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
           if (state.broken && e.kind === "domain") throw new Error("connection reset");
-          if (state.openedBroken && e.type === "opened") throw new Error("connection reset");
           return target.appendEvent(e);
         };
       }
@@ -110,6 +106,36 @@ function breakable(inner: UiStore) {
     },
   });
   return { store, state };
+}
+
+/**
+ * A store that fails around a link's first `opened`: its write fails (`fail`), the whole store goes down with it
+ * (`down`), it's stored but answers an error (`commit`), or it waits for `gate` and then fails (`slow`), or never
+ * answers (`hang`, the instance died). Then back to normal, unless `down` stays on.
+ */
+function openFailing(inner: UiStore) {
+  const st = { opened: "ok" as "ok" | "fail" | "down" | "commit" | "slow" | "hang", down: false, gate: Promise.resolve() };
+  const store = new Proxy(inner, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, receiver);
+      if (typeof v !== "function") return v;
+      return async (...args: unknown[]) => {
+        if (st.down) throw new Error("connection refused");
+        const e = args[0] as { type?: string };
+        if (prop === "appendEvent" && e.type === "opened" && st.opened !== "ok") {
+          const mode = st.opened;
+          st.opened = "ok";
+          if (mode === "hang") return new Promise(() => {});
+          if (mode === "slow") await st.gate;
+          if (mode === "commit") await target.appendEvent(e as never);
+          if (mode === "down") st.down = true;
+          throw new Error("connection reset");
+        }
+        return v.apply(target, args);
+      };
+    },
+  });
+  return { store, st };
 }
 
 /** A case the agent fills in while the person talks (ui.update), and the screen they confirm or correct it on. */
@@ -595,30 +621,107 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal((await s.domain()).length, 1);
   });
 
-  await check(`${name}: an open that fails to store is recorded as the first open next time, and wakes the agent (wakeOnOpen)`, async () => {
-    const { store, state } = breakable(await fresh());
-    const s = boot(store, { wakeOnOpen: true });
+  /** A link not opened yet, on a runtime with `wakeOnOpen`, and the wakes it sends. */
+  const unopened = async (store: UiStore, more: Partial<UiCallingOptions> = {}) => {
+    const s = boot(store, { wakeOnOpen: true, eventKeyStaleMs: 80, ...more });
     const wakes: string[] = [];
     s.ui.onEvent((e) => void (e.wake && wakes.push(e.type)));
     const run = await s.ui.runTool("show_booking", { slot: "10:00", locale: "en" }, who);
     assert.ok(run.ok && !run.silent);
-    const t = run.link.url.split("/s/")[1]!;
-    state.openedBroken = true;
+    return { ...s, wakes, t: run.link.url.split("/s/")[1]! };
+  };
+  const quietly = async <T>(fn: () => Promise<T>) => {
     const log = console.error;
     console.error = () => {}; // the server logs the failure: expected here
-    const lost = await s.post(t, { type: "opened" }).finally(() => (console.error = log));
-    assert.equal(lost.status, 500);
-    state.openedBroken = false;
-    const again = await s.post(t, { type: "opened" });
-    assert.equal(again.status, 200);
+    try {
+      return await fn();
+    } finally {
+      console.error = log;
+    }
+  };
+  const timeline = async (s: { ui: { events(c: string): Promise<{ type: string; wake: boolean }[]> } }) =>
+    (await s.ui.events("c1")).map((e) => `${e.type}${e.wake ? "!" : ""}`);
+
+  await check(`${name}: a first open that fails to store: the next load is the first open, and wakes the agent (wakeOnOpen)`, async () => {
+    const { store, st } = openFailing(await fresh());
+    const s = await unopened(store);
+    st.opened = "fail";
+    assert.equal((await quietly(() => s.post(s.t, { type: "opened" }))).status, 500);
+    const again = await s.post(s.t, { type: "opened" });
     assert.equal(again.json.event.type, "opened", "not a quiet `returned`");
     const [opened] = await s.ui.events("c1");
-    assert.equal(opened!.wake, true);
     assert.ok(opened!.state, "with what the user first saw");
-    assert.deepEqual(wakes, ["opened"], "one wake for the link");
-    // Later opens are visits again.
-    assert.equal((await s.post(t, { type: "opened" })).json.event.type, "returned");
-    assert.deepEqual((await s.ui.events("c1")).map((e) => e.type), ["opened", "returned"]);
+    assert.equal((await s.post(s.t, { type: "opened" })).json.event.type, "returned", "later loads are visits again");
+    assert.deepEqual(await timeline(s), ["opened!", "returned"]);
+    assert.deepEqual(s.wakes, ["opened"], "one wake for the link");
+  });
+
+  await check(`${name}: the whole store down during the first open: once it's back, the next load is the first open`, async () => {
+    const { store, st } = openFailing(await fresh());
+    const s = await unopened(store);
+    st.opened = "down"; // the link is marked opened, then nothing more can be written: not even undoing that
+    assert.equal((await quietly(() => s.post(s.t, { type: "opened" }))).status, 500);
+    assert.equal((await quietly(() => s.post(s.t, { type: "opened" }))).status, 500, "still down");
+    st.down = false;
+    assert.equal((await s.post(s.t, { type: "opened" })).json.event.type, "opened");
+    assert.deepEqual(await timeline(s), ["opened!"]);
+    assert.deepEqual(s.wakes, ["opened"]);
+  });
+
+  await check(`${name}: an instance dies between marking the link opened and storing the open: a load on the next one opens it`, async () => {
+    const inner = await fresh();
+    const { store, st } = openFailing(inner);
+    const before = await unopened(store);
+    st.opened = "hang";
+    void before.post(before.t, { type: "opened" });
+    await sleep(20);
+    const after = boot(inner, { wakeOnOpen: true, eventKeyStaleMs: 80 });
+    const wakes: string[] = [];
+    after.ui.onEvent((e) => void (e.wake && wakes.push(e.type)));
+    assert.equal((await after.post(before.t, { type: "opened" })).json.event.type, "opened", "once the dead claim is stale");
+    assert.deepEqual(await timeline(after), ["opened!"]);
+    assert.deepEqual(wakes, ["opened"]);
+  });
+
+  await check(`${name}: a first open stored but answered with an error isn't stored twice`, async () => {
+    const { store, st } = openFailing(await fresh());
+    const s = await unopened(store);
+    st.opened = "commit";
+    assert.equal((await quietly(() => s.post(s.t, { type: "opened" }))).status, 500);
+    assert.equal((await s.post(s.t, { type: "opened" })).json.event.type, "returned");
+    assert.deepEqual(await timeline(s), ["opened!", "returned"], "one `opened` with wake");
+  });
+
+  await check(`${name}: a second tab while the first open is failing waits for it: one open, one wake, no \`returned\` before it`, async () => {
+    const { store, st } = openFailing(await fresh());
+    const s = await unopened(store);
+    let fail!: () => void;
+    st.gate = new Promise((r) => (fail = r));
+    st.opened = "slow";
+    const first = quietly(() => s.post(s.t, { type: "opened" }));
+    await sleep(20);
+    const second = s.post(s.t, { type: "opened" });
+    await sleep(100);
+    fail();
+    assert.equal((await first).status, 500);
+    assert.equal((await second).json.event.type, "opened", "the second tab's load is the first open");
+    assert.deepEqual(await timeline(s), ["opened!"]);
+    assert.deepEqual(s.wakes, ["opened"]);
+  });
+
+  await check(`${name}: a first open stored only after an action doesn't wake the agent as "just opened"`, async () => {
+    const { store, st } = openFailing(await fresh());
+    const s = await unopened(store);
+    st.opened = "fail";
+    assert.equal((await quietly(() => s.post(s.t, { type: "opened" }))).status, 500);
+    assert.equal((await s.post(s.t, { type: "booked", payload: { seats: 1 }, key: "tap-late-001" })).status, 200);
+    assert.equal((await s.post(s.t, { type: "opened" })).json.event.type, "opened");
+    const late = (await s.ui.events("c1")).find((e) => e.type === "opened")!;
+    assert.deepEqual(late.payload, { late: true });
+    assert.equal(late.wake, false);
+    assert.deepEqual(s.wakes, ["booked"]);
+    assert.doesNotMatch(formatEventsForAgent([late], { woken: true }), /just opened/);
+    assert.doesNotMatch(formatEventsForAgent([late], { woken: true, channel: "voice" }), /just opened/);
   });
 
   await check(`${name}: invalid payloads run nothing, record nothing and don't use up the key`, async () => {
