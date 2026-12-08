@@ -17,6 +17,7 @@ import {
   type RelayPacing,
   type RelayReply,
   type ScreenEventsTurn,
+  type SpeakScreenEventsOptions,
   type SpokenComment,
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
@@ -1553,6 +1554,18 @@ await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat
   const returned: UiEvent = { ...opened, id: "e4", type: "returned", description: "User came back to the screen" };
   assert.doesNotMatch(formatEventsForAgent([opened, left], { woken: true, channel: "voice" }), /just opened the screen/);
   assert.match(formatEventsForAgent([opened, left, returned], { woken: true, channel: "voice" }), /just opened the screen/);
+  // The line on the opening: only an acknowledgement, said after the agent's reply, so it replaces nothing (UIC-25).
+  const greeting = formatEventsForAgent([opened], { woken: true, channel: "voice" });
+  assert.doesNotMatch(greeting, /what to look at|replaces what you hadn't finished/);
+  assert.match(greeting, /say only, in one short sentence, that you see they have it open/);
+  assert.match(greeting, /doesn't replace any of it/);
+  assert.match(formatEventsForAgent([opened, e], { woken: true, channel: "voice" }), /replaces what you hadn't finished/, "a tap still preempts");
+  // Another link's submit, recorded quietly past maxWakesPerMinute, still gets its guidance after the open (UIC-26).
+  const limited: UiEvent = { ...e, id: "e5", sessionId: "s0", type: "problem_reported", description: "Reported a duplicate charge", wake: false };
+  const both = formatEventsForAgent([limited, opened], { woken: true, channel: "voice" });
+  assert.match(both, /just opened the screen/);
+  assert.match(both, /Another screen reported steps too: .*what went wrong/);
+  assert.doesNotMatch(greeting, /Another screen/);
 });
 
 await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken, the latency reaches onTrace", async () => {
@@ -1774,8 +1787,8 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   const token = new URL(link.url).pathname.split("/").pop()!;
   const c = fakeCall();
   const turns: ScreenEventsTurn[] = [];
-  const start = () =>
-    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen, turn: (t) => (turns.push(t), answer) });
+  const start = (more: Partial<SpeakScreenEventsOptions> = {}) =>
+    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen, turn: (t) => (turns.push(t), answer), ...more });
   /** Holds the conversation's turn, as the caller's own turn would, until the returned function is called. */
   const hold = () => {
     let release!: () => void;
@@ -1810,6 +1823,65 @@ await check("speakScreenEvents wakeOnOpen: the open's line waits for the end of 
     "|",
   ]);
   stop();
+});
+
+await check("speakScreenEvents wakeOnOpen: the open's line, cut before it played, is dropped, not said after the answer (UIC-25)", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA3d");
+  const cut: string[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = start({ onInterrupt: (h, t) => (assert.equal(t, turns[0]), cut.push(h)), onSpoken: (s) => spoken.push(s) });
+  const r = c.relay.reply();
+  r.write("Te he enviado un enlace por SMS. ¿Qué factura es? ");
+  r.end();
+  c.next(1); // the reply is playing
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1);
+  // The prompt asks only for an acknowledgement, said after the reply: nothing is replaced.
+  assert.match(turns[0]!.prompt, /say only, in one short sentence, that you see they have it open/);
+  assert.doesNotMatch(turns[0]!.prompt, /what to look at|replaces what you hadn't finished/);
+  assert.match(turns[0]!.prompt, /doesn't replace any of it/);
+  assert.equal(c.tokens().at(-2), "Ya veo que lo tienes abierto.", "queued at Twilio behind the reply");
+  // The caller answers the question before the line plays: Twilio drops it, and it isn't sent again.
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Te he enviado un enlace por SMS. ¿Qué factura", durationUntilInterruptMs: 2500 });
+  assert.deepEqual(cut, [""], "the host takes it out of its history");
+  const before = c.tokens().length;
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick(20);
+  const answer = c.relay.reply();
+  answer.write("Vale, la de marzo. ");
+  answer.end();
+  await tick(5);
+  c.playAll();
+  await tick(5);
+  assert.deepEqual(c.tokens().slice(before), ["Vale, la de marzo.", "|"], "only the answer: no stale line after it");
+  await tick(20);
+  assert.deepEqual(spoken, [], "never heard: no onSpoken");
+  stop();
+});
+
+await check("say dropIfCut: a line still waiting for its moment is dropped too; one without it goes after the caller", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Uno es corto. ");
+  r.end();
+  c.next(1);
+  c.speaking("client", true); // the caller starts talking over the reply: nothing more goes to Twilio
+  const cut: string[] = [];
+  let played: number | undefined = -1;
+  const p = c.relay.say("Ya veo que lo tienes abierto.", { dropIfCut: true, onInterrupt: (h) => cut.push(h), onPlay: (at) => (played = at) });
+  const kept = c.relay.say("Ya veo la factura.");
+  await tick();
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Uno es", durationUntilInterruptMs: 500 });
+  assert.equal(await p, false, "never sent");
+  assert.deepEqual(cut, [""]);
+  assert.equal(played, undefined, "onPlay says it never played");
+  c.speaking("client", false);
+  await tick(1600); // no prompt came: after answerWaitMs it goes
+  assert.equal(await kept, true);
+  assert.ok(!c.tokens().includes("Ya veo que lo tienes abierto."));
+  assert.equal(c.tokens().at(-2), "Ya veo la factura.");
 });
 
 await check("speakScreenEvents: createUiCalling's wakeOnOpen wakes the call too, with the same rules (no preempt, first open only)", async () => {

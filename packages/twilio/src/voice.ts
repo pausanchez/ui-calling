@@ -339,6 +339,12 @@ export type SayOptions = {
    * the relay's `onInterrupt` for the same cut.
    */
   onInterrupt?: (heard: string) => void;
+  /**
+   * For a line that would be out of place later ("I see you have it open"): cut before its audio started (at Twilio,
+   * or still waiting here for its moment), it's dropped instead of going after the caller's turn. Then `onInterrupt("")` (take it out of your history),
+   * `onPlay(undefined)`, and the `say()` resolves `false` if it hadn't resolved yet.
+   */
+  dropIfCut?: boolean;
 };
 
 export type ConversationRelay = {
@@ -367,7 +373,8 @@ export type ConversationRelay = {
    * - `cutIn: true`: like `preempt`, without waiting for a quiet moment. Twilio can't stop a sentence it has without
    *   cutting a word, so none can cut in sooner.
    *
-   * If the caller cuts in before it starts playing, Twilio drops it: it goes again once they're done.
+   * If the caller cuts in before it starts playing, Twilio drops it: it goes again once they're done (or not at all,
+   * with `dropIfCut`).
    */
   say(text: string, opts?: SayOptions): Promise<boolean>;
   /** End the ConversationRelay session. `handoffData` reaches your `<Connect action>` URL (a handoff to a person). */
@@ -442,6 +449,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     done?: (sent: boolean) => void;
     onPlay?: (at: number | undefined) => void;
     onInterrupt?: (heard: string) => void;
+    dropIfCut?: boolean;
   };
   /** A message sent: its text as Twilio joins it, where each sentence ends, and how far its audio has been reported. */
   type Msg = {
@@ -538,6 +546,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     const onPlay = l.onPlay;
     l.onPlay = undefined;
     onPlay?.(at);
+  }
+  /** A `dropIfCut` line the caller cut into before it played: never said, and never again. */
+  function drop(l: Line) {
+    if (lines.includes(l)) l.done?.(false);
+    l.onInterrupt?.("");
+    notify(l);
   }
   function begin(m: Msg, at: number) {
     if (m.started) return;
@@ -753,7 +767,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           for (const m of gone) {
             const l = m.line;
             if (l.said === undefined || m.started) notify(l);
-            else {
+            else if (l.dropIfCut) {
+              clearTimeout(m.timer);
+              drop(l);
+            } else {
               clearTimeout(m.timer);
               again.push({
                 said: l.said,
@@ -765,7 +782,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
               });
             }
           }
-          lines = [...again, ...lines.filter((l) => !l.owner && !l.msg)];
+          // A `dropIfCut` line still here (waiting for its moment) is cut too: it would follow the caller's answer.
+          lines = [...again, ...lines.filter((l) => !l.owner && !l.msg && !(l.dropIfCut && (drop(l), true)))];
           if (reply?.stopped) reply.setHeard(heard);
           else reply?.stop(heard);
           for (const r of lost) r.stopped ? r.setHeard("") : r.stop("");
@@ -897,6 +915,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           done,
           onPlay: sayOpts.onPlay,
           onInterrupt: sayOpts.onInterrupt,
+          dropIfCut: sayOpts.dropIfCut,
         };
         if (sayOpts.cutIn) {
           const i = lines.findIndex((l) => !l.msg);
@@ -1079,7 +1098,8 @@ export type SpeakScreenEventsOptions = {
   /**
    * Default `false`. `true`: the caller opening a link (its first `opened`) runs a turn too, so the agent knows they
    * have the screen while they wait in silence, and can say one short line or call `stay_silent`. That line never
-   * preempts: it waits for the end of the agent's reply. Coming back to it (`returned`) or leaving never wakes it. A
+   * preempts: it waits for the end of the agent's reply. If the caller cuts in before it plays, it's dropped, not
+   * said after their answer (`onInterrupt` with `""`). Coming back to it (`returned`) or leaving never wakes it. A
    * link opens once, so this adds at most one turn per link. `createUiCalling({ wakeOnOpen: true })` turns it on for
    * every channel, this call included; this option turns it on for this call only.
    */
@@ -1097,7 +1117,8 @@ export type SpeakScreenEventsOptions = {
    * history; on `""`, drop the text but keep any `tool_use` blocks (their `tool_result`s need them), and drop the
    * entry only if nothing is left. As the relay's `onInterrupt` does for replies: it may come after
    * `onSpoken`. A comment cut before its audio started (`SayOptions.onInterrupt`) goes again whole once the caller is
-   * done, with no call.
+   * done, with no call; except a line on the link opening alone (`wakeOnOpen`), which would be out of place after
+   * the caller's turn: it's dropped, with `heard` `""` and no `onSpoken`.
    */
   onInterrupt?: (heard: string, turn: ScreenEventsTurn) => void;
   /** Default: logged. */
@@ -1161,7 +1182,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   let cursor: string | undefined;
   // Core records `opened` once per link (later opens are `returned`), with `wake: false` unless `createUiCalling`'s
   // `wakeOnOpen` is on: this option wakes the call on it either way.
-  const wakes = (e: UiEvent) => e.wake || (opts.wakeOnOpen === true && e.type === "opened");
+  // Not an open stored late, after the caller acted on the screen: that isn't "I see you have it open".
+  const wakes = (e: UiEvent) => e.wake || (opts.wakeOnOpen === true && e.type === "opened" && !(e.payload as { late?: boolean }).late);
   // Only events from now on: a conversation that spans calls has older ones the caller already knows about.
   const since = Date.now();
   const ready = ui
@@ -1217,15 +1239,24 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     // The caller often opens the link while the agent is still explaining: "I see you have it open" waits for the end
     // of that reply instead of cutting it off. Anything else that woke it in the batch preempts as usual.
     const openOnly = !ran.events.some((e) => e.wake && e.type !== "opened");
+    // Only visits in the batch: a line on the opening alone, out of place once the caller has spoken. Cut before it
+    // started, it's dropped, and `onInterrupt("")` takes it out of the history.
+    const greeting = openOnly && ran.events.every((e) => e.kind === "lifecycle");
+    let dropped = false;
     const sent = await relay.say(ran.text, {
       preempt: !openOnly && (opts.preempt ?? true),
+      dropIfCut: greeting,
       onPlay: (at) => heard(at),
-      onInterrupt: (h) => opts.onInterrupt?.(h, ran.turn),
+      onInterrupt: (h) => {
+        if (greeting && !h) dropped = true;
+        opts.onInterrupt?.(h, ran.turn);
+      },
     });
     if (!sent) return;
     const sentAt = Date.now();
     // The relay always calls onPlay: when the audio starts, or after its audioTimeoutMs without knowing.
     const playAt = await playing;
+    if (dropped && playAt === undefined) return; // never heard: nothing reached the call
     const at = playAt ?? sentAt;
     const timing: ReplyTiming = {
       ms: at - Date.parse(first.at),

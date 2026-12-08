@@ -157,6 +157,14 @@ await check("core: wakeOnOpen wakes on a link's first opened only, in any channe
   assert.match(formatEventsForAgent([at(woke[0]!, "left", other), woke[0]!], { woken: true }), /just opened/);
   assert.match(formatEventsForAgent([at(woke[0]!, "note", { ...other, kind: "domain" }), woke[0]!], { woken: true }), /just opened/);
   assert.doesNotMatch(formatEventsForAgent([woke[0]!, at(woke[0]!, "left")], { woken: true }), /just opened/, "this link's own `left` still does");
+  // A submit from another link recorded quietly past maxWakesPerMinute (a reported problem): its guidance still
+  // comes, after the "just opened" line, instead of only "call stay_silent" (UIC-26).
+  const limited = formatEventsForAgent([at(woke[0]!, "problem_reported", { ...other, kind: "domain" }), woke[0]!], { woken: true });
+  assert.match(limited, /just opened a screen/);
+  assert.match(limited, /when they reported a problem/);
+  assert.doesNotMatch(limited, new RegExp(`yet: call ${STAY_SILENT}`));
+  const alone = formatEventsForAgent([woke[0]!], { woken: true });
+  assert.doesNotMatch(alone, /reported a problem/, "an open alone keeps the short guidance");
   // The tool says the same as the prompt: an open is a reason to stay silent.
   assert.match(chat.tools({ woken: true }).find((t) => t.name === STAY_SILENT)!.description, /just opened a screen/);
 });
