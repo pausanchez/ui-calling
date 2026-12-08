@@ -16,6 +16,7 @@ import {
   type RelayPacing,
   type RelayReply,
   type ScreenEventsTurn,
+  type SpokenComment,
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
 
@@ -1272,4 +1273,69 @@ await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken,
   await ui.emit(token, "invoice_attached", { amount: 44 });
   await tick(20);
   assert.equal(turns.length, 2, "stopped");
+});
+
+await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one turn; off by default; returned never", async () => {
+  const form = defineSurface({
+    name: "case_form",
+    description: "Lets the caller attach the invoice of their billing problem.",
+    input: z.object({}),
+    data: z.object({}),
+    events: { note_typed: event(z.object({}), { describe: () => "Typed a note" }) },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deliverLinks: "sms",
+    surfaces: [implement(form, { resolve: async () => ({}), summarize: () => "A form to attach the invoice.", on: { note_typed: async () => {} } })],
+  });
+  const open = async (conversationId: string) => {
+    const link = await ui.call("show_case_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
+    return new URL(link.url).pathname.split("/").pop()!;
+  };
+
+  // Off (the default): opening the link says nothing.
+  const quiet = fakeCall();
+  const quietTurns: ScreenEventsTurn[] = [];
+  const stopQuiet = speakScreenEvents(ui, quiet.relay, { conversationId: "CA1", turn: (t) => void quietTurns.push(t) });
+  await ui.emit(await open("CA1"), "opened");
+  await tick(20);
+  assert.equal(quietTurns.length, 0, "off by default");
+  stopQuiet();
+
+  // On: the first opened runs one turn, said once the caller is quiet.
+  const c = fakeCall();
+  const turns: ScreenEventsTurn[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA2",
+    wakeOnOpen: true,
+    turn: async (t) => (turns.push(t), "Ya veo que lo tienes abierto."),
+    onSpoken: (s) => spoken.push(s),
+  });
+  const token = await open("CA2");
+  c.speaking("client", true);
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened"]);
+  assert.match(turns[0]!.prompt, /User opened the screen/);
+  assert.match(turns[0]!.prompt, /just opened the screen/);
+  assert.deepEqual(c.tokens(), [], "waits for the caller");
+  c.speaking("client", false);
+  await tick();
+  assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
+  c.speaking("agent", true);
+  await tick(5);
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0]!.events[0]!.type, "opened");
+  c.speaking("agent", false);
+
+  // A second open (another tab) is recorded as returned, and leaving and coming back don't wake it either.
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1, "only the first opened wakes");
+  assert.equal(c.tokens().length, 2);
+  stop();
 });

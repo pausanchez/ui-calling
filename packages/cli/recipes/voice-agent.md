@@ -117,6 +117,8 @@ ws.on("close", () => (stop(), relay.close()));
 
 `answer()` above already runs in `ui.turn`, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
 
+Opening the link doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` and the first `opened` of each link runs a turn too, with the same rules as a tap (it waits for the caller, `preempt`, one turn at a time). The prompt tells the agent the caller just opened the screen: it says one short line ("I see you have it open: start with the invoice") or calls `stay_silent`. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link. Check: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
+
 When the comment goes out:
 
 - **The caller is speaking:** it waits. Twilio drops text sent while they speak, without a word.
