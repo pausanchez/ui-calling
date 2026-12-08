@@ -159,6 +159,8 @@ test("after a reload the step shows what the server holds, not a removed draft p
   await page.getByRole("button", { name: "Remove photo 1" }).tap();
   await expect.poll(() => storedPhotos(request, link.token)).toEqual([]);
   const second = await upload("second.jpg");
+  // Unsaved photos: the step bar won't jump to Send, which would submit the saved ones.
+  await expect(page.getByRole("navigation").getByRole("button", { name: "Send" })).toBeDisabled();
   const third = await upload("third.jpg");
   await expect(page.getByText("2 of 2")).toBeVisible();
 

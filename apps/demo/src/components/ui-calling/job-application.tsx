@@ -131,8 +131,9 @@ function Steps({ data, t }: { data: Data; t: JobApplicationMessages }) {
   // after a reload (iOS can drop the page while the camera is open) it can name a photo removed since, and the
   // uploads it leaves out still count toward the step's limit, so every next photo would be refused.
   const [photos, setPhotos] = useState(data.uploaded);
-  // Photos changed since the step was saved: resume on that step, so what Send submits is what the review shows.
-  const photosSaved = data.uploaded.map((p) => p.id).join() === data.draft.document.map((p) => p.id).join();
+  // Photos changed since the step was saved (on opening, or since going back to it): stay on that step, so what Send
+  // submits is what the review shows. Uploads and removals don't refresh `data`, so this compares the screen's photos.
+  const photosSaved = photos.map((p) => p.id).join() === data.draft.document.map((p) => p.id).join();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<null | { message: string; retry?: { label: string; onClick: () => void } }>(null);
 
