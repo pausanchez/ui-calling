@@ -49,9 +49,50 @@ export function aiSdkTools(ui: UiCalling, who: Who | (() => Who), opts: AiSdkAda
 
 /**
  * `ui.agentContent(events)` as the content of a user message: `{ role: "user", content: aiSdkContent(parts) }`.
- * Images become file parts with their media type (the v7 shape; `ImagePart` is deprecated). Put it in a user
- * message, never in a tool result: events aren't tool results.
+ * Images become file parts with their media type and base64 data, which AI SDK v6 and v7 both take (`ImagePart` is
+ * deprecated in v7). Put it in a user message, never in a tool result: events aren't tool results. Before each
+ * request, pass your history through `aiSdkDropOldImages` so earlier photos aren't sent again.
  */
 export function aiSdkContent(parts: AgentPart[]): Exclude<UserContent, string> {
-  return parts.map((p) => (p.type === "text" ? { type: "text", text: p.text } : { type: "file", mediaType: p.mediaType, data: p.data }));
+  return parts.map((p): Exclude<UserContent, string>[number] => {
+    switch (p.type) {
+      case "text":
+        return { type: "text", text: p.text };
+      case "image":
+        return { type: "file", mediaType: p.mediaType, data: p.data };
+      default:
+        return unknownPart(p);
+    }
+  });
+}
+
+/** A new kind of `AgentPart` must be handled above: this is a type error until it is. */
+function unknownPart(p: never): never {
+  throw new Error(`aiSdkContent: unknown part ${JSON.stringify((p as { type?: unknown }).type)}`);
+}
+
+/** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
+const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
+
+/**
+ * Your history with the images kept only in the newest user message that has any; older image parts (file parts
+ * with an image media type, or v6 image parts) become a short text note. Every request resends the whole history,
+ * so without this each photo is paid for on every later turn, and requests end up over the provider's limits for good.
+ * Returns a new array; use it as the history:
+ *
+ *   messages = aiSdkDropOldImages(messages);
+ *   await generateText({ model, messages });
+ */
+export function aiSdkDropOldImages<M extends { role: string; content?: unknown }>(messages: M[]): M[] {
+  const isImage = (b: unknown) => {
+    const part = b as { type?: unknown; mediaType?: unknown } | null;
+    return part?.type === "image" || (part?.type === "file" && typeof part.mediaType === "string" && part.mediaType.startsWith("image"));
+  };
+  const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
+  const newest = messages.findLastIndex(hasImage);
+  return messages.map((m, i) =>
+    i < newest && hasImage(m)
+      ? { ...m, content: (m.content as unknown[]).map((b) => (isImage(b) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) }
+      : m,
+  );
 }

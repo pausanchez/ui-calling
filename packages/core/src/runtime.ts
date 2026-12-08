@@ -1516,8 +1516,11 @@ export function createUiCalling(opts: UiCallingOptions) {
      * The events for the agent's user message, with the images it can see: the same text as `formatEventsForAgent`,
      * then a label and an image for each JPEG, PNG, WebP or GIF file the events point at (newest first, at most
      * `maxImages`, default 4). A file the model can't see (a PDF, HEIC, over 3.75 MB, removed, `images: false`)
-     * gets a note on its event line instead. Put the result in the user message, never in a tool result; convert it
-     * with your adapter's `anthropicContent` / `aiSdkContent`. Times default to `ui.timeZone`.
+     * gets a note on its event line instead. Only files recorded on the events are sent: pass events from
+     * `ui.events` or `onEvent`; a file an edited event points at is described, never loaded. On a woken turn with
+     * images, the guidance comes after them. Put the result in the user message, never in a tool result; convert it
+     * with your adapter's `anthropicContent` / `aiSdkContent`, and trim earlier images from your history with its
+     * `…DropOldImages`. Times default to `ui.timeZone`. Throws if `maxImages` isn't a whole number ≥ 0.
      */
     agentContent(events: UiEvent[], opts: AgentContentOptions = {}): Promise<AgentPart[]> {
       return agentContent(store, events, { ...opts, timeZone: opts.timeZone ?? api.timeZone });
@@ -1781,19 +1784,30 @@ const DEFAULT_MAX_IMAGES = 4;
 const CANT_SEE = "you can't see it: ask the user what it shows, or say a person will review it";
 
 async function agentContent(store: UiStore, events: UiEvent[], opts: AgentContentOptions = {}): Promise<AgentPart[]> {
+  const max = opts.maxImages ?? DEFAULT_MAX_IMAGES;
+  // NaN would lift the limit and 2.5 would send 3: a mistake here should show up, not load every file in the batch.
+  if (!Number.isInteger(max) || max < 0) throw new TypeError(`agentContent: maxImages must be a whole number, 0 or more (got ${max})`);
   const notes = new Map<string, string>();
   const images: { part: AgentPart & { type: "image" }; from: UiEvent }[] = [];
-  const max = opts.maxImages ?? DEFAULT_MAX_IMAGES;
   const isModelImage = (t: string): t is AgentImageType => (AGENT_IMAGE_TYPES as readonly string[]).includes(t);
+  const recorded = opts.images === false ? undefined : await recordedFiles(store, events);
   // Newest first, so the images kept under `maxImages` are the latest; a file in several events counts once.
   const newestFirst = events.map((e, i) => [e, i] as const).sort(([a, i], [b, j]) => b.at.localeCompare(a.at) || j - i);
   const seen = new Set<string>();
   for (const [e] of newestFirst) {
-    for (const f of e.files ?? []) {
-      if (seen.has(f.id)) continue;
-      seen.add(f.id);
-      const skip = (why: string) => notes.set(f.id, `${why}; ${CANT_SEE}`);
-      if (opts.images === false) skip("images aren't shown to you here");
+    for (const listed of e.files ?? []) {
+      if (seen.has(listed.id)) continue;
+      seen.add(listed.id);
+      const skip = (why: string) => notes.set(listed.id, `${why}; ${CANT_SEE}`);
+      if (opts.images === false) {
+        skip("images aren't shown to you here");
+        continue;
+      }
+      // Only files the runtime recorded on this event, which it checked belong to this user and which leave out
+      // `redact` fields: an event built or edited by hand never sends another file (another user's, or an ID photo).
+      const f = recorded === "unreadable" ? undefined : recorded?.get(e.id)?.find((r) => r.id === listed.id);
+      if (recorded === "unreadable") skip("couldn't be loaded");
+      else if (!f) skip("not a file this event recorded");
       else if (!isModelImage(f.type)) skip(`${f.type} files can't be shown to you`);
       else if (f.size > MAX_AGENT_IMAGE_BYTES) skip("too large to show you");
       else if (images.length >= max) skip(`not shown: only the newest ${max} images are`);
@@ -1806,8 +1820,9 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
           skip("couldn't be loaded");
           continue;
         }
+        // Removed by the user, or by a retention policy: which one isn't known, so the agent isn't told.
         if (!found) {
-          skip("the user removed this file");
+          skip("this file is no longer available");
           continue;
         }
         // The stored type was sniffed on upload; check again, since a model request with bytes that aren't the
@@ -1819,7 +1834,10 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
       }
     }
   }
-  const parts: AgentPart[] = [{ type: "text", text: renderEvents(events, opts, notes) }];
+  // Without images, exactly formatEventsForAgent. With them, a woken turn's guidance (reply or stay silent) comes
+  // after the images, so the model decides having seen them.
+  if (!images.length) return [{ type: "text", text: renderEvents(events, opts, notes) }];
+  const parts: AgentPart[] = [{ type: "text", text: renderEvents(events, { ...opts, woken: false }, notes) }];
   for (const { part, from } of images) {
     parts.push({
       type: "text",
@@ -1829,7 +1847,20 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
     });
     parts.push(part);
   }
+  if (opts.woken) parts.push({ type: "text", text: wokenGuidance(events, opts.channel ?? "chat") });
   return parts;
+}
+
+/** The files each event was recorded with, by event ID: one read per screen session, only when the batch has files. */
+async function recordedFiles(store: UiStore, events: UiEvent[]): Promise<Map<string, UiFileRef[]> | "unreadable"> {
+  const byEvent = new Map<string, UiFileRef[]>();
+  const sessions = [...new Set(events.filter((e) => e.files?.length).map((e) => e.sessionId))];
+  try {
+    for (const sessionId of sessions) for (const e of await store.listEvents({ sessionId })) if (e.files?.length) byEvent.set(e.id, e.files);
+  } catch {
+    return "unreadable";
+  }
+  return byEvent;
 }
 
 function toBase64(bytes: Uint8Array) {

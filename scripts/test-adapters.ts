@@ -6,10 +6,10 @@ import { Client } from "@modelcontextprotocol/sdk/client";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MemoryStore, STAY_SILENT, SurfaceError, createUiCalling, formatEventsForAgent, type UiEvent, defineSurface, event, implement, type SilentWake, type SurfaceLink } from "@ui-calling/core";
 import Anthropic from "@anthropic-ai/sdk";
-import { generateText } from "ai";
+import { generateText, type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { anthropicContent, anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
-import { aiSdkContent, aiSdkTools } from "@ui-calling/ai-sdk";
+import { anthropicContent, anthropicDropOldImages, anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
+import { aiSdkContent, aiSdkDropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
 import { openaiChatTools, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
 import { bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
@@ -349,6 +349,7 @@ const claim = defineSurface({
   events: {
     photos_added: event(z.object({ photos: z.array(z.string()) }), { describe: (p) => `Attached ${p.photos.length} photos`, files: ["photos"], wake: true }),
     doc_added: event(z.object({ doc: z.string() }), { describe: () => "Attached a document", files: ["doc"] }),
+    id_sent: event(z.object({ id_photo: z.string() }), { describe: () => "Sent their ID", files: ["id_photo"], redact: ["id_photo"] }),
   },
   files: {
     photos: { accept: ["image/*"], maxBytes: 5_000_000, maxFiles: 10 },
@@ -367,7 +368,7 @@ const fileStore = new FlakyFiles();
 const withFiles = createUiCalling({
   baseUrl: "https://ui.example.com",
   store: fileStore,
-  surfaces: [implement(claim, { resolve: async () => ({ n: 0 }), summarize: (d) => `${d.n} files.`, on: { photos_added: async (p) => ({ n: p.photos.length }), doc_added: async () => ({ n: 1 }) } })],
+  surfaces: [implement(claim, { resolve: async () => ({ n: 0 }), summarize: (d) => `${d.n} files.`, on: { photos_added: async (p) => ({ n: p.photos.length }), doc_added: async () => ({ n: 1 }), id_sent: async () => ({ n: 1 }) } })],
 });
 const signed = (sig: number[], size = 16) => {
   const b = new Uint8Array(size).fill(7);
@@ -378,8 +379,8 @@ const JPEG = [0xff, 0xd8, 0xff, 0xe0];
 const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const HEIC = [0, 0, 0, 0x18, ...[..."ftypheic"].map((c) => c.charCodeAt(0)), 0, 0, 0, 0, ...[..."mif1heic"].map((c) => c.charCodeAt(0))];
 const PDF = [..."%PDF-1.7"].map((c) => c.charCodeAt(0));
-const fileTurn = async (conversationId: string) => {
-  const run = await withFiles.runTool("show_claim", {}, { conversationId, subject: "user-9" });
+const fileTurn = async (conversationId: string, subject = "user-9") => {
+  const run = await withFiles.runTool("show_claim", {}, { conversationId, subject });
   assert.ok(run.ok && !run.silent);
   const token = run.link.url.split("/s/")[1]!;
   const up = (name: string, bytes: Uint8Array, type: string, slot = "photos") => withFiles.upload(token, slot, { name, type, bytes });
@@ -396,8 +397,12 @@ await check("core: agentContent gives the events' text, then a labelled image pe
   const batch = (await events()).filter((e) => e.files?.length);
   assert.equal(batch.length, 2);
   const parts = await withFiles.agentContent(batch, { ...UTC, woken: true });
-  assert.deepEqual(parts[0], { type: "text", text: formatEventsForAgent(batch, { ...UTC, woken: true }) }, "the same text, when every file is seen");
-  assert.deepEqual(parts.map((p) => p.type), ["text", "text", "image", "text", "image"], "b is in both events and comes once");
+  assert.deepEqual(parts.map((p) => p.type), ["text", "text", "image", "text", "image", "text"], "b is in both events and comes once");
+  // The events' text, the images, then a woken turn's guidance: the model decides to reply having seen them.
+  const [first, last] = [parts[0]!, parts.at(-1)!].map((p) => (p.type === "text" ? p.text : ""));
+  assert.equal(first, formatEventsForAgent(batch, UTC), "the same text, when every file is seen");
+  assert.equal(`${first}\n\n${last}`, formatEventsForAgent(batch, { ...UTC, woken: true }));
+  assert.match(last!, /stay_silent/);
   const images = parts.filter((p) => p.type === "image");
   assert.deepEqual(images.map((p) => [p.fileId, p.mediaType, p.name]), [[b.id, "image/jpeg", "b.jpg"], [a.id, "image/png", "a.png"]], "newest first");
   assert.deepEqual(Buffer.from(images[1]!.data, "base64"), Buffer.from(signed(PNG)));
@@ -434,7 +439,7 @@ await check("core: agentContent describes as text each file the model can't see,
   assert.equal(noteOf(text, pdf.id), `application/pdf files can't be shown to you; ${CANT}`, "PDF");
   assert.equal(noteOf(text, heic.id), `image/heic files can't be shown to you; ${CANT}`, "HEIC");
   assert.equal(noteOf(text, big.id), `too large to show you; ${CANT}`, "over 3.75 MB");
-  assert.equal(noteOf(text, gone.id), `the user removed this file; ${CANT}`, "removed since");
+  assert.equal(noteOf(text, gone.id), `this file is no longer available; ${CANT}`, "removed since: by whom isn't known");
   assert.equal(noteOf(text, broken.id), `couldn't be loaded; ${CANT}`, "getFile throws");
   assert.equal(noteOf(text, ok1.id), undefined);
   assert.deepEqual(parts.filter((p) => p.type === "image").map((p) => p.fileId), [ok1.id, ok2.id], "one event's files in payload order");
@@ -474,7 +479,7 @@ await check("anthropic + ai-sdk: agentContent becomes an image in the user messa
   const { token, up, events } = await fileTurn("c-img-3");
   const photo = await up("damage.jpg", signed(JPEG), "image/jpeg");
   await withFiles.emit(token, "photos_added", { photos: [photo.id] });
-  const parts = await withFiles.agentContent((await events()).filter((e) => e.files?.length), { ...UTC, woken: true });
+  const parts = await withFiles.agentContent((await events()).filter((e) => e.files?.length), UTC);
   const data = Buffer.from(signed(JPEG)).toString("base64");
 
   const blocks = anthropicContent(parts);
@@ -504,6 +509,77 @@ await check("anthropic + ai-sdk: agentContent becomes an image in the user messa
   await generateText({ model, messages: [{ role: "user", content }] });
   const user = prompt.find((m) => m.role === "user")!;
   assert.deepEqual(user.content.map((p) => [p.type, p.mediaType]), [["text", undefined], ["text", undefined], ["file", "image/jpeg"]]);
+});
+
+await check("core: agentContent sends only files recorded on the event, and checks maxImages", async () => {
+  const { token, up, events } = await fileTurn("c-img-4");
+  const photo = await up("cat.png", signed(PNG), "image/png");
+  const passport = await up("passport.jpg", signed(JPEG), "image/jpeg");
+  await withFiles.emit(token, "photos_added", { photos: [photo.id] });
+  await withFiles.emit(token, "id_sent", { id_photo: passport.id });
+  const other = await fileTurn("c-img-5", "user-10");
+  const theirs = await other.up("theirs.png", signed(PNG), "image/png");
+  const [real] = (await events()).filter((e) => e.type === "photos_added");
+  assert.equal((await events()).find((e) => e.type === "id_sent")!.files, undefined, "a redacted field's file isn't on the event");
+  // Hand-built or edited events: the same user's redacted ID photo, another user's photo in an event never recorded.
+  const forged = [
+    { ...real!, files: [{ ...real!.files![0]!, id: passport.id, name: "passport.jpg", type: "image/jpeg" }] },
+    { ...real!, id: "made-up", files: [{ id: theirs.id, slot: "photos", name: "theirs.png", type: "image/png", size: 16 }] },
+  ];
+  for (const e of forged) {
+    const parts = await withFiles.agentContent([e], UTC);
+    assert.equal(parts.length, 1, "no image");
+    assert.match(parts[0]!.type === "text" ? parts[0]!.text : "", /\[not a file this event recorded; you can't see it/);
+  }
+  assert.equal((await withFiles.agentContent([real!], UTC)).filter((p) => p.type === "image").length, 1, "the recorded event still sends its photo");
+  for (const maxImages of [Number.NaN, 2.5, -1, Infinity]) {
+    await assert.rejects(withFiles.agentContent([real!], { maxImages }), /maxImages must be a whole number/);
+  }
+  assert.equal((await withFiles.agentContent([real!], { maxImages: 0 })).length, 1);
+});
+
+await check("anthropic + ai-sdk: a later photo turn sends only its own images; earlier ones become a note", async () => {
+  const { token, up, events } = await fileTurn("c-img-6");
+  const first = await up("first.jpg", signed(JPEG), "image/jpeg");
+  await withFiles.emit(token, "photos_added", { photos: [first.id] });
+  const turn1 = await withFiles.agentContent(await events(), UTC);
+  const second = await up("second.png", signed(PNG), "image/png");
+  // The step lists every photo again, as the demo's return flow does: the first one comes again in this turn.
+  await withFiles.emit(token, "photos_added", { photos: [first.id, second.id] });
+  const turn2 = await withFiles.agentContent((await events()).slice(-1), UTC);
+  const b64 = (sig: number[]) => Buffer.from(signed(sig)).toString("base64");
+
+  const history: Anthropic.MessageParam[] = [
+    { role: "user", content: anthropicContent(turn1) },
+    { role: "assistant", content: "Thanks, I see it." },
+    { role: "user", content: anthropicContent(turn2) },
+  ];
+  const kept = anthropicDropOldImages(history);
+  assert.notEqual(kept, history, "a new array");
+  assert.equal((history[0]!.content as { type: string }[]).filter((b) => b.type === "image").length, 1, "the input isn't changed");
+  const imagesIn = (m: Anthropic.MessageParam) =>
+    typeof m.content === "string" ? [] : (m.content as { type: string; source?: { data: string } }[]).filter((b) => b.type === "image").map((b) => b.source!.data);
+  assert.deepEqual(kept.map(imagesIn), [[], [], [b64(JPEG), b64(PNG)]]);
+  assert.match(JSON.stringify(kept[0]), /shown in an earlier turn and is no longer attached/);
+  assert.match(JSON.stringify(kept[0]), new RegExp(`Image ${first.id}`), "the label still says which file it was");
+  assert.deepEqual(anthropicDropOldImages(kept), kept, "already trimmed: unchanged");
+  assert.deepEqual(anthropicDropOldImages([history[0]!]), [history[0]], "the newest image turn keeps its images");
+
+  const aiHistory: ModelMessage[] = [
+    { role: "user", content: aiSdkContent(turn1) },
+    { role: "assistant", content: "Thanks, I see it." },
+    { role: "user", content: aiSdkContent(turn2) },
+  ];
+  let prompt: { role: string; content: { type: string }[] | string }[] = [];
+  const model = new MockLanguageModelV4({
+    doGenerate: async (opts) => {
+      prompt = opts.prompt as typeof prompt;
+      return { content: [{ type: "text", text: "ok" }], finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } }, warnings: [] } as never;
+    },
+  });
+  await generateText({ model, messages: aiSdkDropOldImages(aiHistory) });
+  const files = prompt.filter((m) => m.role === "user").map((m) => (m.content as { type: string }[]).filter((p) => p.type === "file").length);
+  assert.deepEqual(files, [0, 2], "only the second turn's images reach the model");
 });
 
 await check("server: uiCallingHandler serves the routes as a plain fetch handler, errors included", async () => {

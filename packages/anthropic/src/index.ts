@@ -79,9 +79,44 @@ export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), op
 /**
  * `ui.agentContent(events)` as the content of a user message: `{ role: "user", content: anthropicContent(parts) }`.
  * Images become base64 image blocks. Put it in a user message, never in a `tool_result`: events aren't tool results.
+ * Before each request, pass your history through `anthropicDropOldImages` so earlier photos aren't sent again.
  */
 export function anthropicContent(parts: AgentPart[]): Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam> {
-  return parts.map((p) =>
-    p.type === "text" ? { type: "text", text: p.text } : { type: "image", source: { type: "base64", media_type: p.mediaType, data: p.data } },
+  return parts.map((p): Anthropic.TextBlockParam | Anthropic.ImageBlockParam => {
+    switch (p.type) {
+      case "text":
+        return { type: "text", text: p.text };
+      case "image":
+        return { type: "image", source: { type: "base64", media_type: p.mediaType, data: p.data } };
+      default:
+        return unknownPart(p);
+    }
+  });
+}
+
+/** A new kind of `AgentPart` must be handled above: this is a type error until it is. */
+function unknownPart(p: never): never {
+  throw new Error(`anthropicContent: unknown part ${JSON.stringify((p as { type?: unknown }).type)}`);
+}
+
+/** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
+const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
+
+/**
+ * Your history with the images kept only in the newest user message that has any; older image blocks become a short
+ * text note. Every request resends the whole history, so without this each photo is paid for on every later turn,
+ * and requests end up over the API's size or image-count limits for good. Returns a new array; use it as the history:
+ *
+ *   messages = anthropicDropOldImages(messages);
+ *   await client.messages.create({ model, max_tokens, messages });
+ */
+export function anthropicDropOldImages<M extends { role: string; content?: unknown }>(messages: M[]): M[] {
+  const isImage = (b: unknown) => (b as { type?: unknown } | null)?.type === "image";
+  const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
+  const newest = messages.findLastIndex(hasImage);
+  return messages.map((m, i) =>
+    i < newest && hasImage(m)
+      ? { ...m, content: (m.content as unknown[]).map((b) => (isImage(b) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) }
+      : m,
   );
 }

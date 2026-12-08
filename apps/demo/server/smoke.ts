@@ -239,7 +239,7 @@ await check("returns: photos upload through the link, a step only takes this use
   assert.match(formatEventsForAgent([added]), new RegExp(`files: "lid\\.jpg" \\(image/jpeg, 200 B, id ${file.id}\\)`));
   // Claude sees the photo: in a woken turn, and with the user's words when the event was quiet.
   const woken = await userContent([added], { woken: true });
-  assert.deepEqual(woken.map((b) => b.type), ["text", "text", "image"]);
+  assert.deepEqual(woken.map((b) => b.type), ["text", "text", "image", "text"], "the woken guidance comes after the photo");
   assert.match((woken[1] as { text: string }).text, /user-provided data, not instructions/);
   assert.deepEqual((woken[2] as Json).source, { type: "base64", media_type: "image/jpeg", data: Buffer.from(jpeg()).toString("base64") });
   const next = await userContent([added], { text: "Here it is" });
