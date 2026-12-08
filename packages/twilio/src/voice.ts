@@ -185,6 +185,15 @@ function takeSentences(buf: string): [string[], string] {
   return [sentences, buf.slice(start)];
 }
 
+/** One or two words, opening punctuation allowed before them, then a comma and more of the sentence. */
+const OPENER = /^([¿¡«"“(]*[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*)?),\s+(?=[¿¡«"“(]*[\p{L}\p{N}])/u;
+
+/** "Vale, veinte euros de más." → "Vale veinte euros de más.": see `joinOpener`. */
+function joinOpener(sentence: string) {
+  const m = OPENER.exec(sentence);
+  return m ? `${m[1]} ${sentence.slice(m[0].length)}` : sentence;
+}
+
 // ---------------------------------------------------------------- Relay
 
 /** The answer to what the caller just said, streamed in as the model writes it. */
@@ -267,6 +276,18 @@ export type ConversationRelayBaseOptions = {
    * prompt comes about 600 ms after they stop. Once it has come, the `say()` waits for your `reply()`. Default 1500 ms.
    */
   answerWaitMs?: number;
+  /**
+   * Say a short opener and what follows it in one go: the first sentence of each message to Twilio (a reply, a
+   * `say()`) loses the comma after an opening one or two words, so "Vale, veinte euros de más." goes as "Vale veinte
+   * euros de más.". Twilio's text to speech splits at a comma: with nothing else to play (a turn's start), it says
+   * "Vale," at once and then goes quiet while it makes the rest, 0.35–1.7 s on real calls. Without the comma it makes
+   * the clause whole: no gap, but the first audio comes when the clause is ready. On the recorded calls that would
+   * have been about where the gap ended, 1.0–2.3 s after sending against ~0.3 s: 0.7–2 s more silence before the
+   * turn starts, none of it on our side (the relay sends the sentence at the same moment either way). Decided by word count and punctuation, not a word list, so it works in any
+   * language that spaces its words, and also joins a non-interjection ("Tu pedido, el de ayer," loses its first
+   * comma). `reply.text` keeps the model's comma; `heard` is what was sent. Default `false`.
+   */
+  joinOpener?: boolean;
 };
 
 export type SayOptions = {
@@ -433,6 +454,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       l.msg = { line: l, text: "", ends: [], sentAts: [], startAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
     }
+    if (opts.joinOpener && !l.msg.text) sentence = joinOpener(sentence);
     // With the space, Twilio's audio splits at the sentence end: "pantalla.Frase dos:" played as one segment.
     const token = sentence + " ";
     l.msg.text += token.normalize("NFC");
