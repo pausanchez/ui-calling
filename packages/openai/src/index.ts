@@ -1,5 +1,4 @@
 import type { AgentPart, ToolRun, UiCalling, Who } from "@ui-calling/core";
-import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 type Filter = (toolName: string) => boolean;
 /**
@@ -120,6 +119,16 @@ function unknownPart(fn: string, p: never): never {
 /** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
 const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
 
+/** What replaces an image whose file is gone (`removed`). The label before it still names the file. */
+const IMAGE_NO_LONGER_AVAILABLE =
+  "[That image is no longer available, so it is no longer attached: don't rely on what it showed; ask the user if you still need it.]";
+
+/** `…DropOldImages` options: `keep` images in the newest message (default 4); `removed` file IDs, from `ui.removedImages(history)`, become a note. */
+type DropOptions = { keep?: number; removed?: Iterable<string> };
+
+/** The file ID in the label `ui.agentContent` puts just before each image (`Image <id> "<name>", …`); core reads the same. */
+const labelFileId = (block: unknown) => /^Image ([A-Za-z0-9_-]+) "/.exec(String((block as { text?: unknown } | undefined)?.text ?? ""))?.[1];
+
 /**
  * Your Responses API input items with the images kept only in the newest user message that has any, and at most the
  * last `keep` (default 4, as `maxImages`) in it; older `input_image` parts become a short `input_text` note. Every
@@ -135,7 +144,7 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
  * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function openaiResponsesDropOldImages<M extends object>(items: M[], opts: DropOldImagesOptions = {}): M[] {
+export function openaiResponsesDropOldImages<M extends object>(items: M[], opts: DropOptions = {}): M[] {
   return dropOldImages("openaiResponsesDropOldImages", items, opts, "input_image", "input_text");
 }
 
@@ -151,14 +160,14 @@ export function openaiResponsesDropOldImages<M extends object>(items: M[], opts:
  * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
  * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function openaiChatDropOldImages<M extends object>(messages: M[], opts: DropOldImagesOptions = {}): M[] {
+export function openaiChatDropOldImages<M extends object>(messages: M[], opts: DropOptions = {}): M[] {
   return dropOldImages("openaiChatDropOldImages", messages, opts, "image_url", "text");
 }
 
-function dropOldImages<M extends object>(fn: string, messages: M[], { keep = 4, removed }: DropOldImagesOptions, imageType: string, textType: string): M[] {
+function dropOldImages<M extends object>(fn: string, messages: M[], { keep = 4, removed }: DropOptions, imageType: string, textType: string): M[] {
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`${fn}: keep must be a whole number, 0 or more (got ${keep})`);
   const gone = new Set(removed ?? []);
-  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(labelFileId(blocks[j - 1]) ?? "");
   const isImage = (b: unknown) => (b as { type?: unknown } | null)?.type === imageType;
   const blocksOf = (m: M) => {
     const { role, content } = m as { role?: unknown; content?: unknown };

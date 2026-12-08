@@ -95,6 +95,8 @@ export interface UiStore {
   getFile?(id: string): Promise<{ file: UiFile; bytes: Uint8Array } | undefined>;
   listFiles?(sessionId: string): Promise<UiFile[]>;
   deleteFile?(id: string): Promise<void>;
+  /** Optional: whether a file is stored, without reading its bytes. `ui.removedImages` uses it before every model call; without it, `getFile`. */
+  fileExists?(id: string): Promise<boolean>;
   /**
    * Optional: delete matching sessions with their events and files, for a deletion request or a retention
    * policy. `ui.forget(...)` needs it. Returns how many of each it deleted.
@@ -215,6 +217,10 @@ export class MemoryStore implements UiStore {
 
   async deleteFile(id: string) {
     this.files.delete(id);
+  }
+
+  async fileExists(id: string) {
+    return this.files.has(id);
   }
 
   async forget(filter: ForgetFilter) {

@@ -133,7 +133,7 @@ What it does for you:
 - **Downscales on the phone.** Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge at 85 % quality: a 3–5 MB phone photo goes up as a few hundred KB, which is about what the model reads anyway. A HEIC the browser can decode becomes a JPEG the model can see. The re-encode drops EXIF, GPS location included; a small JPEG is sent as it is only when it has no metadata and re-encoding would make it bigger. A file the browser can't decode (HEIC, outside Safari) goes up as it is. Animated WebP or APNG lose their animation, and transparency is flattened onto white.
 - **Retries safely.** Each photo gets a retry key. When an upload doesn't get through, its tile stays with **Try again**, which resends the same file with the same key, so a response lost on the way back never stores the photo twice. Its ✕ deletes it on the server too, so a photo stored without an answer doesn't keep the slot full.
 
-By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
+By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it: an upload of this link, or a resumed draft's photo uploaded through an earlier link of the same user to the same surface. A completed link's files are what the user sent: a newer link shows them but can't delete them. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
 
 ## 4. The agent sees the photo
 
@@ -165,12 +165,14 @@ Whatever the SDK, when the history already ends in a user message (a turn that e
 
 | Adapter | Content | Trim the history |
 |---|---|---|
-| `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages)` |
-| `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages)` |
-| `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input)` |
-| `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages)` |
-| `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages)` |
-| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents)` in an async `beforeModelCallback` |
+| `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages, { removed })` |
+| `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages, { removed })` |
+| `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input, { removed })` |
+| `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages, { removed })` |
+| `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages, { removed })` |
+| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents, { removed })` in an async `beforeModelCallback` |
+
+`removed` is `await ui.removedImages(history)` on the same history, just before (below).
 
 Pass the events from `ui.events` (the cursor) or `onEvent`, not ones you built or edited: only files recorded on the events are loaded. The guide's "Wiring the agent" has each adapter's whole loop.
 
@@ -180,7 +182,7 @@ What the model gets:
 - **Everything else is a note on the event's line** ("you can't see it: ask the user what it shows, or say a person will review it"): a PDF or HEIC, a file over 3.75 MB, one removed since, one the store can't read, the files past `maxImages`, and every file with `images: false`. The agent still knows a file came and what it's called, so it asks instead of guessing.
 - **Text-only models:** still use `ui.agentContent`, with `{ images: false }`: every file gets the note, so the agent knows there's a file it can't see, and no file is loaded. Its result is then one text part (`parts[0].text`). Don't keep `formatEventsForAgent` for this: it lists the file's name and type without the note, and the model may describe a photo it never saw.
 
-**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. Pass `{ removed: await ui.removedImages(history) }` too: it finds the images still attached by their labels, checks the store, and each `…DropOldImages` turns those whose file is gone (the user tapped ✕ on the screen, or a retention policy deleted it) into a note saying it's no longer available, even in the newest message, so the agent stops describing a photo the user took back. A store that can't be read leaves the image. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
+**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. Pass `{ removed: await ui.removedImages(history) }` too: it finds the images that would be sent by their labels, checks that each file still exists (without loading it, when the store has `fileExists`), and each `…DropOldImages` turns those whose file is gone (the user tapped ✕ on the screen, or a retention policy deleted it) into a note saying it's no longer available, even in the newest message, so the agent stops describing a photo the user took back. A store that can't be read leaves the image. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
 
 ## 5. On a phone call
 

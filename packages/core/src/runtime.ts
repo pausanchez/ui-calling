@@ -1471,11 +1471,18 @@ export function createUiCalling(opts: UiCallingOptions) {
       return sessionFile(await verifiedSession(token), id);
     },
 
-    /** Remove a file uploaded through this link, e.g. when the user takes a photo back. Never one from an earlier link. */
+    /**
+     * Remove a file, e.g. when the user takes a photo back: one uploaded through this link, or a resumed draft's
+     * photo, uploaded through an earlier link of the same user to the same surface that was never completed. A file
+     * of a completed earlier link is part of what the user sent: a newer link can show it, never delete it. Another
+     * user's or another surface's is `not_found`.
+     */
     async deleteFile(token: string, id: string) {
       const session = await verifiedSession(token);
       const { file } = await sessionFile(session, id);
-      if (file.sessionId !== session.id) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
+      if (file.sessionId !== session.id && (await store.getSession(file.sessionId))?.status === "completed") {
+        throw atSession(new UiCallingError("not_found", "Unknown file"), session);
+      }
       await store.deleteFile!(file.id);
     },
 
@@ -1602,11 +1609,13 @@ export function createUiCalling(opts: UiCallingOptions) {
      *
      *   messages = anthropicDropOldImages(messages, { removed: await ui.removedImages(messages) });
      *
-     * Takes any SDK's history: it finds each image by the label `agentContent` put just before it. A store that
+     * Takes any SDK's history: it finds each image by the label `agentContent` put just before it. It checks only
+     * the images that would be sent (the newest message's, up to `keep`, default 4: pass the same `keep` as to
+     * `…DropOldImages`), and only that each file exists (`store.fileExists`, or `getFile` without it). A store that
      * can't be read leaves the image as it is.
      */
-    removedImages(history: unknown): Promise<Set<string>> {
-      return removedImages(store, history);
+    removedImages(history: unknown, opts: { keep?: number } = {}): Promise<Set<string>> {
+      return removedImages(store, history, opts.keep ?? 4);
     },
 
     /**
@@ -1965,49 +1974,49 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
   return parts;
 }
 
-/** The start of the label `agentContent` puts just before each image: `Image <file ID> "<name>", from the …`. */
+/**
+ * The start of the label `agentContent` puts just before each image: `Image <file ID> "<name>", from the …`.
+ * Each adapter's `…DropOldImages` reads the same pattern to know which file an image block is: change them together.
+ */
 const IMAGE_LABEL = /^Image ([A-Za-z0-9_-]+) "/;
 
-/** The file ID an image's label names, or undefined for any other text. Adapters use it to find which file an image block is. */
-export function imageLabelFileId(text: unknown): string | undefined {
-  return typeof text === "string" ? IMAGE_LABEL.exec(text)?.[1] : undefined;
-}
-
-/** Options of every adapter's `…DropOldImages`. */
-export type DropOldImagesOptions = {
-  /** Images kept in the newest user message that has any, counted from its end. Default 4, as `maxImages`. */
-  keep?: number;
-  /** File IDs whose images are gone: `await ui.removedImages(history)`. Those become a note wherever they are. */
-  removed?: Iterable<string>;
-};
-
-/** What replaces an image whose file is gone (`…DropOldImages` with `removed`). The label before it still names the file. */
-export const IMAGE_NO_LONGER_AVAILABLE =
-  "[That image is no longer available, so it is no longer attached: don't rely on what it showed; ask the user if you still need it.]";
-
-/** The label IDs, in any SDK's history, that sit just before a block without text (an image still attached). */
-function attachedImageIds(history: unknown, out = new Set<string>(), seen = new Set<object>()): Set<string> {
-  if (typeof history !== "object" || history === null || seen.has(history)) return out;
-  seen.add(history);
-  if (Array.isArray(history)) {
-    history.forEach((b, j) => {
-      const id = imageLabelFileId((b as { text?: unknown } | null)?.text);
-      const next = history[j + 1] as { text?: unknown } | null | undefined;
-      if (id && typeof next === "object" && next !== null && next.text === undefined) out.add(id);
+/** Labels whose next block has no text, i.e. an image still attached (a note in its place has text), in order. */
+function attachedImageIds(node: unknown, out: string[] = [], seen = new Set<object>()): string[] {
+  if (typeof node !== "object" || node === null || seen.has(node)) return out;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    node.forEach((b, j) => {
+      const text = (b as { text?: unknown } | null)?.text;
+      const id = typeof text === "string" ? IMAGE_LABEL.exec(text)?.[1] : undefined;
+      const next = node[j + 1] as { text?: unknown } | null | undefined;
+      if (id && typeof next === "object" && next !== null && next.text === undefined) out.push(id);
     });
   }
-  for (const v of Object.values(history)) if (typeof v === "object") attachedImageIds(v, out, seen);
+  for (const v of Object.values(node)) if (typeof v === "object") attachedImageIds(v, out, seen);
   return out;
 }
 
-async function removedImages(store: UiStore, history: unknown): Promise<Set<string>> {
+/**
+ * Checks only what `…DropOldImages` would send: the images in the newest message that still has one attached, from
+ * its end, until `keep` are found stored. A removed one doesn't use up `keep`, so the one before it would be sent: it's
+ * checked too. Images in older messages become notes anyway.
+ */
+async function removedImages(store: UiStore, history: unknown, keep: number): Promise<Set<string>> {
+  if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`removedImages: keep must be a whole number, 0 or more (got ${keep})`);
   const removed = new Set<string>();
-  if (!store.getFile) return removed;
-  for (const id of attachedImageIds(history)) {
+  if (!Array.isArray(history) || (!store.fileExists && !store.getFile)) return removed;
+  let ids: string[] = [];
+  for (let i = history.length - 1; i >= 0 && !ids.length; i--) ids = attachedImageIds(history[i]);
+  let present = 0;
+  for (let j = ids.length - 1; j >= 0 && present < keep; j--) {
+    const id = ids[j]!;
+    if (removed.has(id)) continue;
     try {
-      if (!(await store.getFile(id))) removed.add(id);
+      // Existence only, when the store can: this runs before every model call.
+      if (store.fileExists ? await store.fileExists(id) : await store.getFile!(id)) present++;
+      else removed.add(id);
     } catch {
-      // Unreadable right now: not known to be gone, so the image stays.
+      present++; // unreadable right now: not known to be gone, so the image stays
     }
   }
   return removed;

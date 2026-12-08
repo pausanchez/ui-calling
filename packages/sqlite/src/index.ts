@@ -42,6 +42,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     getFile: lazy("getFile"),
     listFiles: lazy("listFiles"),
     deleteFile: lazy("deleteFile"),
+    fileExists: lazy("fileExists"),
     forget: lazy("forget"),
     claimEventKey: lazy("claimEventKey"),
     finishEventKey: lazy("finishEventKey"),
@@ -134,6 +135,7 @@ function open(path: string) {
     fileById: db.prepare("SELECT json, bytes FROM ui_files WHERE id = ?"),
     filesBySession: db.prepare("SELECT json FROM ui_files WHERE session_id = ? ORDER BY seq"),
     deleteFile: db.prepare("DELETE FROM ui_files WHERE id = ?"),
+    fileExists: db.prepare("SELECT 1 FROM ui_files WHERE id = ?"),
     deleteEventsOf: db.prepare("DELETE FROM ui_events WHERE session_id = ?"),
     deleteFilesOf: db.prepare("DELETE FROM ui_files WHERE session_id = ?"),
     deleteSession: db.prepare("DELETE FROM ui_sessions WHERE id = ?"),
@@ -261,6 +263,9 @@ function open(path: string) {
     },
     async deleteFile(id: string) {
       q.deleteFile.run(id);
+    },
+    async fileExists(id: string) {
+      return q.fileExists.get(id) !== undefined;
     },
     async claimEventKey(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim> {
       const now = Date.now();

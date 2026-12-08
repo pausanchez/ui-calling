@@ -1,6 +1,5 @@
 import { BaseTool, BaseToolset, type Context, type ReadonlyContext, type RunAsyncToolRequest } from "@google/adk";
 import type { AgentPart, SurfaceLink, ToolSpec, UiCalling, Who } from "@ui-calling/core";
-import { IMAGE_NO_LONGER_AVAILABLE, imageLabelFileId, type DropOldImagesOptions } from "@ui-calling/core";
 
 /**
  * Pass as `stateDelta` on a turn a screen event started: `runner.runAsync({ userId, sessionId, newMessage, stateDelta: WOKEN_TURN })`.
@@ -112,6 +111,16 @@ function unknownPart(p: never): never {
 /** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
 const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
 
+/** What replaces an image whose file is gone (`removed`). The label before it still names the file. */
+const IMAGE_NO_LONGER_AVAILABLE =
+  "[That image is no longer available, so it is no longer attached: don't rely on what it showed; ask the user if you still need it.]";
+
+/** `…DropOldImages` options: `keep` images in the newest message (default 4); `removed` file IDs, from `ui.removedImages(history)`, become a note. */
+type DropOptions = { keep?: number; removed?: Iterable<string> };
+
+/** The file ID in the label `ui.agentContent` puts just before each image (`Image <id> "<name>", …`); core reads the same. */
+const labelFileId = (block: unknown) => /^Image ([A-Za-z0-9_-]+) "/.exec(String((block as { text?: unknown } | undefined)?.text ?? ""))?.[1];
+
 /**
  * The contents of a model request with the images kept only in the newest user content that has any, and at most the
  * last `keep` (default 4, as `maxImages`) in it; older image parts (`inlineData` or `fileData`) become a short text note. ADK sends the session's
@@ -124,7 +133,7 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
 // `parts?: unknown`: genai types a content's role and parts as optional, so `request.contents` passes as it is.
-export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4, removed }: DropOldImagesOptions = {}): C[] {
+export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4, removed }: DropOptions = {}): C[] {
   // Inline bytes, as adkContent makes them, or a file reference you added yourself: both are billed on every call.
   const isImage = (p: unknown) => {
     const part = p as { inlineData?: { mimeType?: unknown }; fileData?: { mimeType?: unknown } } | null;
@@ -133,7 +142,7 @@ export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(c
   };
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`adkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
   const gone = new Set(removed ?? []);
-  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(imageLabelFileId((blocks[j - 1] as { text?: unknown } | undefined)?.text) ?? "");
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(labelFileId(blocks[j - 1]) ?? "");
   const hasImage = (c: C) => c.role === "user" && Array.isArray(c.parts) && c.parts.some(isImage);
   const newest = contents.findLastIndex(hasImage);
   // Counted back from the end of the newest image content, so `keep` holds even when one content carries several batches.

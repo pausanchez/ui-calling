@@ -153,6 +153,9 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     async deleteFile(id: string) {
       await q("DELETE FROM ui_files WHERE id = $1", [id]);
     },
+    async fileExists(id: string) {
+      return (await q("SELECT 1 FROM ui_files WHERE id = $1", [id])).rows.length > 0;
+    },
 
     // One statement: a pool may run each query on a different connection, so BEGIN … COMMIT across calls wouldn't hold.
     async forget(filter: ForgetFilter): Promise<ForgetResult> {

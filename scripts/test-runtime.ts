@@ -625,6 +625,10 @@ await check("files: a draft can use the same user's uploads from an earlier link
   const theirs = ((await (await put(other, png())).json()) as { file: { id: string } }).file.id;
   await assert.rejects(withFiles.emit(later, "photos_added", { photos: [earlier, theirs] }), (err: { reason: string }) => err.reason === "unknown_file");
   assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${theirs}`))).status, 404);
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${theirs}`, { method: "DELETE" }))).status, 404, "nor delete it");
+  // ✕ on the resumed draft's photo deletes it, though an earlier link uploaded it (UIC-38).
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`, { method: "DELETE" }))).status, 200);
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${first}/files/${earlier}`))).status, 404, "gone for every link");
 });
 
 await check("dev routes: open a screen for a test user and read what the agent would, only when asked for and on localhost", async () => {
@@ -671,13 +675,14 @@ await check("hardening: screen text can't fake lines or close <ui_events>, and o
   assert.equal((await ui.runTool("show_note", {}, { conversationId: "c20", subject: "user-20" }, (n) => n !== "show_note")).ok, false);
 });
 
-await check("files: a newer link can show an earlier upload but not delete it", async () => {
+await check("files: a newer link can show a completed link's upload but not delete it", async () => {
   const first = await claimLink();
   const earlier = ((await (await put(first, png())).json()) as { file: { id: string } }).file.id;
+  await withFiles.emit(first, "completed"); // what the user sent, not a draft
   const later = await claimLink();
   const del = await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`, { method: "DELETE" }));
   assert.equal(del.status, 404);
-  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${first}/files/${earlier}`))).status, 200, "still there");
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`))).status, 200, "still there");
 });
 
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {

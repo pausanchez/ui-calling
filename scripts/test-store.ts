@@ -95,8 +95,10 @@ async function contract(name: string, store: UiStore) {
     assert.deepEqual([...got!.bytes], [1, 2, 3]);
     assert.equal(got!.file.name, "f1.png");
     assert.deepEqual((await store.listFiles!("s-a")).map((f) => f.id), ["f1", "f3"]);
+    assert.equal(await store.fileExists!("f1"), true);
     await store.deleteFile!("f1");
     assert.equal(await store.getFile!("f1"), undefined);
+    assert.equal(await store.fileExists!("f1"), false);
     assert.deepEqual((await store.listFiles!("s-a")).map((f) => f.id), ["f3"]);
   });
 
