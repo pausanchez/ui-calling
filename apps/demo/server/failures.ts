@@ -1,2 +1,5 @@
-/** Demo switches to simulate third-party outages, and a chat whose last message is over 24 hours old. */
-export const failures = { ordersApi: false, carrierApi: false, schedulingApi: false, serviceWindowClosed: false };
+/**
+ * Demo switches to simulate third-party outages, a chat whose last message is over 24 hours old, and uploads whose
+ * answer is lost after the server stored them (the e2e tests use it where the browser can't drop just the answer).
+ */
+export const failures = { ordersApi: false, carrierApi: false, schedulingApi: false, serviceWindowClosed: false, uploadAnswerLost: false };

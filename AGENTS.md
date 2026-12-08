@@ -23,6 +23,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 | `scripts/test-guarantees.ts` | What the runtime promises when things fail (retried events, crashes mid-action, storage failing after a handler, stale links and drafts), on every store. A change to `emit`, the store interface or the event route keeps these passing |
 | `scripts/test-api.ts` | The frozen contract (GUIDE.md, "What's stable"): each package's exports and the runtime's methods, pinned in `scripts/api.json`. Removing or renaming fails it; to add on purpose, run it with `--update` |
 | `packages/cli` | `ui-calling` CLI, `registry/` (blocks, parts and tokens), `templates/` (`ui-calling new`, `--template steps`), `GUIDE.md`, `recipes/` (`ui-calling guide <recipe>`) |
+| `e2e`, `playwright.config.ts` | End-to-end tests: Playwright drives the demo's screens on WebKit (iPhone) and Chromium (`npm run test:e2e`) |
 | `apps/demo` | Simulated WhatsApp chat + order status, returns, shift picker (PIN) and job application surfaces + Claude or scripted agent |
 
 ## Commands
@@ -31,6 +32,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 npm install
 npm test                   # typecheck + generator test + in-process demo smoke test (no ports, no API key)
 npm run typecheck          # the whole monorepo, including registry blocks and templates
+npm run test:e2e           # Playwright on WebKit (iPhone) and Chromium drives the demo's screens ("Verifying changes")
 npm run dev                # demo at http://localhost:5173 (API on 8787); reads ANTHROPIC_API_KEY from .env
 npm run dev:whatsapp       # the same, reachable from a real WhatsApp number: tunnel + Meta webhook (docs/getting-started.md, "On your own WhatsApp")
 ```
@@ -112,8 +114,21 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
    ```
 
 3. For UI changes, open the link at a 375px width and check both locales.
+
 4. If a real WhatsApp number gets no reply, read the `WhatsApp` line the API prints at startup first: it names an expired token or a webhook pointing at an old tunnel. A webhook with a bad signature logs `webhook rejected`.
 
 `UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
 
-`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path.
+`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back.
+
+### End to end, in a browser
+
+`npm run test:e2e` drives the demo's screens the way a phone would, with no approval and no API key: Playwright on WebKit (Safari's engine, iPhone at 375 px, touch) and Chromium (mobile). The first run needs the browsers: `npx playwright install webkit chromium` (no sudo on macOS).
+
+- It starts its own demo on ports 5179 (screens) and 8797 (API), with the scripted agent and an in-memory database, so it runs beside `npm run dev`. Set `E2E_WEB_PORT` and `E2E_API_PORT` if those are taken.
+- Tests live in `e2e/`. Each gets a link from the chat API like the curl flow above (`askForScreen` in `e2e/demo.ts`), opens it, then checks what the server stored and what the agent's timeline shows. `e2e/jpeg.ts` builds photo fixtures in code: no real photos in the repo.
+- One project only: `npx playwright test --project webkit-iphone`; one test: add `-g "lost upload"`.
+- Tap with `.tap()`, not `.click()`: WebKit's touch emulation refuses mouse clicks on the sticky action bar.
+- WebKit doesn't let `page.route` read a file upload's body, so `route.fetch()` sends it empty. To lose an upload's answer after the server stored it, Chromium can `route.fetch()` then `abort()`; on WebKit, turn on the demo's `uploadAnswerLost` switch.
+- When a test fails, the output names the assertion (expected vs received) and a screenshot under `test-results/<test>-<project>/`, with `error-context.md` (the page's accessibility tree at the failure) and a `trace.zip`: `npx playwright show-trace <path>` replays every step with the network. In CI the same files are the `playwright-report` artifact of the E2E workflow.
+- It's kept out of `npm test`: it needs browsers installed, which `npm test` doesn't, and it takes about 20 s more.

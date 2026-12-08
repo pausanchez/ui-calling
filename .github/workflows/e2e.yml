@@ -1,0 +1,56 @@
+# End-to-end tests (npm run test:e2e): Playwright drives the demo's screens on WebKit (iPhone) and Chromium (mobile).
+# Its own workflow, separate from ci.yml: it installs browsers and takes longer. No secrets: the demo runs its scripted agent.
+name: E2E
+
+# Docs-only changes skip it: no Markdown file feeds these tests.
+on:
+  pull_request:
+    paths-ignore: ["**/*.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md"]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels the run it makes obsolete. Runs on main are never cancelled, so every merge
+# keeps its own result: they group by commit, because a group holds only one pending run and would drop
+# the middle one of three quick merges even without cancel-in-progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - id: pw
+        run: echo "version=$(node -p 'require("@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+      # The browsers come from the cache; the system libraries WebKit needs are installed every time.
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps webkit chromium
+      - if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright install-deps webkit chromium
+      - run: npm run test:e2e
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
