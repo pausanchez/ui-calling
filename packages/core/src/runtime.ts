@@ -624,8 +624,36 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (found.some(([, f]) => !f)) {
       throw atSession(new UiCallingError("invalid_payload", "A file isn't one this user uploaded to this screen", 400, false, "unknown_file"), session);
     }
+    await lend(session, found.map(([, f]) => f!.file));
     const byId = new Map(found.map(([id, f]) => [id, fileRef(f!.file)]));
     return ids((f) => !redact.includes(f)).map((id) => byId.get(id)!);
+  }
+
+  /**
+   * Note on each earlier link that this one uses its files (redacted fields included), so `deleteFile` can tell a
+   * draft's photo from one the user sent: once this link completes, they're part of what it sent.
+   */
+  async function lend(session: UiSession, files: UiFile[]) {
+    const byOwner = new Map<string, string[]>();
+    for (const f of files) if (f.sessionId !== session.id) byOwner.set(f.sessionId, [...(byOwner.get(f.sessionId) ?? []), f.id]);
+    for (const [ownerId, ids] of byOwner) {
+      const lent = { ...(await store.getSession(ownerId))?.lentFiles };
+      const missing = ids.filter((id) => !lent[id]?.includes(session.id));
+      if (!missing.length) continue;
+      for (const id of missing) lent[id] = [...(lent[id] ?? []), session.id];
+      await store.updateSession(ownerId, { lentFiles: lent });
+    }
+  }
+
+  /** Whether a file is part of what the user sent: its link completed, or a later link that used it did. */
+  async function sentFile(file: UiFile, deleting: UiSession) {
+    const owner = file.sessionId === deleting.id ? deleting : await store.getSession(file.sessionId);
+    if (!owner) return false;
+    if (owner.id !== deleting.id && owner.status === "completed") return true;
+    for (const id of owner.lentFiles?.[file.id] ?? []) {
+      if (id !== deleting.id && (await store.getSession(id))?.status === "completed") return true;
+    }
+    return false;
   }
 
   /**
@@ -1473,16 +1501,16 @@ export function createUiCalling(opts: UiCallingOptions) {
 
     /**
      * Remove a file, e.g. when the user takes a photo back: one uploaded through this link, or a resumed draft's
-     * photo, uploaded through an earlier link of the same user to the same surface that was never completed. A file
-     * of a completed earlier link is part of what the user sent: a newer link can show it, never delete it. Another
-     * user's or another surface's is `not_found`.
+     * photo, uploaded through an earlier link of the same user to the same surface. A file the user sent (its link
+     * completed, or a later link that used it in an event did) can still be shown, never deleted. Another user's or
+     * another surface's is `not_found`.
      */
     async deleteFile(token: string, id: string) {
       const session = await verifiedSession(token);
       const { file } = await sessionFile(session, id);
-      if (file.sessionId !== session.id && (await store.getSession(file.sessionId))?.status === "completed") {
-        throw atSession(new UiCallingError("not_found", "Unknown file"), session);
-      }
+      // Accepted race: a link completing between this check and the delete. Only the same user, with two links of
+      // the same screen open at once, could hit it, and only for a photo they're taking back on the other one.
+      if (await sentFile(file, session)) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
       await store.deleteFile!(file.id);
     },
 

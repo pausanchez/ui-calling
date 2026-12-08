@@ -685,6 +685,22 @@ await check("files: a newer link can show a completed link's upload but not dele
   assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`))).status, 200, "still there");
 });
 
+await check("files: a photo a resumed draft sent can't be deleted by any later link, nor by the link that uploaded it (UIC-38)", async () => {
+  const del = (t: string, id: string) => filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${id}`, { method: "DELETE" }));
+  const a = await claimLink(); // uploads P and Q, never completes
+  const p = ((await (await put(a, png())).json()) as { file: { id: string } }).file.id;
+  const q = ((await (await put(a, png())).json()) as { file: { id: string } }).file.id;
+  const b = await claimLink(); // resumes the draft: sends P, then completes
+  await withFiles.emit(b, "photos_added", { photos: [p] });
+  const c = await claimLink(); // a later (or leaked) link, before B completes: still a draft's photo
+  await withFiles.emit(b, "completed");
+  assert.equal((await del(c, p)).status, 404, "sent: a later link can't delete it");
+  assert.equal((await del(a, p)).status, 404, "nor the link that uploaded it");
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${c}/files/${p}`))).status, 200, "still there, and shown");
+  // Q was never sent: the draft's leftover can still be taken back.
+  assert.equal((await del(c, q)).status, 200);
+});
+
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {
   const screen = (name: string, abandonAfterMs?: number | false) =>
     defineSurface({ name, description: "x", input: z.object({}), data: z.object({}), events: {}, abandonAfterMs });

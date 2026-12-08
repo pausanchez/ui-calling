@@ -29,6 +29,11 @@ export type UiSession = {
    * applied over `resolve`'s data wherever the screen gets data. `revision` counts the updates; `at` is the last one.
    */
   live?: LiveState;
+  /**
+   * Files uploaded through this link that a later link of the same user used in an event (a resumed draft): file ID →
+   * those links' session IDs. Once one of them completes, the file is what the user sent, and no link deletes it.
+   */
+  lentFiles?: Record<string, string[]>;
 };
 
 /** What `ui.update` has set on a session: see `UiSession.live`. */
