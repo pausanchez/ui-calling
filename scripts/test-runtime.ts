@@ -701,6 +701,37 @@ await check("files: a photo a resumed draft sent can't be deleted by any later l
   assert.equal((await del(c, q)).status, 200);
 });
 
+await check("files: two links using the same photo at once, on a slow store, both count: once one completes, no link deletes it (UIC-38)", async () => {
+  // Every store call waits a few ms, so the two events' reads and writes interleave.
+  const slow = new MemoryStore();
+  for (const k of Object.getOwnPropertyNames(MemoryStore.prototype)) {
+    const fn = (slow as unknown as Record<string, unknown>)[k];
+    if (typeof fn !== "function" || k === "constructor") continue;
+    (slow as unknown as Record<string, unknown>)[k] = async (...args: unknown[]) => {
+      await new Promise((r) => setTimeout(r, 1 + Math.random() * 4));
+      return (fn as (...a: unknown[]) => unknown).apply(slow, args);
+    };
+  }
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store: slow,
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-slow", subject: "user-slow" })).url);
+  for (let run = 0; run < 5; run++) {
+    const a = await link();
+    const [p, q] = [await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) }), await ui.upload(a, "photos", { name: "q.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) })];
+    const [b, c] = [await link(), await link()];
+    // B uses P and Q in two events at once, while C (a leaked link) uses P too.
+    await Promise.all([ui.emit(b, "photos_added", { photos: [p.id] }), ui.emit(b, "photos_added", { photos: [q.id] }), ui.emit(c, "photos_added", { photos: [p.id] })]);
+    await ui.emit(b, "completed");
+    for (const id of [p.id, q.id]) {
+      await assert.rejects(ui.deleteFile(c, id), (err: { code: string }) => err.code === "not_found", `run ${run}: sent, so C can't delete it`);
+      await assert.rejects(ui.deleteFile(a, id), (err: { code: string }) => err.code === "not_found", `run ${run}: nor A`);
+    }
+  }
+});
+
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {
   const screen = (name: string, abandonAfterMs?: number | false) =>
     defineSurface({ name, description: "x", input: z.object({}), data: z.object({}), events: {}, abandonAfterMs });

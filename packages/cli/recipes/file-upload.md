@@ -60,7 +60,7 @@ export const receiptPhotoImpl = implement(receiptPhoto, {
 });
 ```
 
-**If the screen keeps a draft** (the user can stop and a new link resumes it, recipe `multistep-form`), save the IDs in the draft, and let `resolve` show the draft's photos plus anything uploaded through this link since. Uploads through an earlier link of the same surface are still this user's, so the step accepts them again:
+**If the screen keeps a draft** (the user can stop and a new link resumes it, recipe `multistep-form`), save the IDs in the draft, and let `resolve` show the draft's photos plus anything uploaded through this link since. Uploads through an earlier link of the same surface are still this user's, so the step accepts them again. Send them in one of the event's `files` fields, as below, not in a plain field read with `ctx.files(ids)`: the runtime knows a photo was sent, and stops any link from deleting it, only from the events' `files` once the link completes:
 
 ```ts
 resolve: async ({ id }, ctx) => {
@@ -133,7 +133,7 @@ What it does for you:
 - **Downscales on the phone.** Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge at 85 % quality: a 3–5 MB phone photo goes up as a few hundred KB, which is about what the model reads anyway. A HEIC the browser can decode becomes a JPEG the model can see. The re-encode drops EXIF, GPS location included; a small JPEG is sent as it is only when it has no metadata and re-encoding would make it bigger. A file the browser can't decode (HEIC, outside Safari) goes up as it is. Animated WebP or APNG lose their animation, and transparency is flattened onto white.
 - **Retries safely.** Each photo gets a retry key. When an upload doesn't get through, its tile stays with **Try again**, which resends the same file with the same key, so a response lost on the way back never stores the photo twice. Its ✕ deletes it on the server too, so a photo stored without an answer doesn't keep the slot full.
 
-By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it: an upload of this link, or a resumed draft's photo uploaded through an earlier link of the same user to the same surface. A photo the user sent (its link completed, or a later link that used it in an event completed) is shown but never deleted, by any link. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
+By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it: an upload of this link, or a resumed draft's photo uploaded through an earlier link of the same user to the same surface. A photo the user sent (its link completed, or a completed link of the same user and surface recorded it in an event's `files`) is shown but never deleted, by any link. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
 
 ## 4. The agent sees the photo
 

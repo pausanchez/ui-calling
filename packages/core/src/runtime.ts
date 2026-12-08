@@ -624,34 +624,35 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (found.some(([, f]) => !f)) {
       throw atSession(new UiCallingError("invalid_payload", "A file isn't one this user uploaded to this screen", 400, false, "unknown_file"), session);
     }
-    await lend(session, found.map(([, f]) => f!.file));
     const byId = new Map(found.map(([id, f]) => [id, fileRef(f!.file)]));
     return ids((f) => !redact.includes(f)).map((id) => byId.get(id)!);
   }
 
   /**
-   * Note on each earlier link that this one uses its files (redacted fields included), so `deleteFile` can tell a
-   * draft's photo from one the user sent: once this link completes, they're part of what it sent.
+   * Whether a file is part of what the user sent: its link completed, or a completed link of the same user and surface
+   * recorded an event with it (a resumed draft's). Worked out from the recorded events, which are only ever appended,
+   * so two links using the file at once can't lose a use. An event that holds files in a `redact`ed field doesn't list
+   * them: one in a completed link protects every file of that user and surface. Without `listSessions` the store can't
+   * say who used a file, so only the link that uploaded it may delete it, as before resumed drafts could.
    */
-  async function lend(session: UiSession, files: UiFile[]) {
-    const byOwner = new Map<string, string[]>();
-    for (const f of files) if (f.sessionId !== session.id) byOwner.set(f.sessionId, [...(byOwner.get(f.sessionId) ?? []), f.id]);
-    for (const [ownerId, ids] of byOwner) {
-      const lent = { ...(await store.getSession(ownerId))?.lentFiles };
-      const missing = ids.filter((id) => !lent[id]?.includes(session.id));
-      if (!missing.length) continue;
-      for (const id of missing) lent[id] = [...(lent[id] ?? []), session.id];
-      await store.updateSession(ownerId, { lentFiles: lent });
-    }
-  }
-
-  /** Whether a file is part of what the user sent: its link completed, or a later link that used it did. */
   async function sentFile(file: UiFile, deleting: UiSession) {
     const owner = file.sessionId === deleting.id ? deleting : await store.getSession(file.sessionId);
     if (!owner) return false;
     if (owner.id !== deleting.id && owner.status === "completed") return true;
-    for (const id of owner.lentFiles?.[file.id] ?? []) {
-      if (id !== deleting.id && (await store.getSession(id))?.status === "completed") return true;
+    if (!store.listSessions) return owner.id !== deleting.id;
+    const events = impls.get(deleting.surface)?.surface.events ?? {};
+    const hidesFiles = (type: string) => {
+      const def = Object.hasOwn(events, type) ? (events[type] as { files?: readonly string[]; redact?: readonly string[] }) : undefined;
+      return Boolean(def?.files?.some((f) => def.redact?.includes(f)));
+    };
+    const completed = (await store.listSessions({ status: "completed", subject: deleting.subject })).filter(
+      (s) => s.status === "completed" && s.subject === deleting.subject && s.surface === deleting.surface && s.id !== deleting.id,
+    );
+    for (const s of completed) {
+      for (const e of await store.listEvents({ sessionId: s.id })) {
+        if (e.at < file.at) continue; // recorded before the upload: it can't hold it
+        if (e.files?.some((f) => f.id === file.id) || (e.kind === "domain" && hidesFiles(e.type))) return true;
+      }
     }
     return false;
   }
