@@ -950,30 +950,35 @@ export function createUiCalling(opts: UiCallingOptions) {
     if ((LIFECYCLE_EVENTS as readonly string[]).includes(type)) {
       if (!CLIENT_LIFECYCLE.has(type)) throw new UiCallingError("unknown_event", `${type} is server-only`);
       let t = type as LifecycleEvent;
-      if (t === "opened") {
-        // Two tabs (or two instances) can send the first `opened` at once: only one of them gets to make the move.
-        if (session.openedAt || !(await moveSession(session.id, "sent", { status: "opened", openedAt: new Date().toISOString() }))) {
-          t = "returned";
-        } else watchAbandon(session.id, session.surface);
-      }
+      // Two tabs (or two instances) can send the first `opened` at once: only one of them gets to make the move.
+      // Only `sent` links move, so a link whose first open failed to store (moved back below) opens again.
+      if (t === "opened" && !(await moveSession(session.id, "sent", { status: "opened", openedAt: new Date().toISOString() }))) t = "returned";
       if (t === "completed") await store.updateSession(session.id, { status: "completed" });
-      session = (await store.getSession(session.id))!;
-      // On first open, capture what the user is looking at: data may have changed since the link was sent.
-      // A load failure was already recorded by open(); here it only means no snapshot.
-      const state =
-        t === "opened"
-          ? await impl.resolve(session.input as never, ctxOf(session)).then((d) => safeSummary(impl, shown(session, d, session.live), { time }), () => undefined)
-          : undefined;
-      const event = await record(session, {
-        type: t,
-        kind: "lifecycle",
-        payload: {},
-        description: LIFECYCLE_TEXT[t],
-        state,
-        // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
-        wake: t === "opened" && opts.wakeOnOpen === true,
-      });
-      return { event, data: undefined };
+      try {
+        session = (await store.getSession(session.id))!;
+        // On first open, capture what the user is looking at: data may have changed since the link was sent.
+        // A load failure was already recorded by open(); here it only means no snapshot.
+        const state =
+          t === "opened"
+            ? await impl.resolve(session.input as never, ctxOf(session)).then((d) => safeSummary(impl, shown(session, d, session.live), { time }), () => undefined)
+            : undefined;
+        const event = await record(session, {
+          type: t,
+          kind: "lifecycle",
+          payload: {},
+          description: LIFECYCLE_TEXT[t],
+          state,
+          // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
+          wake: t === "opened" && opts.wakeOnOpen === true,
+        });
+        if (t === "opened") watchAbandon(session.id, session.surface);
+        return { event, data: undefined };
+      } catch (err) {
+        // The first open wasn't stored: move the link back, so the next open (the screen retries, or a reload) is
+        // recorded as `opened`, with its snapshot and its wake, instead of a quiet `returned`.
+        if (t === "opened") await moveSession(session.id, "opened", { status: "sent" }).catch(() => {});
+        throw err;
+      }
     }
 
     // Own keys only: "constructor" or "__proto__" aren't events.
@@ -1685,25 +1690,46 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice", seesImages 
   const justOpened =
     events.some((e) => e.type === "opened" && untouched(e)) &&
     !events.some((e) => (e.wake && e.type !== "opened") || e.type === "error" || e.type === "abandoned");
+  // Another link did something in the batch without waking the agent: a quiet step, or a submit recorded quietly
+  // past `maxWakesPerMinute` (a reported problem, say). Its guidance still applies, after the "just opened" line.
+  const elsewhere = justOpened && events.some((e) => e.kind === "domain");
   if (channel === "voice") {
+    // Only an open woke it: `speakScreenEvents` says the line after the agent's reply, never in place of its end.
+    const openOnly = !events.some((e) => e.wake && e.type !== "opened");
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.
+    const general = "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. ";
     return (
       "The user hasn't said anything new; the screens reported the events above. You're on a phone call with them while they use the screen: " +
-      "what you write is spoken aloud as soon as they're quiet, and replaces what you hadn't finished saying. " +
+      (openOnly
+        ? "what you write is spoken aloud once they're quiet and you've finished what you're saying now: it doesn't replace any of it. "
+        : "what you write is spoken aloud as soon as they're quiet, and replaces what you hadn't finished saying. ") +
       must +
+      // The open is for the agent to know they have it: an acknowledgement, not a walk through the screen, which
+      // would repeat what it's saying or land when the caller should be answering.
       (justOpened
-        ? "They just opened the screen and haven't done anything on it yet: say in one short sentence that you see they have it open, " +
-          `and what to look at or do first. Call ${STAY_SILENT} if you're already talking them through it. `
-        : "Say in one or two short sentences what you see they did and what happens next, or what went wrong and what they can do. ") +
+        ? "They just opened the screen and haven't done anything on it yet: say only, in one short sentence, that you see they have it open. " +
+          `Don't explain the screen or ask anything. Call ${STAY_SILENT} if you're already talking them through it. ` +
+          (elsewhere ? "Another screen reported steps too: if they matter, say in a short sentence what you see they did, or what went wrong and what they can do. " : "")
+        : general) +
       // Only when an image is in the turn (`ui.agentContent`): a model that sees an invoice tends to read it out whole.
       (seesImages ? `${VOICE_IMAGES} ` : "") +
       "Write only words to be spoken: no URLs, links, buttons, lists, markdown, emoji or IDs; say amounts and dates the way a person would. " +
       `Call ${STAY_SILENT} only if the events add nothing to what you've already said. Don't open the same screen again: they already have it.`
     );
   }
+  const reply =
+    "Reply in one or two sentences when an action failed, when they reported a problem (even if the screen confirmed the report), " +
+    "when they stopped before finishing, or when your last message is now out of date (you said something failed and it has since worked). ";
   // In a chat a message only to say "I see you opened it" is noise: the open is for the agent to know, so it stops
   // asking them to open the link and its next reply fits what they're looking at.
+  if (justOpened && elsewhere) {
+    return (
+      "The user hasn't written anything new; the screens reported the events above. " +
+      "They just opened a screen and haven't done anything on it yet: remember they have it open, don't ask them to open it again or send it again. " +
+      `Another screen reported steps too. ${reply}Otherwise call ${STAY_SILENT}.`
+    );
+  }
   if (justOpened) {
     return (
       "The user hasn't written anything new; the screens reported the events above. " +
@@ -1714,8 +1740,7 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice", seesImages 
   return (
     "The user hasn't written anything new; the screens reported the events above. " +
     must +
-    "Reply in one or two sentences when an action failed, when they reported a problem (even if the screen confirmed the report), " +
-    "when they stopped before finishing, or when your last message is now out of date (you said something failed and it has since worked). " +
+    reply +
     `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. Don't open the same screen again: they already have it.`
   );
 }

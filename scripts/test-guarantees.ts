@@ -90,14 +90,18 @@ function boot(store: UiStore, more: Partial<UiCallingOptions> = {}) {
   return { ui, post, open, runs, behave, domain, booked: () => booked };
 }
 
-/** A store whose event writes fail while `broken` is on: storage down right after the handler ran. */
+/**
+ * A store whose event writes fail while `broken` is on: storage down right after the handler ran. `openedBroken`:
+ * only the `opened` event fails, after the link was marked opened.
+ */
 function breakable(inner: UiStore) {
-  const state = { broken: false };
+  const state = { broken: false, openedBroken: false };
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       if (prop === "appendEvent") {
         return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
           if (state.broken && e.kind === "domain") throw new Error("connection reset");
+          if (state.openedBroken && e.type === "opened") throw new Error("connection reset");
           return target.appendEvent(e);
         };
       }
@@ -589,6 +593,32 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     // as its idempotency key books one seat.
     assert.deepEqual(s.runs, ["tap-lost-001", "tap-lost-001"]);
     assert.equal((await s.domain()).length, 1);
+  });
+
+  await check(`${name}: an open that fails to store is recorded as the first open next time, and wakes the agent (wakeOnOpen)`, async () => {
+    const { store, state } = breakable(await fresh());
+    const s = boot(store, { wakeOnOpen: true });
+    const wakes: string[] = [];
+    s.ui.onEvent((e) => void (e.wake && wakes.push(e.type)));
+    const run = await s.ui.runTool("show_booking", { slot: "10:00", locale: "en" }, who);
+    assert.ok(run.ok && !run.silent);
+    const t = run.link.url.split("/s/")[1]!;
+    state.openedBroken = true;
+    const log = console.error;
+    console.error = () => {}; // the server logs the failure: expected here
+    const lost = await s.post(t, { type: "opened" }).finally(() => (console.error = log));
+    assert.equal(lost.status, 500);
+    state.openedBroken = false;
+    const again = await s.post(t, { type: "opened" });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.event.type, "opened", "not a quiet `returned`");
+    const [opened] = await s.ui.events("c1");
+    assert.equal(opened!.wake, true);
+    assert.ok(opened!.state, "with what the user first saw");
+    assert.deepEqual(wakes, ["opened"], "one wake for the link");
+    // Later opens are visits again.
+    assert.equal((await s.post(t, { type: "opened" })).json.event.type, "returned");
+    assert.deepEqual((await s.ui.events("c1")).map((e) => e.type), ["opened", "returned"]);
   });
 
   await check(`${name}: invalid payloads run nothing, record nothing and don't use up the key`, async () => {

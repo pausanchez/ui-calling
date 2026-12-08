@@ -25,8 +25,9 @@ The first `opened` of each link is then recorded with `wake: true`, so `onEvent`
 | Opened it in a second tab, or came back to it (`returned`) | No | Read on the next turn |
 | Left it (`left`) | No | Read on the next turn |
 | Opened it and acted before the turn ran (a step, a submit, an error) | The action decides | The usual woken guidance: no "just opened" |
+| Opened it while another link took a step that didn't wake the agent (a quiet step, a submit past `maxWakesPerMinute`) | Yes, for the open | "Just opened", then the usual guidance for the other screen: reply if they reported a problem, otherwise `stay_silent` |
 
-The open never counts toward `maxWakesPerMinute`: a link opens once, so it adds at most one turn per link, and a real action right after it still wakes the agent.
+The open never counts toward `maxWakesPerMinute`: a link opens once, so it adds at most one turn per link, and a real action right after it still wakes the agent. If storing the first `opened` fails, the link isn't marked opened: the next load (a reload, the screen retrying) is recorded as the first `opened`, with its snapshot and its wake.
 
 ## Prompt
 
@@ -47,7 +48,7 @@ Count the opens that ended silent with `ui.onSilentWake`: they're expected here,
 
 ## On a phone call
 
-`speakScreenEvents` (`@ui-calling/twilio/voice`) runs the same woken turn when `createUiCalling`'s `wakeOnOpen` is on, or for one call only with `speakScreenEvents(ui, relay, { wakeOnOpen: true, ... })`. There the prompt asks for one short spoken line instead of silence, and the line waits for the end of the agent's reply instead of cutting it off. See the recipe `voice-agent` (`npx ui-calling guide voice-agent`).
+`speakScreenEvents` (`@ui-calling/twilio/voice`) runs the same woken turn when `createUiCalling`'s `wakeOnOpen` is on, or for one call only with `speakScreenEvents(ui, relay, { wakeOnOpen: true, ... })`. There the prompt asks for one short spoken line that only acknowledges the open instead of silence, and the line waits for the end of the agent's reply instead of cutting it off. If the caller speaks before it plays, it's dropped rather than said after their answer. See the recipe `voice-agent` (`npx ui-calling guide voice-agent`).
 
 ## Watch out
 
