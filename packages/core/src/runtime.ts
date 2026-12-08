@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isSniffable, sniffType } from "./sniff";
 import { acceptsType, isZodObject, liveInput, type AnySurface, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { MemoryStore, TurnBusyError, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type UiStore } from "./store";
 import {
@@ -1242,9 +1243,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     /**
      * Store a file the screen uploaded into one of its contract's slots. Checks the slot, type, size
      * and count; failures are `invalid_file` errors whose `reason` says which (e.g. "file_too_large").
+     * The type is checked against the file's first bytes, and the type stored is the one they show.
+     * `key`: the screen's retry key for this file (as for events). A retry whose first try was stored gets that
+     * file back instead of storing it twice; one still being stored gets `in_progress`.
      * Uploading records no event: the step that uses the files reports them, by ID.
      */
-    async upload(token: string, slotName: string, input: { name: string; type: string; bytes: Uint8Array }) {
+    async upload(token: string, slotName: string, input: { name: string; type: string; bytes: Uint8Array; key?: string }) {
+      if (input.key !== undefined && !EVENT_KEY.test(input.key)) throw new UiCallingError("invalid_payload", "The upload key must be 8–64 letters, digits, - or _");
       const session = await verifiedSession(token);
       const declared = impls.get(session.surface)!.surface.files ?? {};
       const slot = Object.hasOwn(declared, slotName) ? declared[slotName] : undefined;
@@ -1254,18 +1259,41 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (!input.bytes.byteLength) throw reject("empty_file", "The file is empty");
       if (input.bytes.byteLength > slot.maxBytes) throw reject("file_too_large", `Files here can be up to ${slot.maxBytes} bytes`);
       if (!acceptsType(slot, input.type)) throw reject("file_type_not_allowed", `Files here must be ${slot.accept.join(", ")}`);
-      const inSlot = (await store.listFiles!(session.id)).filter((f) => f.slot === slotName);
-      if (inSlot.length >= (slot.maxFiles ?? 1)) throw reject("too_many_files", `This slot holds up to ${slot.maxFiles ?? 1} files`);
+      const type = contentType(slot, input.type.toLowerCase(), input.bytes);
+      if (!type) throw reject("file_type_mismatch", "The file's content doesn't match its type");
+
+      // Claim the key before counting: a retry of a stored upload must get its file, not `too_many_files`.
+      const keyed = input.key !== undefined && store.claimEventKey ? `file:${input.key}` : undefined;
+      if (keyed) {
+        const claim = await store.claimEventKey!(session.id, keyed, opts.eventKeyStaleMs ?? 2 * 60_000);
+        if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This upload is still being stored", 409, true), session);
+        if (claim.status === "done") {
+          const found = claim.eventId ? await store.getFile!(claim.eventId) : undefined;
+          // The user removed it since: this upload is over, and the screen already knows.
+          if (!found || found.file.sessionId !== session.id) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
+          return fileRef(found.file);
+        }
+      }
       const file: UiFile = {
         id: randomId(12),
         sessionId: session.id,
         slot: slotName,
         name: cleanFileName(input.name),
-        type: input.type.toLowerCase(),
+        type,
         size: input.bytes.byteLength,
         at: new Date().toISOString(),
       };
-      await store.putFile!(file, input.bytes);
+      try {
+        const inSlot = (await store.listFiles!(session.id)).filter((f) => f.slot === slotName);
+        if (inSlot.length >= (slot.maxFiles ?? 1)) throw reject("too_many_files", `This slot holds up to ${slot.maxFiles ?? 1} files`);
+        await store.putFile!(file, input.bytes);
+      } catch (err) {
+        // Nothing was stored, so a retry may store it.
+        if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+        throw err;
+      }
+      // If this fails the key stays claimed: a retry after `eventKeyStaleMs` stores the file again.
+      if (keyed) await store.finishEventKey!(session.id, keyed, file.id);
       return fileRef(file);
     },
 
@@ -1633,6 +1661,20 @@ export function pickLocalized<T>(map: Record<string, T> | undefined, locale: str
     Object.keys(map).find((k) => k.toLowerCase() === lang) ??
     (map.en !== undefined ? "en" : Object.keys(map)[0]);
   return key === undefined ? undefined : map[key];
+}
+
+/**
+ * The type to store for an upload, or undefined when its bytes don't match. Bytes we recognise win over the declared
+ * type, as long as the slot takes what they are and they're the same kind (an image named .jpg that is a WebP is
+ * fine; a PDF named .png isn't). Unrecognised bytes pass only under a type the slot lists by name (e.g. "text/csv"):
+ * a recognisable type, or an image allowed through "image/*", must really be one.
+ */
+function contentType(slot: FileSlot, declared: string, bytes: Uint8Array): string | undefined {
+  const sniffed = sniffType(bytes);
+  if (sniffed) return acceptsType(slot, sniffed) && sniffed.split("/")[0] === declared.split("/")[0] ? sniffed : undefined;
+  if (isSniffable(declared)) return undefined;
+  if (declared.startsWith("image/") && !slot.accept.some((a) => a.toLowerCase() === declared)) return undefined;
+  return declared;
 }
 
 function fileRef({ id, slot, name, type, size }: UiFile): UiFileRef {

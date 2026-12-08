@@ -549,7 +549,7 @@ defineSurface({
 });
 ```
 
-- **On the screen:** the `photo-picker` part does all of this (`npx ui-calling add photo-picker`). By hand: `const ref = await upload("photos", file)` (the slot name is typed), `removeFile(id)`, and `fileUrl(id)` for an `<img>`. A rejected file throws `SurfaceActionError` with `code: "invalid_file"` and a `reason`: `file_too_large`, `file_type_not_allowed`, `too_many_files`, `empty_file` or `unknown_slot`. Check size and type on the screen too, so the user doesn't wait for an upload that will be refused.
+- **On the screen:** the `photo-picker` part does all of this (`npx ui-calling add photo-picker`). By hand: `const ref = await upload("photos", file)` (the slot name is typed), `removeFile(id)`, and `fileUrl(id)` for an `<img>`. A rejected file throws `SurfaceActionError` with `code: "invalid_file"` and a `reason`: `file_too_large`, `file_type_not_allowed`, `file_type_mismatch` (its bytes aren't what its type says, e.g. a renamed non-image), `too_many_files`, `empty_file` or `unknown_slot`. The server checks each file's first bytes (JPEG, PNG, WebP, GIF, HEIC/HEIF, PDF) and stores the type they show; `image/*` covers those image types. `upload` sends a retry key per file and retries a lost response with the same key, so a file is stored once. Check size and type on the screen too, so the user doesn't wait for an upload that will be refused.
 - **In handlers:** `await ctx.files(p.photos)` returns the files this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs when the agent opens the screen again). Compare lengths to reject anything else. `ctx.files()` with no IDs lists this link's uploads.
 - **Uploading records no event.** The step that uses the files reports them, so the agent reads "Attached 2 photos", not one line per upload.
 - **Safety.** `image/*` never matches SVG, which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP. File names are cut to the base name.
@@ -1102,7 +1102,7 @@ Errors are `{ error, message, retryable, reason }`. Once the link is known (`exp
 | Status | `error` | Meaning |
 |---|---|---|
 | 400 | `invalid_payload`, `unknown_event` | The body didn't match the contract |
-| 400 | `invalid_file` | An upload was refused; `reason` says why (`file_too_large`, `file_type_not_allowed`, `too_many_files`…) |
+| 400 | `invalid_file` | An upload was refused; `reason` says why (`file_too_large`, `file_type_not_allowed`, `file_type_mismatch`, `too_many_files`…) |
 | 404 | `not_found`, `unknown_surface` | No such link; for `POST /dev/links`, no such surface |
 | 410 | `expired`, `completed` | The link ran out, or the user already finished |
 | 403 | `other_device` | A `bindToDevice` link was already opened on another device |

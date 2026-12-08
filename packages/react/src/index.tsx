@@ -218,13 +218,35 @@ export function SurfaceProvider(props: {
     [base, send, withLive, takeLive],
   );
 
+  // Each file keeps its retry key until the server answers for it, like an action's: retrying it, here or by
+  // calling upload() again with the same File, stores it once even if a response was lost.
+  const uploadKeys = useRef(new WeakMap<File, Map<string, string>>());
   /** Upload into one of the contract's file slots. Rejections are `invalid_file`, with `reason` e.g. "file_too_large". */
   const upload = useCallback(
     async (slot: string, file: File) => {
-      const body = new FormData();
-      body.append("file", file);
-      const json = await send(`${base}/files/${encodeURIComponent(slot)}`, { method: "POST", body });
-      return json.file as UiFileRef;
+      const keys = uploadKeys.current.get(file) ?? new Map<string, string>();
+      uploadKeys.current.set(file, keys);
+      const key = keys.get(slot) ?? eventKey();
+      keys.set(slot, key);
+      for (let attempt = 0; ; attempt++) {
+        const body = new FormData();
+        body.append("file", file);
+        body.append("key", key);
+        try {
+          const json = await send(`${base}/files/${encodeURIComponent(slot)}`, { method: "POST", body });
+          keys.delete(slot);
+          return json.file as UiFileRef;
+        } catch (err) {
+          const code = (err as SurfaceActionError).code;
+          // Any other answer is final: the file was refused, and the server freed the key.
+          if (code !== "network" && code !== "in_progress" && code !== "internal") {
+            keys.delete(slot);
+            throw err;
+          }
+          if (code === "internal" || attempt === 2) throw err;
+          await new Promise((r) => setTimeout(r, attempt ? 1500 : 500));
+        }
+      }
     },
     [base, send],
   );

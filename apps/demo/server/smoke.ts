@@ -48,6 +48,8 @@ async function say(text: string) {
   return c.chat.filter((m) => m.from === "agent").at(-1)!;
 }
 const token = (url: string) => url.split("/s/")[1];
+/** A fake photo that starts like a real JPEG: uploads are checked against their first bytes. */
+const jpeg = () => new Uint8Array(200).fill(9).fill(0xff, 0, 1).fill(0xd8, 1, 2).fill(0xff, 2, 3);
 const event = (t: string, type: string, payload: unknown = {}) =>
   call("POST", `/api/ui/sessions/${t}/events`, { type, payload }).then(async (r) => (await settled(CONVERSATION), r));
 const lastEvent = async (type: string) => (await chat()).timeline.filter((e) => e.type === type).at(-1)!;
@@ -210,7 +212,7 @@ await check("returns: what the user said starts the draft, and each step is save
 await check("returns: photos upload through the link, a step only takes this user's files, and a new link still shows them", async () => {
   const t = token((await chat()).chat.find((m) => m.cta)!.cta!.url);
   const body = new FormData();
-  body.append("file", new Blob([new Uint8Array(200).fill(9)], { type: "image/jpeg" }), "lid.jpg");
+  body.append("file", new Blob([jpeg()], { type: "image/jpeg" }), "lid.jpg");
   const up = await app.request(`/api/ui/sessions/${t}/files/photos`, { method: "POST", body });
   assert.equal(up.status, 200);
   const { file } = (await up.json()) as { file: { id: string } };
@@ -452,7 +454,7 @@ await check("jobs: anyone can apply without linking; steps are quiet, the photo 
   assert.equal((await event(t, "about_saved", { name: "Ana Ruiz", town: "Badalona" })).json.data.draft.step, "availability");
   assert.equal((await event(t, "availability_saved", { days: ["sat", "mon"], times: ["morning"] })).json.data.draft.days.join(), "mon,sat");
   const body = new FormData();
-  body.append("file", new Blob([new Uint8Array(200).fill(7)], { type: "image/jpeg" }), "dni.jpg");
+  body.append("file", new Blob([jpeg()], { type: "image/jpeg" }), "dni.jpg");
   const up = await app.request(`/api/ui/sessions/${t}/files/document`, { method: "POST", body });
   const { file } = (await up.json()) as { file: { id: string } };
   assert.equal((await event(t, "document_added", { files: ["someone-elses"] })).json.reason, "unknown_photo");
