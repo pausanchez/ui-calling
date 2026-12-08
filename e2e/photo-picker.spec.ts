@@ -140,6 +140,61 @@ test("a lost upload answer shows Not sent, the retry stores it once, and a lost 
   expect(now).not.toContain(id);
 });
 
+test("after a reload the step shows what the server holds, not a removed draft photo, so new photos still fit", async ({ page, request }) => {
+  const photo = await cameraPhoto(page, 1200, 900);
+  const link = await askForScreen(request, "Hi, I'm looking for a job");
+  await skipToDocument(request, link.token);
+  await page.goto(link.path);
+  const upload = async (name: string) => {
+    const res = page.waitForResponse((r) => isUpload(r.url(), r.request().method()));
+    await page.getByLabel("Choose from gallery").setInputFiles({ name, mimeType: "image/jpeg", buffer: photo });
+    return ((await (await res).json()) as { file: { id: string } }).file.id;
+  };
+
+  // The step is saved with one photo, then the candidate goes back, removes it and adds two others.
+  const first = await upload("first.jpg");
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expect(page.getByText("Check and send")).toBeVisible();
+  await page.getByRole("button", { name: "Back" }).tap();
+  await page.getByRole("button", { name: "Remove photo 1" }).tap();
+  await expect.poll(() => storedPhotos(request, link.token)).toEqual([]);
+  const second = await upload("second.jpg");
+  // Unsaved photos: the step bar won't jump to Send, which would submit the saved ones.
+  await expect(page.getByRole("navigation").getByRole("button", { name: "Send" })).toBeDisabled();
+  const third = await upload("third.jpg");
+  await expect(page.getByText("2 of 2")).toBeVisible();
+
+  // iOS can drop the page while the camera is open. The draft still names the removed photo; the screen must not.
+  await page.reload();
+  await expect(page.getByText("Your ID or work permit")).toBeVisible();
+  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByRole("img", { name: /second/ })).toBeVisible();
+  await expect(page.getByRole("img", { name: /third/ })).toBeVisible();
+
+  // Opened afresh (a new tab, the chat link tapped again: no history to restore the step from), it resumes on the photo
+  // step, not at review: the photos changed since the step was saved, and Send would submit the saved ones.
+  const fresh = await page.context().newPage();
+  await fresh.goto(link.path);
+  await expect(fresh.getByText("Your ID or work permit")).toBeVisible();
+  await expect(fresh.getByText("2 of 2")).toBeVisible();
+  await fresh.close();
+  // And the server won't send a saved photo that was removed since.
+  const send = await request.post(`/api/ui/sessions/${link.token}/events`, { data: { type: "application_sent", payload: {} } });
+  expect(send.ok()).toBe(false);
+  expect(await send.text()).toContain("incomplete");
+
+  // Swap one: the slot has room, nothing is refused, and the step sends exactly what's on screen.
+  await page.getByRole("button", { name: "Remove photo 2" }).tap();
+  await expect.poll(() => storedPhotos(request, link.token)).toEqual([second]);
+  const fourth = await upload("fourth.jpg");
+  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expect(page.getByText("Check and send")).toBeVisible();
+  const steps = (await chat(request)).timeline.filter((e) => e.type === "document_added");
+  expect(steps.map((e) => e.payload.files)).toEqual([[first], [second, fourth]]);
+});
+
 for (const l of [
   {
     locale: "en",

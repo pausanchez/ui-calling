@@ -127,8 +127,13 @@ function Steps({ data, t }: { data: Data; t: JobApplicationMessages }) {
   const [town, setTown] = useState(data.draft.town);
   const [days, setDays] = useState<Day[]>(data.draft.days);
   const [times, setTimes] = useState<Time[]>(data.draft.times);
-  // The draft's photos, or what this link already uploaded if the step wasn't saved yet.
-  const [photos, setPhotos] = useState(data.draft.document.length ? data.draft.document : data.uploaded);
+  // What the server holds: the draft's photos that still exist plus this link's other uploads. Not the draft alone:
+  // after a reload (iOS can drop the page while the camera is open) it can name a photo removed since, and the
+  // uploads it leaves out still count toward the step's limit, so every next photo would be refused.
+  const [photos, setPhotos] = useState(data.uploaded);
+  // Photos changed since the step was saved (on opening, or since going back to it): stay on that step, so what Send
+  // submits is what the review shows. Uploads and removals don't refresh `data`, so this compares the screen's photos.
+  const photosSaved = photos.map((p) => p.id).join() === data.draft.document.map((p) => p.id).join();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<null | { message: string; retry?: { label: string; onClick: () => void } }>(null);
 
@@ -142,7 +147,8 @@ function Steps({ data, t }: { data: Data; t: JobApplicationMessages }) {
   // Resume at the furthest step saved, but never past one whose answer is missing now.
   const saved = jobApplicationSteps.indexOf(data.draft.step);
   const firstMissing = path.findIndex((s) => !valid[s]);
-  const reached = firstMissing === -1 ? saved : Math.min(saved, firstMissing);
+  const stale = photosSaved ? -1 : path.indexOf("document");
+  const reached = Math.min(...[saved, firstMissing, stale].filter((i) => i !== -1));
   const nav = useSurfaceSteps(path, { initial: path[reached] });
 
   function go(to: Step) {
