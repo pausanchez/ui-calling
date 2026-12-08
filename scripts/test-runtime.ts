@@ -732,6 +732,50 @@ await check("files: two links using the same photo at once, on a slow store, bot
   }
 });
 
+await check("files: a draft's photo listed by a step is sent once a later link submits without listing it; an older submit doesn't count (UIC-38)", async () => {
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-submit", subject: "user-submit" })).url);
+  const bytes = async () => new Uint8Array(await png().arrayBuffer());
+  // An earlier application, submitted before this draft began: it doesn't make the new photos "sent".
+  await ui.emit(await link(), "completed");
+  await new Promise((r) => setTimeout(r, 5)); // in the same millisecond it would count: the safe side
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: await bytes() });
+  const q = await ui.upload(a, "photos", { name: "q.png", type: "image/png", bytes: await bytes() });
+  await ui.emit(a, "photos_added", { photos: [p.id, q.id] }); // the photo step, then the user stops
+  await ui.deleteFile(a, q.id); // still a draft: taken back
+  // B resumes past the photo step and submits, with no files in its own events (like the demo's return_submitted).
+  const b = await link();
+  await ui.emit(b, "completed");
+  await assert.rejects(ui.deleteFile(a, p.id), (err: { code: string }) => err.code === "not_found", "A, still open, can't delete what was submitted");
+  await assert.rejects(ui.deleteFile(await link(), p.id), (err: { code: string }) => err.code === "not_found", "nor a later link");
+  // An unlisted leftover of the draft can still go.
+  const r = await ui.upload(a, "photos", { name: "r.png", type: "image/png", bytes: await bytes() });
+  await ui.deleteFile(a, r.id);
+});
+
+await check("files: a store without listSessions keeps each link to its own uploads, so no link deletes another's sent photo (UIC-38)", async () => {
+  const store = new MemoryStore();
+  (store as { listSessions?: unknown }).listSessions = undefined;
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store,
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-nolist", subject: "user-nolist" })).url);
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) });
+  await ui.emit(a, "photos_added", { photos: [p.id] });
+  const b = await link();
+  await assert.rejects(ui.emit(b, "photos_added", { photos: [p.id] }), (err: { reason: string }) => err.reason === "unknown_file", "B can't reuse A's photo");
+  await assert.rejects(ui.deleteFile(b, p.id), (err: { code: string }) => err.code === "not_found", "nor delete it");
+  await assert.rejects(ui.file(b, p.id), (err: { code: string }) => err.code === "not_found", "nor show it");
+  await ui.deleteFile(a, p.id); // A's own, which no other link could have sent
+});
+
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {
   const screen = (name: string, abandonAfterMs?: number | false) =>
     defineSurface({ name, description: "x", input: z.object({}), data: z.object({}), events: {}, abandonAfterMs });

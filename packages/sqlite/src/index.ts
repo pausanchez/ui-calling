@@ -81,6 +81,8 @@ function open(path: string) {
     );
     CREATE INDEX IF NOT EXISTS ui_sessions_status ON ui_sessions (status);
     CREATE INDEX IF NOT EXISTS ui_sessions_conversation ON ui_sessions (conversation_id);
+    -- An expression index: no new column, so a database made before it needs no migration (deleteFile's lookup).
+    CREATE INDEX IF NOT EXISTS ui_sessions_subject ON ui_sessions (json_extract(json, '$.subject'));
     CREATE TABLE IF NOT EXISTS ui_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,

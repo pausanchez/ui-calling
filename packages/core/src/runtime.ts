@@ -38,7 +38,7 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
   /**
    * Files uploaded through this link, in upload order. Pass IDs from an event's payload to get only those:
    * by ID, files this user uploaded through an earlier link to the same surface count too (a saved draft
-   * keeps their IDs). Anything else is left out. List the payload fields in the event's `files` and the runtime
+   * keeps their IDs; with a store that has `listSessions`). Anything else is left out. List the payload fields in the event's `files` and the runtime
    * refuses such IDs before the handler runs (`reason: "unknown_file"`); this then just reads their names and types.
    */
   files: (ids?: string[]) => Promise<UiFileRef[]>;
@@ -582,6 +582,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     const found = await store.getFile?.(id);
     if (!found) return undefined;
     if (found.file.sessionId === session.id) return found;
+    // Without listSessions, deleteFile can't tell a draft's photo from one the user sent: no reuse across links.
+    if (!store.listSessions) return undefined;
     const owner = await store.getSession(found.file.sessionId);
     return owner && owner.subject === session.subject && owner.surface === session.surface ? found : undefined;
   }
@@ -629,29 +631,42 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   /**
-   * Whether a file is part of what the user sent: its link completed, or a completed link of the same user and surface
-   * recorded an event with it (a resumed draft's). Worked out from the recorded events, which are only ever appended,
-   * so two links using the file at once can't lose a use. An event that holds files in a `redact`ed field doesn't list
-   * them: one in a completed link protects every file of that user and surface. Without `listSessions` the store can't
-   * say who used a file, so only the link that uploaded it may delete it, as before resumed drafts could.
+   * Whether a file is part of what the user sent: its link completed, or a link of the same user and surface listed it
+   * in an event (any link: the step, not only the submit, as a resumed draft keeps photos from earlier steps) before
+   * one of their links completed. Worked out from the recorded events, which are only ever appended, so two links using
+   * the file at once can't lose a use. An event that holds files in a `redact`ed field doesn't list them: one recorded
+   * after the upload and before a completion protects every file of that user and surface. Needs `listSessions`;
+   * without it, `usableFile` lets no link use another's files, so a link only ever deletes its own, never sent ones.
    */
   async function sentFile(file: UiFile, deleting: UiSession) {
     const owner = file.sessionId === deleting.id ? deleting : await store.getSession(file.sessionId);
     if (!owner) return false;
     if (owner.id !== deleting.id && owner.status === "completed") return true;
-    if (!store.listSessions) return owner.id !== deleting.id;
-    const events = impls.get(deleting.surface)?.surface.events ?? {};
+    if (!store.listSessions) return false;
+    const defs = impls.get(deleting.surface)?.surface.events ?? {};
     const hidesFiles = (type: string) => {
-      const def = Object.hasOwn(events, type) ? (events[type] as { files?: readonly string[]; redact?: readonly string[] }) : undefined;
+      const def = Object.hasOwn(defs, type) ? (defs[type] as { files?: readonly string[]; redact?: readonly string[] }) : undefined;
       return Boolean(def?.files?.some((f) => def.redact?.includes(f)));
     };
-    const completed = (await store.listSessions({ status: "completed", subject: deleting.subject })).filter(
-      (s) => s.status === "completed" && s.subject === deleting.subject && s.surface === deleting.surface && s.id !== deleting.id,
-    );
-    for (const s of completed) {
-      for (const e of await store.listEvents({ sessionId: s.id })) {
-        if (e.at < file.at) continue; // recorded before the upload: it can't hold it
-        if (e.files?.some((f) => f.id === file.id) || (e.kind === "domain" && hidesFiles(e.type))) return true;
+    const links = (await store.listSessions({ subject: deleting.subject })).filter((s) => s.subject === deleting.subject && s.surface === deleting.surface);
+    const events = new Map<string, UiEvent[]>();
+    for (const s of links) events.set(s.id, await store.listEvents({ sessionId: s.id }));
+    // When the last of the user's links of this surface completed (its `completed` event; failing that, its last one).
+    let submitted: string | undefined;
+    for (const s of links) {
+      if (s.status !== "completed") continue;
+      const own = events.get(s.id) ?? [];
+      const at = (own.findLast((e) => e.type === "completed" && e.kind === "lifecycle") ?? own.at(-1))?.at;
+      if (at && (!submitted || at > submitted)) submitted = at;
+    }
+    if (!submitted) return false;
+    for (const own of events.values()) {
+      for (const e of own) {
+        // Same millisecond counts as before: protecting is the safe side.
+        if (e.at > submitted) continue;
+        // No `file.at` check on an explicit listing: another instance's clock may be behind.
+        if (e.files?.some((f) => f.id === file.id)) return true;
+        if (e.kind === "domain" && e.at >= file.at && hidesFiles(e.type)) return true;
       }
     }
     return false;

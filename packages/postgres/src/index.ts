@@ -97,7 +97,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     },
     async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
       const r = await q(
-        "SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2) AND ($3::text IS NULL OR data->>'subject' = $3)",
+        "SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2) AND ($3::text IS NULL OR subject = $3)",
         [status ?? null, conversationId ?? null, subject ?? null],
       );
       return r.rows.map((row) => row.data as UiSession);
