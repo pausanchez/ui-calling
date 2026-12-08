@@ -38,7 +38,7 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
   /**
    * Files uploaded through this link, in upload order. Pass IDs from an event's payload to get only those:
    * by ID, files this user uploaded through an earlier link to the same surface count too (a saved draft
-   * keeps their IDs). Anything else is left out. List the payload fields in the event's `files` and the runtime
+   * keeps their IDs; with a store that has `listSessions`). Anything else is left out. List the payload fields in the event's `files` and the runtime
    * refuses such IDs before the handler runs (`reason: "unknown_file"`); this then just reads their names and types.
    */
   files: (ids?: string[]) => Promise<UiFileRef[]>;
@@ -582,6 +582,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     const found = await store.getFile?.(id);
     if (!found) return undefined;
     if (found.file.sessionId === session.id) return found;
+    // Without listSessions, deleteFile can't tell a draft's photo from one the user sent: no reuse across links.
+    if (!store.listSessions) return undefined;
     const owner = await store.getSession(found.file.sessionId);
     return owner && owner.subject === session.subject && owner.surface === session.surface ? found : undefined;
   }
@@ -626,6 +628,48 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
     const byId = new Map(found.map(([id, f]) => [id, fileRef(f!.file)]));
     return ids((f) => !redact.includes(f)).map((id) => byId.get(id)!);
+  }
+
+  /**
+   * Whether a file is part of what the user sent: its link completed, or a link of the same user and surface listed it
+   * in an event (any link: the step, not only the submit, as a resumed draft keeps photos from earlier steps) before
+   * one of their links completed. Worked out from the recorded events, which are only ever appended, so two links using
+   * the file at once can't lose a use. An event that holds files in a `redact`ed field doesn't list them: one recorded
+   * after the upload and before a completion protects every file of that user and surface. Needs `listSessions`;
+   * without it, `usableFile` lets no link use another's files, so a link only ever deletes its own, never sent ones.
+   */
+  async function sentFile(file: UiFile, deleting: UiSession) {
+    const owner = file.sessionId === deleting.id ? deleting : await store.getSession(file.sessionId);
+    if (!owner) return false;
+    if (owner.id !== deleting.id && owner.status === "completed") return true;
+    if (!store.listSessions) return false;
+    const defs = impls.get(deleting.surface)?.surface.events ?? {};
+    const hidesFiles = (type: string) => {
+      const def = Object.hasOwn(defs, type) ? (defs[type] as { files?: readonly string[]; redact?: readonly string[] }) : undefined;
+      return Boolean(def?.files?.some((f) => def.redact?.includes(f)));
+    };
+    const links = (await store.listSessions({ subject: deleting.subject })).filter((s) => s.subject === deleting.subject && s.surface === deleting.surface);
+    const events = new Map<string, UiEvent[]>();
+    for (const s of links) events.set(s.id, await store.listEvents({ sessionId: s.id }));
+    // When the last of the user's links of this surface completed: its `completed` event. A completed link without one
+    // (the status was set, then recording the event failed) could have completed any time: every listing counts.
+    let submitted: string | undefined;
+    for (const s of links) {
+      if (s.status !== "completed") continue;
+      const at = (events.get(s.id) ?? []).findLast((e) => e.type === "completed" && e.kind === "lifecycle")?.at ?? "\uffff";
+      if (!submitted || at > submitted) submitted = at;
+    }
+    if (!submitted) return false;
+    for (const own of events.values()) {
+      for (const e of own) {
+        // Same millisecond counts as before: protecting is the safe side.
+        if (e.at > submitted) continue;
+        // No `file.at` check on an explicit listing: another instance's clock may be behind.
+        if (e.files?.some((f) => f.id === file.id)) return true;
+        if (e.kind === "domain" && e.at >= file.at && hidesFiles(e.type)) return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1471,11 +1515,19 @@ export function createUiCalling(opts: UiCallingOptions) {
       return sessionFile(await verifiedSession(token), id);
     },
 
-    /** Remove a file uploaded through this link, e.g. when the user takes a photo back. Never one from an earlier link. */
+    /**
+     * Remove a file, e.g. when the user takes a photo back: one uploaded through this link, or a resumed draft's
+     * photo, uploaded through an earlier link of the same user to the same surface. A file the user sent (its link
+     * completed, or a later link that used it in an event did) can still be shown, never deleted. Another user's or
+     * another surface's is `not_found`.
+     */
     async deleteFile(token: string, id: string) {
       const session = await verifiedSession(token);
       const { file } = await sessionFile(session, id);
-      if (file.sessionId !== session.id) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
+      // Accepted race: a link completing between this check and the delete. Only the same user, with two links of
+      // the same screen open at once, could hit it, and only for a photo they're taking back on the other one. Clock
+      // skew between instances is the same family: event times from different clocks only order roughly.
+      if (await sentFile(file, session)) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
       await store.deleteFile!(file.id);
     },
 
@@ -1593,6 +1645,22 @@ export function createUiCalling(opts: UiCallingOptions) {
      */
     agentContent(events: UiEvent[], opts: AgentContentOptions = {}): Promise<AgentPart[]> {
       return agentContent(store, events, { ...opts, timeZone: opts.timeZone ?? api.timeZone });
+    },
+
+    /**
+     * The file IDs of images still attached in your history whose file is gone from the store: the user removed the
+     * photo on the screen, or a retention policy deleted it. Pass them to your adapter's `…DropOldImages` as
+     * `{ removed }`, before every request, and those images stop being sent, even in the newest batch:
+     *
+     *   messages = anthropicDropOldImages(messages, { removed: await ui.removedImages(messages) });
+     *
+     * Takes any SDK's history: it finds each image by the label `agentContent` put just before it. It checks only
+     * the images that would be sent (the newest message's, up to `keep`, default 4: pass the same `keep` as to
+     * `…DropOldImages`), and only that each file exists (`store.fileExists`, or `getFile` without it). A store that
+     * can't be read leaves the image as it is.
+     */
+    removedImages(history: unknown, opts: { keep?: number } = {}): Promise<Set<string>> {
+      return removedImages(store, history, opts.keep ?? 4);
     },
 
     /**
@@ -1949,6 +2017,54 @@ async function agentContent(store: UiStore, events: UiEvent[], opts: AgentConten
   // the whole invoice out.
   else if (opts.channel === "voice") parts.push({ type: "text", text: `You're on a phone call with the user. ${VOICE_IMAGES}` });
   return parts;
+}
+
+/**
+ * The start of the label `agentContent` puts just before each image: `Image <file ID> "<name>", from the …`.
+ * Each adapter's `…DropOldImages` reads the same pattern to know which file an image block is: change them together.
+ */
+const IMAGE_LABEL = /^Image ([A-Za-z0-9_-]+) "/;
+
+/** Labels whose next block has no text, i.e. an image still attached (a note in its place has text), in order. */
+function attachedImageIds(node: unknown, out: string[] = [], seen = new Set<object>()): string[] {
+  if (typeof node !== "object" || node === null || seen.has(node)) return out;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    node.forEach((b, j) => {
+      const text = (b as { text?: unknown } | null)?.text;
+      const id = typeof text === "string" ? IMAGE_LABEL.exec(text)?.[1] : undefined;
+      const next = node[j + 1] as { text?: unknown } | null | undefined;
+      if (id && typeof next === "object" && next !== null && next.text === undefined) out.push(id);
+    });
+  }
+  for (const v of Object.values(node)) if (typeof v === "object") attachedImageIds(v, out, seen);
+  return out;
+}
+
+/**
+ * Checks only what `…DropOldImages` would send: the images in the newest message that still has one attached, from
+ * its end, until `keep` are found stored. A removed one doesn't use up `keep`, so the one before it would be sent: it's
+ * checked too. Images in older messages become notes anyway.
+ */
+async function removedImages(store: UiStore, history: unknown, keep: number): Promise<Set<string>> {
+  if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`removedImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const removed = new Set<string>();
+  if (!Array.isArray(history) || (!store.fileExists && !store.getFile)) return removed;
+  let ids: string[] = [];
+  for (let i = history.length - 1; i >= 0 && !ids.length; i--) ids = attachedImageIds(history[i]);
+  let present = 0;
+  for (let j = ids.length - 1; j >= 0 && present < keep; j--) {
+    const id = ids[j]!;
+    if (removed.has(id)) continue;
+    try {
+      // Existence only, when the store can: this runs before every model call.
+      if (store.fileExists ? await store.fileExists(id) : await store.getFile!(id)) present++;
+      else removed.add(id);
+    } catch {
+      present++; // unreadable right now: not known to be gone, so the image stays
+    }
+  }
+  return removed;
 }
 
 /** The files each event was recorded with, by event ID: one read per screen session, only when the batch has files. */

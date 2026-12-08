@@ -97,8 +97,10 @@ async function contract(name: string, store: UiStore) {
     assert.deepEqual([...got!.bytes], [1, 2, 3]);
     assert.equal(got!.file.name, "f1.png");
     assert.deepEqual((await store.listFiles!("s-a")).map((f) => f.id), ["f1", "f3"]);
+    assert.equal(await store.fileExists!("f1"), true);
     await store.deleteFile!("f1");
     assert.equal(await store.getFile!("f1"), undefined);
+    assert.equal(await store.fileExists!("f1"), false);
     assert.deepEqual((await store.listFiles!("s-a")).map((f) => f.id), ["f3"]);
   });
 
@@ -176,6 +178,15 @@ async function contract(name: string, store: UiStore) {
     assert.deepEqual((await store.listSessions!({ conversationId: "c-latest" })).map((s) => s.id).sort(), ["s-new", "s-old", "s-other"]);
     assert.deepEqual((await store.listSessions!({ conversationId: "c-latest", status: "opened" })).map((s) => s.id), ["s-old"]);
     assert.deepEqual(await store.listSessions!({ conversationId: "c-none" }), []);
+  });
+  await check(`${name}: listSessions filters by subject, and by status with it`, async () => {
+    await store.createSession({ ...session("s-subj-1", "c-subj-a"), subject: "user-subj" }, "hash-subj-1");
+    await store.createSession({ ...session("s-subj-2", "c-subj-b"), subject: "user-subj" }, "hash-subj-2");
+    await store.createSession({ ...session("s-subj-3", "c-subj-a"), subject: "user-else" }, "hash-subj-3");
+    await store.updateSession("s-subj-2", { status: "completed" });
+    assert.deepEqual((await store.listSessions!({ subject: "user-subj" })).map((s) => s.id).sort(), ["s-subj-1", "s-subj-2"]);
+    assert.deepEqual((await store.listSessions!({ subject: "user-subj", status: "completed" })).map((s) => s.id), ["s-subj-2"]);
+    assert.deepEqual(await store.listSessions!({ subject: "user-none" }), []);
   });
   await check(`${name}: countEvents counts a session's events by kind, wake and time`, async () => {
     const c = (await store.getSession("s-c"))!;

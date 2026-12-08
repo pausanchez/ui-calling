@@ -42,6 +42,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     getFile: lazy("getFile"),
     listFiles: lazy("listFiles"),
     deleteFile: lazy("deleteFile"),
+    fileExists: lazy("fileExists"),
     forget: lazy("forget"),
     claimEventKey: lazy("claimEventKey"),
     finishEventKey: lazy("finishEventKey"),
@@ -80,6 +81,8 @@ function open(path: string) {
     );
     CREATE INDEX IF NOT EXISTS ui_sessions_status ON ui_sessions (status);
     CREATE INDEX IF NOT EXISTS ui_sessions_conversation ON ui_sessions (conversation_id);
+    -- An expression index: no new column, so a database made before it needs no migration (deleteFile's lookup).
+    CREATE INDEX IF NOT EXISTS ui_sessions_subject ON ui_sessions (json_extract(json, '$.subject'));
     CREATE TABLE IF NOT EXISTS ui_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -123,6 +126,7 @@ function open(path: string) {
     sessionsByStatus: db.prepare("SELECT json FROM ui_sessions WHERE status = ?"),
     allSessions: db.prepare("SELECT json FROM ui_sessions"),
     sessionsOfConversation: db.prepare("SELECT json FROM ui_sessions WHERE conversation_id = ?"),
+    sessionsOfSubject: db.prepare("SELECT json FROM ui_sessions WHERE json_extract(json, '$.subject') = ?"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
     countEvents: db.prepare(`
@@ -134,6 +138,7 @@ function open(path: string) {
     fileById: db.prepare("SELECT json, bytes FROM ui_files WHERE id = ?"),
     filesBySession: db.prepare("SELECT json FROM ui_files WHERE session_id = ? ORDER BY seq"),
     deleteFile: db.prepare("DELETE FROM ui_files WHERE id = ?"),
+    fileExists: db.prepare("SELECT 1 FROM ui_files WHERE id = ?"),
     deleteEventsOf: db.prepare("DELETE FROM ui_events WHERE session_id = ?"),
     deleteFilesOf: db.prepare("DELETE FROM ui_files WHERE session_id = ?"),
     deleteSession: db.prepare("DELETE FROM ui_sessions WHERE id = ?"),
@@ -243,9 +248,17 @@ function open(path: string) {
       // LIMIT -1 is SQLite for "no limit".
       return many<UiEvent>(eventQuery(filters).all(...params, from, limit ?? -1));
     },
-    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
-      const found = many<UiSession>(conversationId ? q.sessionsOfConversation.all(conversationId) : status ? q.sessionsByStatus.all(status) : q.allSessions.all());
-      return status && conversationId ? found.filter((s) => s.status === status) : found;
+    async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
+      const found = many<UiSession>(
+        conversationId
+          ? q.sessionsOfConversation.all(conversationId)
+          : subject
+            ? q.sessionsOfSubject.all(subject)
+            : status
+              ? q.sessionsByStatus.all(status)
+              : q.allSessions.all(),
+      );
+      return found.filter((s) => (!status || s.status === status) && (!subject || s.subject === subject));
     },
     // Files sit in the same database as blobs: fine for screenshots and photos on one machine.
     // For larger files or several servers, implement these four on object storage.
@@ -261,6 +274,9 @@ function open(path: string) {
     },
     async deleteFile(id: string) {
       q.deleteFile.run(id);
+    },
+    async fileExists(id: string) {
+      return q.fileExists.get(id) !== undefined;
     },
     async claimEventKey(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim> {
       const now = Date.now();

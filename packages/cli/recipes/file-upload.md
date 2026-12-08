@@ -32,7 +32,7 @@ defineSurface({
 
 - **The store must keep files.** `sqliteStore()`, `postgresStore()` and the in-memory store do. `createUiCalling` refuses to start when a surface declares `files` and the store can't keep them, and when an event lists `files` on a surface without slots.
 - **`accept`:** `image/*` means JPEG, PNG, WebP, GIF, HEIC/HEIF and AVIF, never SVG (it can carry scripts). Add `"application/pdf"` for documents: they're stored and shown to the user, but the model is only told it can't see them (see step 4). The server checks each file's first bytes and stores the type they show.
-- **The runtime checks the IDs, so the handler doesn't.** Before the handler runs, every ID in a `files` field must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `400 invalid_payload` with `reason: "unknown_file"` and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event: give it a message on the screen (step 3). A repeated ID counts once.
+- **The runtime checks the IDs, so the handler doesn't.** Before the handler runs, every ID in a `files` field must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs; this needs a store with `listSessions`, which `MemoryStore`, `sqliteStore` and `postgresStore` have: without it, only this link's own uploads). Anything else (made up, deleted, another user's) gets `400 invalid_payload` with `reason: "unknown_file"` and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event: give it a message on the screen (step 3). A repeated ID counts once.
 - **What gets recorded:** the event carries `files` (id, slot, name, type, size; never the bytes), and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`, even with `includePayload: false`. A field also in `redact` (an ID document) is checked the same way, but its files stay out of `UiEvent.files` and the agent never sees them.
 
 ## 2. Server
@@ -60,7 +60,7 @@ export const receiptPhotoImpl = implement(receiptPhoto, {
 });
 ```
 
-**If the screen keeps a draft** (the user can stop and a new link resumes it, recipe `multistep-form`), save the IDs in the draft, and let `resolve` show the draft's photos plus anything uploaded through this link since. Uploads through an earlier link of the same surface are still this user's, so the step accepts them again:
+**If the screen keeps a draft** (the user can stop and a new link resumes it, recipe `multistep-form`), save the IDs in the draft, and let `resolve` show the draft's photos plus anything uploaded through this link since. Uploads through an earlier link of the same surface are still this user's, so the step accepts them again. Send them in one of the event's `files` fields, as below, not in a plain field read with `ctx.files(ids)`: a photo one of the user's links listed in an event's `files` before one of their links of this surface completed counts as sent, and no link deletes it after. List the files in the submit event too where you can, so the record says what was sent:
 
 ```ts
 resolve: async ({ id }, ctx) => {
@@ -133,7 +133,7 @@ What it does for you:
 - **Downscales on the phone.** Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge at 85 % quality: a 3–5 MB phone photo goes up as a few hundred KB, which is about what the model reads anyway. A HEIC the browser can decode becomes a JPEG the model can see. The re-encode drops EXIF, GPS location included; a small JPEG is sent as it is only when it has no metadata and re-encoding would make it bigger. A file the browser can't decode (HEIC, outside Safari) goes up as it is. Animated WebP or APNG lose their animation, and transparency is flattened onto white.
 - **Retries safely.** Each photo gets a retry key. When an upload doesn't get through, its tile stays with **Try again**, which resends the same file with the same key, so a response lost on the way back never stores the photo twice. Its ✕ deletes it on the server too, so a photo stored without an answer doesn't keep the slot full.
 
-By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
+By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it: an upload of this link, or a resumed draft's photo uploaded through an earlier link of the same user to the same surface. A photo the user sent (its link completed, or one of their links of this surface listed it in an event's `files` before one of those links completed) is shown but never deleted, by any link. Protection starts when the link completes, not when the submit event is recorded: call `complete()` right after a successful submit, or a user who closes the tab before tapping Finish leaves the photos deletable by their next link. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
 
 ## 4. The agent sees the photo
 
@@ -150,27 +150,29 @@ convo.messages.push({ role: "user", content: aiSdkContent(woken) });
 const quiet = events.length ? await ui.agentContent(events) : [];
 convo.messages.push({ role: "user", content: [...aiSdkContent(quiet), { type: "text", text: userText }] });
 
-// Before every model call:
-convo.messages = aiSdkDropOldImages(convo.messages);
+// Before every model call (`removed`: photos the user took off the screen since, which stop being sent):
+convo.messages = aiSdkDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });
 ```
 
 ```ts
 import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic";
 
 messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
-messages = anthropicDropOldImages(messages); // before every request
+messages = anthropicDropOldImages(messages, { removed: await ui.removedImages(messages) }); // before every request
 ```
 
 Whatever the SDK, when the history already ends in a user message (a turn that ended with `stay_silent` leaves its tool result last; a failed request leaves your content), add to that message instead of pushing another: most APIs refuse two user messages in a row.
 
 | Adapter | Content | Trim the history |
 |---|---|---|
-| `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages)` |
-| `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages)` |
-| `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input)` |
-| `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages)` |
-| `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages)` |
-| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents)` in `beforeModelCallback` |
+| `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages, { removed })` |
+| `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages, { removed })` |
+| `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input, { removed })` |
+| `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages, { removed })` |
+| `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages, { removed })` |
+| `@ui-calling/adk` | `adkContent(parts)` as `newMessage.parts` | `adkDropOldImages(request.contents, { removed })` in an async `beforeModelCallback` |
+
+`removed` is `await ui.removedImages(history)` on the same history, just before (below).
 
 Pass the events from `ui.events` (the cursor) or `onEvent`, not ones you built or edited: only files recorded on the events are loaded. The guide's "Wiring the agent" has each adapter's whole loop.
 
@@ -180,7 +182,7 @@ What the model gets:
 - **Everything else is a note on the event's line** ("you can't see it: ask the user what it shows, or say a person will review it"): a PDF or HEIC, a file over 3.75 MB, one removed since, one the store can't read, the files past `maxImages`, and every file with `images: false`. The agent still knows a file came and what it's called, so it asks instead of guessing.
 - **Text-only models:** still use `ui.agentContent`, with `{ images: false }`: every file gets the note, so the agent knows there's a file it can't see, and no file is loaded. Its result is then one text part (`parts[0].text`). Don't keep `formatEventsForAgent` for this: it lists the file's name and type without the note, and the model may describe a photo it never saw.
 
-**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. A photo the user removed since stops being sent once a newer photo turn comes. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
+**Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. Pass `{ removed: await ui.removedImages(history) }` too: it finds the images that would be sent by their labels, checks that each file still exists (without loading it, when the store has `fileExists`), and each `…DropOldImages` turns those whose file is gone (the user tapped ✕ on the screen, or a retention policy deleted it) into a note saying it's no longer available, even in the newest message, so the agent stops describing a photo the user took back. A store that can't be read leaves the image. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
 
 ## 5. On a phone call
 

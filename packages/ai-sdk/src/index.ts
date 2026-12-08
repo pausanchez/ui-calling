@@ -74,6 +74,16 @@ function unknownPart(p: never): never {
 /** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
 const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
 
+/** What replaces an image whose file is gone (`removed`). The label before it still names the file. */
+const IMAGE_NO_LONGER_AVAILABLE =
+  "[That image is no longer available, so it is no longer attached: don't rely on what it showed; ask the user if you still need it.]";
+
+/** `…DropOldImages` options: `keep` images in the newest message (default 4); `removed` file IDs, from `ui.removedImages(history)`, become a note. */
+type DropOptions = { keep?: number; removed?: Iterable<string> };
+
+/** The file ID in the label `ui.agentContent` puts just before each image (`Image <id> "<name>", …`); core reads the same. */
+const labelFileId = (block: unknown) => /^Image ([A-Za-z0-9_-]+) "/.exec(String((block as { text?: unknown } | undefined)?.text ?? ""))?.[1];
+
 /**
  * Your history with the images kept only in the newest user message that has any, and at most the last `keep`
  * (default 4, as `maxImages`) in it; older image parts (file parts
@@ -83,13 +93,18 @@ const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no 
  *
  *   messages = aiSdkDropOldImages(messages);
  *   await generateText({ model, messages });
+ *
+ * With `removed` (from `ui.removedImages(history)`), an image whose file is gone (the user removed the photo, or it
+ * was deleted) becomes a note saying so, even in the newest message, and doesn't count toward `keep`.
  */
-export function aiSdkDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4 }: { keep?: number } = {}): M[] {
+export function aiSdkDropOldImages<M extends { role: string; content?: unknown }>(messages: M[], { keep = 4, removed }: DropOptions = {}): M[] {
   const isImage = (b: unknown) => {
     const part = b as { type?: unknown; mediaType?: unknown } | null;
     return part?.type === "image" || (part?.type === "file" && typeof part.mediaType === "string" && part.mediaType.startsWith("image"));
   };
   if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`aiSdkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const gone = new Set(removed ?? []);
+  const isGone = (blocks: unknown[], j: number) => gone.size > 0 && gone.has(labelFileId(blocks[j - 1]) ?? "");
   const hasImage = (m: M) => m.role === "user" && Array.isArray(m.content) && m.content.some(isImage);
   const newest = messages.findLastIndex(hasImage);
   // Counted back from the end of the newest image message: after a failed request the next turn's content joins that
@@ -99,8 +114,8 @@ export function aiSdkDropOldImages<M extends { role: string; content?: unknown }
     if (!hasImage(m)) return m;
     const blocks = m.content as unknown[];
     const kept = new Set<number>();
-    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j])) kept.add(j), left--;
-    return { ...m, content: blocks.map((b, j) => (isImage(b) && !kept.has(j) ? { type: "text", text: IMAGE_SHOWN_EARLIER } : b)) };
+    if (i === newest) for (let j = blocks.length - 1; j >= 0 && left > 0; j--) if (isImage(blocks[j]) && !isGone(blocks, j)) kept.add(j), left--;
+    return { ...m, content: blocks.map((b, j) => (!isImage(b) ? b : isGone(blocks, j) ? { type: "text", text: IMAGE_NO_LONGER_AVAILABLE } : kept.has(j) ? b : { type: "text", text: IMAGE_SHOWN_EARLIER })) };
   };
   return messages.map(stub);
 }

@@ -195,7 +195,7 @@ A woken turn pushes the events as a user message, with any photos they point at 
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
 convo.messages.push({ role: "user", content: anthropicContent(parts) });
-convo.messages = anthropicDropOldImages(convo.messages);   // only the newest images are resent
+convo.messages = anthropicDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // only the newest images are resent, and none the user removed
 ```
 
 On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
@@ -251,10 +251,10 @@ for (let round = 0; round < 6; round++) {
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
 convo.items.push({ role: "user", content: openaiResponsesContent(parts) });
-convo.items = openaiResponsesDropOldImages(convo.items);   // only the newest images are resent
+convo.items = openaiResponsesDropOldImages(convo.items, { removed: await ui.removedImages(convo.items) });   // only the newest images are resent, and none the user removed
 ```
 
-With Chat Completions it's `openaiChatContent(parts)` and `openaiChatDropOldImages(messages)`; a `tool` message takes only text, so images always go in a user message. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
+With Chat Completions it's `openaiChatContent(parts)` and `openaiChatDropOldImages(messages, { removed: await ui.removedImages(messages) })`; a `tool` message takes only text, so images always go in a user message. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
 
 **Amazon Bedrock** (`@ui-calling/bedrock`, Converse API, no SDK dependency): `bedrockTools(ui, filter?, turn?)` for `toolConfig.tools`, and `bedrockToolResult(ui, toolUse, who, filter?)` for each `toolUse` block. It returns `{ result, run }` and never throws. A loop with `@aws-sdk/client-bedrock-runtime`:
 
@@ -286,7 +286,7 @@ const content = bedrockContent(await ui.agentContent(events, { woken: true }));
 const last = convo.messages.at(-1);
 if (last?.role === "user") last.content = [...(last.content ?? []), ...content];
 else convo.messages.push({ role: "user", content });
-convo.messages = bedrockDropOldImages(convo.messages);   // Converse takes at most 20 images a request
+convo.messages = bedrockDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // Converse takes at most 20 images a request
 ```
 
 `woken` is `true` on those and `false` when the user wrote, so `stay_silent` stays listed on every turn and is refused on the user's.
@@ -303,7 +303,7 @@ const agent = new LlmAgent({
   name: "shop", model: "gemini-3.5-flash-lite", instruction: SYSTEM_PROMPT,
   tools: [adkToolset(ui, { onLink: (l, ctx) => links.get(ctx.sessionId)?.push(l) })],
   // ADK sends the session's whole history on every model call: send only the newest photos (the session keeps them all).
-  beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)),
+  beforeModelCallback: async ({ request }) => void (request.contents = adkDropOldImages(request.contents, { removed: await ui.removedImages(request.contents) })),
 });
 // The session ID is your chat's conversation ID, so its first message creates it.
 const runner = new Runner({ appName: "shop", agent, sessionService: new InMemorySessionService(), autoCreateSession: true });
@@ -424,8 +424,9 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
     role: "user",
     content: userText ? [...aiSdkContent(parts), { type: "text", text: userText }] : aiSdkContent(parts),
   });
-  // Every request resends the whole history: keep photos only in the newest turn that brought some.
-  convo.messages = aiSdkDropOldImages(convo.messages);
+  // Every request resends the whole history: keep photos only in the newest turn that brought some, and none the
+  // user removed on the screen since.
+  convo.messages = aiSdkDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });
 
   const links: SurfaceLink[] = [];
   let silent = false;
@@ -601,24 +602,27 @@ defineSurface({
 ```
 
 - **On the screen:** the `photo-picker` part does all of this, and downscales each photo on the phone to a JPEG of at most 1568 px (85 %, EXIF and GPS dropped) before uploading (`npx ui-calling add photo-picker`). By hand: `const ref = await upload("photos", file)` (the slot name is typed), `removeFile(id)`, and `fileUrl(id)` for an `<img>`. A rejected file throws `SurfaceActionError` with `code: "invalid_file"` and a `reason`: `file_too_large` (over `maxBytes`), `file_type_not_allowed` (not in `accept`), `file_type_mismatch` (its bytes aren't what its type says, e.g. a renamed non-image), `too_many_files` (the slot already holds `maxFiles` for this link), `empty_file` or `unknown_slot`. The server checks each file's first bytes (JPEG, PNG, WebP, GIF, HEIC/HEIF, AVIF, PDF) and stores the type they show. `image/*` covers only those image types: list any other (e.g. `"image/tiff"`, `"image/bmp"`) by name, and it's taken as declared, unchecked. `upload` sends a retry key per file and retries a lost response with the same key, so a file is stored once. A key reused in the same slot of the same link always returns the first file, whatever bytes are sent with it: use a new key for a new file. Check size and type on the screen too, so the user doesn't wait for an upload that will be refused.
-- **The event's `files`** names the top-level payload fields holding file IDs (a `string` or a `string[]`; a typo or a field of another type doesn't compile). Before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs when the agent opens the screen again). Anything else gets `invalid_payload` with `reason: "unknown_file"`, which `SurfaceReason` includes for that event. The recorded event carries `files` (id, slot, name, type, size; never bytes), and `formatEventsForAgent` shows them on its line. Repeated IDs count once. A field also in `redact` is checked, but its files stay out of `UiEvent.files`.
+- **The event's `files`** names the top-level payload fields holding file IDs (a `string` or a `string[]`; a typo or a field of another type doesn't compile). Before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs when the agent opens the screen again; needs a store with `listSessions`, without which only this link's uploads count). Anything else gets `invalid_payload` with `reason: "unknown_file"`, which `SurfaceReason` includes for that event. The recorded event carries `files` (id, slot, name, type, size; never bytes), and `formatEventsForAgent` shows them on its line. Repeated IDs count once. A field also in `redact` is checked, but its files stay out of `UiEvent.files`.
 - **In handlers:** `await ctx.files(p.photos)` reads those files' names and types. `ctx.files()` with no IDs lists this link's uploads.
 - **A stored upload records no event.** The step that uses the files reports them, so the agent reads "Attached 2 photos", not one line per upload. A refused upload is recorded as an `error` event (`action: "upload:<slot>"`, the reason as its `code`) that doesn't wake the agent: it reads it on its next turn.
-- **Safety.** `image/*` never matches SVG, which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP. File names are cut to the base name.
-- **The agent sees the photos** in the user message, never in a tool result: `ui.agentContent(events, { woken })` gives the events' text, then a label and the image for each JPEG, PNG, WebP or GIF they point at, and your adapter's converter makes it that SDK's content. Trim the history before every request with the adapter's helper, or the images pile up until every request fails on the API's size or image-count limits. Each keeps the images only in the newest user message that has any, at most `keep` (default 4) there; `{ keep: 0 }` drops them all, for after the agent has answered (a call does that).
+- **Safety.** `image/*` never matches SVG, which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface (a newer link can delete an earlier link's file, a resumed draft's photo, but no link deletes one the user sent: its link completed, or one of their links of this surface listed it in an event's `files` field before one of those links completed; a file read only through `ctx.files(ids)` isn't counted, so send a draft's files in `files` fields. Protection starts when a link completes: complete it right after the submit succeeds. Reuse across links needs a store with `listSessions`; without it, a link uses only its own uploads), with `nosniff` and a sandboxing CSP. File names are cut to the base name.
+- **The agent sees the photos** in the user message, never in a tool result: `ui.agentContent(events, { woken })` gives the events' text, then a label and the image for each JPEG, PNG, WebP or GIF they point at, and your adapter's converter makes it that SDK's content. Trim the history before every request with the adapter's helper, or the images pile up until every request fails on the API's size or image-count limits. Each keeps the images only in the newest user message that has any, at most `keep` (default 4) there; `{ keep: 0 }` drops them all, for after the agent has answered (a call does that). Pass `{ removed: await ui.removedImages(history) }` too, so a photo the user removed since stops being sent (below).
 
   | Adapter | Content | Trim the history |
   |---|---|---|
-  | `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages)` |
-  | `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages)` |
-  | `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input)` |
-  | `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages)` |
-  | `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages)` |
-  | `@ui-calling/adk` | `adkContent(parts)` | `adkDropOldImages(request.contents)` in `beforeModelCallback` |
+  | `@ui-calling/anthropic` | `anthropicContent(parts)` | `anthropicDropOldImages(messages, { removed })` |
+  | `@ui-calling/ai-sdk` | `aiSdkContent(parts)` | `aiSdkDropOldImages(messages, { removed })` |
+  | `@ui-calling/openai` (Responses) | `openaiResponsesContent(parts)` | `openaiResponsesDropOldImages(input, { removed })` |
+  | `@ui-calling/openai` (Chat Completions) | `openaiChatContent(parts)` | `openaiChatDropOldImages(messages, { removed })` |
+  | `@ui-calling/bedrock` (Converse) | `bedrockContent(parts)` | `bedrockDropOldImages(messages, { removed })` |
+  | `@ui-calling/adk` | `adkContent(parts)` | `adkDropOldImages(request.contents, { removed })` in an async `beforeModelCallback` |
+
+  `removed` is `await ui.removedImages(history)` on the same history, just before.
   | `@ui-calling/twilio` (a call) | `content()` / `screen.unseenContent()`, then your model's converter | the same helper with `{ keep: 0 }` |
 
   "Wiring the agent" shows each one in its loop.
 - **What the model can't see becomes a note.** At most `maxImages` images per call (default 4, the newest). A PDF, a HEIC, a file over 3.75 MB, one removed since, one the store can't read, and the files past `maxImages` get a note on their event's line instead: the agent can't see it, so it asks the user what it shows or says a person will review it. PDFs are stored and served to the screen like photos; only the model doesn't get them. For a text-only model pass `{ images: false }`: every file becomes that note and no file is loaded.
+- **A photo removed later stops being sent.** An image already in your history stays there; pass `{ removed: await ui.removedImages(history) }` to your adapter's `…DropOldImages` before every request, and an image whose file is gone (the user tapped ✕, or it was deleted) becomes a note that it's no longer available, even in the newest turn.
 - **Storage.** `sqliteStore()` keeps files in its database, fine for photos on one machine; `postgresStore()` keeps them in Postgres, for several machines. For object storage, see "Persistence".
 
 ### Screens the agent changes while they're open
@@ -895,9 +899,9 @@ createUiCalling({ store: sqliteStore(), ... })   // from @ui-calling/sqlite: .ui
 
   `sqliteStore()` does the same in its `ui_turns` table, so processes sharing one file (a cluster on one machine) keep turns apart too.
 - **Status moves on several instances:** implement `updateSessionIf(id, status, patch)` as one conditional write that returns whether it changed a row (`UPDATE ui_sessions SET … WHERE id = $1 AND status = $2`). Without it, two tabs or instances can both record the first `opened`, or both mark a screen `abandoned` and wake the agent twice. Add `countEvents` so each event doesn't read the session's whole history to check its limits.
-- **Live screens on several instances:** implement `mergeLive(id, patch, at, release?)` as one atomic write that merges `patch` into the session's `live.data`, removes the `release` keys, adds one to `live.revision` and returns the new `live`, so two updates at once both land. Without it, the runtime reads then writes, one update at a time per instance only. Your `updateSession` must be atomic too (a read and a write in one transaction), or a status move can write back an older `live`. Let `listSessions` filter by `conversationId`, so `ui.update(contract, { conversationId })` doesn't read every session. `postgresStore` has the SQL; `mergeLive()` from `@ui-calling/core` builds the value.
+- **Live screens on several instances:** implement `mergeLive(id, patch, at, release?)` as one atomic write that merges `patch` into the session's `live.data`, removes the `release` keys, adds one to `live.revision` and returns the new `live`, so two updates at once both land. Without it, the runtime reads then writes, one update at a time per instance only. Your `updateSession` must be atomic too (a read and a write in one transaction), or a status move can write back an older `live`. Let `listSessions` filter by `conversationId`, so `ui.update(contract, { conversationId })` doesn't read every session, and by `subject`, which `deleteFile` uses to find the user's completed links (both are filtered again, so a store that ignores them still works). `postgresStore` has the SQL; `mergeLive()` from `@ui-calling/core` builds the value.
 - **Safe retries:** implement `claimEventKey(sessionId, key, staleMs)`, `finishEventKey(sessionId, key, eventId)` and `releaseEventKey(sessionId, key)`, on a table keyed by `(session_id, key)`. The claim is one atomic upsert that succeeds when the key is new, or unfinished and older than `staleMs`; `releaseEventKey` deletes only unfinished keys, and `forget` deletes a session's keys with it. `postgresStore` has the SQL.
-- **Files on object storage** (a bucket): the store's four file methods are the only place files go, so wrap a store and replace them. `putFile(file, bytes)` and `getFile(id)` (returns `{ file, bytes }` or `undefined`), `listFiles(sessionId)` (that session's files, in upload order) and `deleteFile(id)`. Keep the metadata (`UiFile`: id, session, slot, name, type, size, time) where you can list it by session, and the bytes in the bucket:
+- **Files on object storage** (a bucket): the store's file methods are the only place files go, so wrap a store and replace them. `putFile(file, bytes)` and `getFile(id)` (returns `{ file, bytes }` or `undefined`), `listFiles(sessionId)` (that session's files, in upload order), `deleteFile(id)`, and `fileExists(id)` (optional, without reading bytes; replace it too when you spread a store that has one, or it answers from the wrong place). Keep the metadata (`UiFile`: id, session, slot, name, type, size, time) where you can list it by session, and the bytes in the bucket:
 
   ```ts
   const base = postgresStore(pool);   // or sqliteStore() on one machine
@@ -907,6 +911,7 @@ createUiCalling({ store: sqliteStore(), ... })   // from @ui-calling/sqlite: .ui
     getFile: async (id) => { const file = await meta.get(id); return file && { file, bytes: await bucket.get(id) }; },
     listFiles: (sessionId) => meta.bySession(sessionId),   // upload order
     deleteFile: async (id) => { await bucket.delete(id); await meta.remove(id); },
+    fileExists: async (id) => Boolean(await meta.get(id)),   // ui.removedImages, before every model call
     // ui.forget only calls the store's forget: delete the bucket's objects for the sessions it deletes.
     forget: async (filter) => {
       const sessions = (await base.listSessions!({})).filter((s) => matchesForget(s, filter));
@@ -1126,7 +1131,7 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `liveInput(contract)` | The Zod schema of what `ui.update` takes for a contract (its `live` fields, all optional, nothing else): `z.toJSONSchema(liveInput(contract))` is the agent tool's `input_schema`. `SurfaceUpdate<typeof contract>` is its type |
 | `event(payload, { … })` | `describe(payload) => string`, `wake?` (default `false`), `redact?` (payload keys hidden from the log and the agent), `includePayload?` (default `true`; `false` leaves the JSON out of what the agent reads when `describe` already says it), `reasons?` (the `SurfaceError` codes its handler may throw; `SurfaceReason<typeof contract>` is their union, for the screen's messages; an unlisted code logs a warning) |
 | `implement(surface, { … })` | `resolve(input, ctx) => Promise<data>`, `summarize(data, moment) => string` (`moment.after` is the event it follows, if any; `moment.time(date)` writes a time in `timeZone`), `on?: { [event]: (payload, ctx) => Promise<data \| ctx.unchanged() \| void> }`. `resolve` and handlers must be `async` (or return a Promise) |
-| `ctx` | `{ subject, input, conversationId, locale, session, files(ids?), resolve(), unchanged(data?), reportError(err, context?), eventKey? }`; `reportError` records a failure of part of the screen for the agent (waking it once per code) without failing the load; `eventKey` (in handlers) is the key the screen sent with this action, the same on every retry: pass it to APIs that take an idempotency key; `input` is what the agent passed, typed by the contract; `files()` lists this link's uploads; `files(ids)` also accepts this user's uploads from earlier links to the same surface; `resolve()` runs `resolve` again with the link's input, for a handler to return; `unchanged(data?)` says the event changed nothing (not recorded, no wake); `release(...fields)` (in handlers, on `live` surfaces) hands those fields back from the agent, so `resolve`'s value shows again: call it when the user corrects one |
+| `ctx` | `{ subject, input, conversationId, locale, session, files(ids?), resolve(), unchanged(data?), reportError(err, context?), eventKey? }`; `reportError` records a failure of part of the screen for the agent (waking it once per code) without failing the load; `eventKey` (in handlers) is the key the screen sent with this action, the same on every retry: pass it to APIs that take an idempotency key; `input` is what the agent passed, typed by the contract; `files()` lists this link's uploads; `files(ids)` also accepts this user's uploads from earlier links to the same surface (with a store that has `listSessions`); `resolve()` runs `resolve` again with the link's input, for a handler to return; `unchanged(data?)` says the event changed nothing (not recorded, no wake); `release(...fields)` (in handlers, on `live` surfaces) hands those fields back from the agent, so `resolve`'s value shows again: call it when the user corrects one |
 | `new SurfaceError(code, message, { retryable?, refused? })` | An expected failure; `code` and `message` reach the agent, `code` reaches the screen as `reason`. `refused: true` for a business refusal (422, doesn't wake the agent) rather than an outage (502) |
 
 ### `UiEvent`

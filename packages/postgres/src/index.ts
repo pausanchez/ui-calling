@@ -100,11 +100,11 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       );
       return r.rows[0]?.live as LiveState | undefined;
     },
-    async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
-      const r = await q("SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2)", [
-        status ?? null,
-        conversationId ?? null,
-      ]);
+    async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
+      const r = await q(
+        "SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2) AND ($3::text IS NULL OR subject = $3)",
+        [status ?? null, conversationId ?? null, subject ?? null],
+      );
       return r.rows.map((row) => row.data as UiSession);
     },
 
@@ -157,6 +157,9 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     },
     async deleteFile(id: string) {
       await q("DELETE FROM ui_files WHERE id = $1", [id]);
+    },
+    async fileExists(id: string) {
+      return (await q("SELECT 1 FROM ui_files WHERE id = $1", [id])).rows.length > 0;
     },
 
     // One statement: a pool may run each query on a different connection, so BEGIN … COMMIT across calls wouldn't hold.

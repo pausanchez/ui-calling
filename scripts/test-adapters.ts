@@ -371,6 +371,13 @@ class FlakyFiles extends MemoryStore {
     if (this.failing.has(id)) throw new Error("disk on fire");
     return super.getFile(id);
   }
+  /** What `fileExists` was asked, to see that `ui.removedImages` checks only what would be sent. */
+  checked: string[] = [];
+  override async fileExists(id: string) {
+    this.checked.push(id);
+    if (this.failing.has(id)) throw new Error("disk on fire");
+    return super.fileExists(id);
+  }
 }
 const fileStore = new FlakyFiles();
 const withFiles = createUiCalling({
@@ -588,6 +595,114 @@ await check("anthropic + ai-sdk: a later photo turn sends only its own images; e
   await generateText({ model, messages: aiSdkDropOldImages(aiHistory) });
   const files = prompt.filter((m) => m.role === "user").map((m) => (m.content as { type: string }[]).filter((p) => p.type === "file").length);
   assert.deepEqual(files, [0, 2], "only the second turn's images reach the model");
+});
+
+await check("every adapter: a photo removed on a resumed draft's screen stops being sent on the next turn, even in the newest batch (UIC-38)", async () => {
+  // Link A: the user uploads two photos and the step records them. The agent opens the screen again (link B): the draft resumes.
+  const a = await fileTurn("c-img-38");
+  const kept = await a.up("kept.png", signed(PNG, 16), "image/png");
+  const removed = await a.up("removed.png", signed(PNG, 17), "image/png");
+  await withFiles.emit(a.token, "photos_added", { photos: [kept.id, removed.id] });
+  const parts = await withFiles.agentContent(await a.events(), UTC);
+  const b = await fileTurn("c-img-38");
+  assert.notEqual(b.token, a.token);
+  // ✕ on link B, on a photo uploaded through link A: the same user and surface, so the store lets it go.
+  await withFiles.deleteFile(b.token, removed.id);
+  assert.equal(await fileStore.getFile(removed.id), undefined, "gone from the store, not only from the screen");
+  const b64 = (i: number) => Buffer.from(signed(PNG, i)).toString("base64");
+  const GONE = /That image is no longer available/;
+
+  const history: Anthropic.MessageParam[] = [{ role: "user", content: anthropicContent(parts) }, { role: "assistant", content: "Got both." }];
+  const gone = await withFiles.removedImages(history);
+  assert.deepEqual([...gone], [removed.id], "only the photo whose file is gone");
+  const imagesIn = (m: Anthropic.MessageParam) =>
+    typeof m.content === "string" ? [] : (m.content as { type: string; source?: { data: string } }[]).filter((x) => x.type === "image").map((x) => x.source!.data);
+  assert.deepEqual(anthropicDropOldImages(history).map(imagesIn), [[b64(16), b64(17)], []], "without `removed`, the newest batch still sends it");
+  const trimmed = anthropicDropOldImages(history, { removed: gone });
+  assert.deepEqual(trimmed.map(imagesIn), [[b64(16)], []]);
+  assert.match(JSON.stringify(trimmed[0]), GONE);
+  assert.match(JSON.stringify(trimmed[0]), new RegExp(`Image ${removed.id}`), "its label still says which file it was");
+  assert.deepEqual([...(await withFiles.removedImages(trimmed))], [], "a note is no longer an attached image: not looked up again");
+  assert.deepEqual(anthropicDropOldImages(history, { keep: 1, removed: gone }).map(imagesIn), [[b64(16)], []], "a removed image doesn't use up `keep`");
+
+  // Every image of the newest batch removed: none is sent, and each says so.
+  await withFiles.deleteFile(b.token, kept.id);
+  const allGone = await withFiles.removedImages(history);
+  assert.deepEqual([...allGone].sort(), [kept.id, removed.id].sort());
+  const none = anthropicDropOldImages(history, { removed: allGone });
+  assert.deepEqual(none.map(imagesIn), [[], []]);
+  assert.equal(JSON.stringify(none[0]).match(/That image is no longer available/g)?.length, 2);
+
+  // Another user's link can't delete it, nor one of another user's earlier links.
+  const other = await fileTurn("c-img-38-other", "user-10");
+  const theirs = await other.up("theirs.png", signed(PNG, 18), "image/png");
+  await assert.rejects(withFiles.deleteFile(b.token, theirs.id), (err: { code: string }) => err.code === "not_found");
+  assert.ok(await fileStore.getFile(theirs.id));
+});
+
+await check("every adapter: `removed` turns the image into the note in the SDK's own text block, newest message or older", async () => {
+  const t = await fileTurn("c-img-38b");
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) ids.push((await t.up(`p${i}.png`, signed(PNG, 20 + i), "image/png")).id);
+  await withFiles.emit(t.token, "photos_added", { photos: [ids[0]!] });
+  const older = await withFiles.agentContent((await t.events()).slice(-1), UTC);
+  await withFiles.emit(t.token, "photos_added", { photos: [ids[1]!, ids[2]!] });
+  const newer = await withFiles.agentContent((await t.events()).slice(-1), UTC);
+  // The first photo (older message) and the second (newest) are removed.
+  await withFiles.deleteFile(t.token, ids[0]!);
+  await withFiles.deleteFile(t.token, ids[1]!);
+  const GONE = /That image is no longer available/;
+  const EARLIER = /shown in an earlier turn/;
+
+  // Only the newest message's images are checked: the older one becomes a note anyway.
+  const anthropic: Anthropic.MessageParam[] = [
+    { role: "user", content: anthropicContent(older) },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: anthropicContent(newer) },
+  ];
+  fileStore.checked = [];
+  const removed = await withFiles.removedImages(anthropic);
+  assert.deepEqual([...removed], [ids[1]]);
+  assert.deepEqual(fileStore.checked.sort(), [ids[1], ids[2]].sort(), "existence only, of the images that would be sent");
+  // A removed image in an older message, named in `removed` anyway (e.g. from an earlier call), says it's gone.
+  const both = new Set([ids[0]!, ids[1]!]);
+  const kept = anthropicDropOldImages(anthropic, { removed: both });
+  assert.match(JSON.stringify(kept[0]), GONE);
+  assert.doesNotMatch(JSON.stringify(kept[0]), EARLIER);
+  assert.equal(JSON.stringify(kept[2]).match(/"type":"image"/g)?.length, 1);
+  // `keep` reaches as far back as `…DropOldImages` would: keep 1 with the last one present checks only it.
+  fileStore.checked = [];
+  assert.deepEqual([...(await withFiles.removedImages(anthropic, { keep: 1 }))], []);
+  assert.deepEqual(fileStore.checked, [ids[2]]);
+  await assert.rejects(withFiles.removedImages(anthropic, { keep: -1 }), /keep must be a whole number/);
+
+  const textOf = (blocks: unknown[]) => blocks.filter((x) => GONE.test(JSON.stringify(x)));
+  const chat = [{ role: "user", content: openaiChatContent(older) }, { role: "assistant", content: "ok" }, { role: "user", content: openaiChatContent(newer) }];
+  const c = openaiChatDropOldImages(chat, { removed: both });
+  assert.deepEqual(textOf(c[0]!.content as unknown[]).map((x) => (x as { type: string }).type), ["text"], "Chat Completions: a text part");
+  assert.deepEqual(textOf(c[2]!.content as unknown[]).map((x) => (x as { type: string }).type), ["text"]);
+  assert.equal((c[2]!.content as { type: string }[]).filter((x) => x.type === "image_url").length, 1);
+  const responses = [{ role: "user", content: openaiResponsesContent(older) }, { role: "user", content: openaiResponsesContent(newer) }];
+  const r = openaiResponsesDropOldImages(responses, { removed: both });
+  assert.deepEqual(textOf(r[1]!.content).map((x) => (x as { type: string }).type), ["input_text"], "Responses: an input_text part");
+  assert.equal(r[1]!.content.filter((x) => x.type === "input_image").length, 1);
+  const ai = aiSdkDropOldImages([{ role: "user", content: aiSdkContent(older) }, { role: "user", content: aiSdkContent(newer) }], { removed: both });
+  assert.deepEqual(ai.map((m) => (m.content as { type: string }[]).filter((x) => x.type === "file").length), [0, 1]);
+  assert.match(JSON.stringify(ai[0]), GONE);
+  const converse = bedrockDropOldImages([{ role: "user", content: bedrockContent(older) }, { role: "user", content: bedrockContent(newer) }], { removed: both });
+  assert.deepEqual(converse.map((m) => m.content.filter((x) => (x as { image?: unknown }).image !== undefined).length), [0, 1]);
+  assert.match(JSON.stringify(converse[0]), GONE);
+  const adk = adkDropOldImages([{ role: "user", parts: adkContent(older) }, { role: "user", parts: adkContent(newer) }], { removed: both });
+  assert.deepEqual(adk.map((x) => x.parts.filter((p) => (p as { inlineData?: unknown }).inlineData !== undefined).length), [0, 1]);
+  assert.match(JSON.stringify(adk[0]), GONE);
+
+  // A store that can't be read leaves the image: it isn't known to be gone.
+  fileStore.failing.add(ids[1]!);
+  try {
+    assert.deepEqual([...(await withFiles.removedImages(anthropic))], []);
+  } finally {
+    fileStore.failing.delete(ids[1]!);
+  }
 });
 
 await check("anthropic + ai-sdk: after a failed request, batches merged into one message still send only the newest 4 images", async () => {

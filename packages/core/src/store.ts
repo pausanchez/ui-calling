@@ -86,7 +86,7 @@ export interface UiStore {
    * and `ui.update(contract, { conversationId })` find a conversation's screens. Honor `conversationId` so that last
    * one doesn't read every session (the runtime filters again, so a store that ignores it still works).
    */
-  listSessions?(query: { status?: SessionStatus; conversationId?: string }): Promise<UiSession[]>;
+  listSessions?(query: { status?: SessionStatus; conversationId?: string; subject?: string }): Promise<UiSession[]>;
   /**
    * Optional, all four together: needed only by surfaces that declare `files`. Bytes can live elsewhere
    * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order.
@@ -95,6 +95,8 @@ export interface UiStore {
   getFile?(id: string): Promise<{ file: UiFile; bytes: Uint8Array } | undefined>;
   listFiles?(sessionId: string): Promise<UiFile[]>;
   deleteFile?(id: string): Promise<void>;
+  /** Optional: whether a file is stored, without reading its bytes. `ui.removedImages` uses it before every model call; without it, `getFile`. */
+  fileExists?(id: string): Promise<boolean>;
   /**
    * Optional: delete matching sessions with their events and files, for a deletion request or a retention
    * policy. `ui.forget(...)` needs it. Returns how many of each it deleted.
@@ -217,6 +219,10 @@ export class MemoryStore implements UiStore {
     this.files.delete(id);
   }
 
+  async fileExists(id: string) {
+    return this.files.has(id);
+  }
+
   async forget(filter: ForgetFilter) {
     const ids = new Set([...this.sessions.values()].filter((s) => matchesForget(s, filter)).map((s) => s.id));
     const before = { events: this.events.length, files: this.files.size };
@@ -239,8 +245,10 @@ export class MemoryStore implements UiStore {
     if (this.turns.get(conversationId)?.holder === holder) this.turns.delete(conversationId);
   }
 
-  async listSessions({ status, conversationId }: { status?: SessionStatus; conversationId?: string }) {
-    return [...this.sessions.values()].filter((s) => (!status || s.status === status) && (!conversationId || s.conversationId === conversationId));
+  async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
+    return [...this.sessions.values()].filter(
+      (s) => (!status || s.status === status) && (!conversationId || s.conversationId === conversationId) && (!subject || s.subject === subject),
+    );
   }
 
   async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {

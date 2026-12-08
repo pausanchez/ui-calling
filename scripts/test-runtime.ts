@@ -625,6 +625,10 @@ await check("files: a draft can use the same user's uploads from an earlier link
   const theirs = ((await (await put(other, png())).json()) as { file: { id: string } }).file.id;
   await assert.rejects(withFiles.emit(later, "photos_added", { photos: [earlier, theirs] }), (err: { reason: string }) => err.reason === "unknown_file");
   assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${theirs}`))).status, 404);
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${theirs}`, { method: "DELETE" }))).status, 404, "nor delete it");
+  // ✕ on the resumed draft's photo deletes it, though an earlier link uploaded it (UIC-38).
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`, { method: "DELETE" }))).status, 200);
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${first}/files/${earlier}`))).status, 404, "gone for every link");
 });
 
 await check("dev routes: open a screen for a test user and read what the agent would, only when asked for and on localhost", async () => {
@@ -671,13 +675,128 @@ await check("hardening: screen text can't fake lines or close <ui_events>, and o
   assert.equal((await ui.runTool("show_note", {}, { conversationId: "c20", subject: "user-20" }, (n) => n !== "show_note")).ok, false);
 });
 
-await check("files: a newer link can show an earlier upload but not delete it", async () => {
+await check("files: a newer link can show a completed link's upload but not delete it", async () => {
   const first = await claimLink();
   const earlier = ((await (await put(first, png())).json()) as { file: { id: string } }).file.id;
+  await withFiles.emit(first, "completed"); // what the user sent, not a draft
   const later = await claimLink();
   const del = await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`, { method: "DELETE" }));
   assert.equal(del.status, 404);
-  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${first}/files/${earlier}`))).status, 200, "still there");
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${later}/files/${earlier}`))).status, 200, "still there");
+});
+
+await check("files: a photo a resumed draft sent can't be deleted by any later link, nor by the link that uploaded it (UIC-38)", async () => {
+  const del = (t: string, id: string) => filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${id}`, { method: "DELETE" }));
+  const a = await claimLink(); // uploads P and Q, never completes
+  const p = ((await (await put(a, png())).json()) as { file: { id: string } }).file.id;
+  const q = ((await (await put(a, png())).json()) as { file: { id: string } }).file.id;
+  const b = await claimLink(); // resumes the draft: sends P, then completes
+  await withFiles.emit(b, "photos_added", { photos: [p] });
+  const c = await claimLink(); // a later (or leaked) link, before B completes: still a draft's photo
+  await withFiles.emit(b, "completed");
+  assert.equal((await del(c, p)).status, 404, "sent: a later link can't delete it");
+  assert.equal((await del(a, p)).status, 404, "nor the link that uploaded it");
+  assert.equal((await filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${c}/files/${p}`))).status, 200, "still there, and shown");
+  // Q was never sent: the draft's leftover can still be taken back.
+  assert.equal((await del(c, q)).status, 200);
+});
+
+await check("files: two links using the same photo at once, on a slow store, both count: once one completes, no link deletes it (UIC-38)", async () => {
+  // Every store call waits a few ms, so the two events' reads and writes interleave.
+  const slow = new MemoryStore();
+  for (const k of Object.getOwnPropertyNames(MemoryStore.prototype)) {
+    const fn = (slow as unknown as Record<string, unknown>)[k];
+    if (typeof fn !== "function" || k === "constructor") continue;
+    (slow as unknown as Record<string, unknown>)[k] = async (...args: unknown[]) => {
+      await new Promise((r) => setTimeout(r, 1 + Math.random() * 4));
+      return (fn as (...a: unknown[]) => unknown).apply(slow, args);
+    };
+  }
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store: slow,
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-slow", subject: "user-slow" })).url);
+  for (let run = 0; run < 5; run++) {
+    const a = await link();
+    const [p, q] = [await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) }), await ui.upload(a, "photos", { name: "q.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) })];
+    const [b, c] = [await link(), await link()];
+    // B uses P and Q in two events at once, while C (a leaked link) uses P too.
+    await Promise.all([ui.emit(b, "photos_added", { photos: [p.id] }), ui.emit(b, "photos_added", { photos: [q.id] }), ui.emit(c, "photos_added", { photos: [p.id] })]);
+    await ui.emit(b, "completed");
+    for (const id of [p.id, q.id]) {
+      await assert.rejects(ui.deleteFile(c, id), (err: { code: string }) => err.code === "not_found", `run ${run}: sent, so C can't delete it`);
+      await assert.rejects(ui.deleteFile(a, id), (err: { code: string }) => err.code === "not_found", `run ${run}: nor A`);
+    }
+  }
+});
+
+await check("files: a draft's photo listed by a step is sent once a later link submits without listing it; an older submit doesn't count (UIC-38)", async () => {
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-submit", subject: "user-submit" })).url);
+  const bytes = async () => new Uint8Array(await png().arrayBuffer());
+  // An earlier application, submitted before this draft began: it doesn't make the new photos "sent".
+  await ui.emit(await link(), "completed");
+  await new Promise((r) => setTimeout(r, 5)); // in the same millisecond it would count: the safe side
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: await bytes() });
+  const q = await ui.upload(a, "photos", { name: "q.png", type: "image/png", bytes: await bytes() });
+  await ui.emit(a, "photos_added", { photos: [p.id, q.id] }); // the photo step, then the user stops
+  await ui.deleteFile(a, q.id); // still a draft: taken back
+  // B resumes past the photo step and submits, with no files in its own events (like the demo's return_submitted).
+  const b = await link();
+  await ui.emit(b, "completed");
+  await assert.rejects(ui.deleteFile(a, p.id), (err: { code: string }) => err.code === "not_found", "A, still open, can't delete what was submitted");
+  await assert.rejects(ui.deleteFile(await link(), p.id), (err: { code: string }) => err.code === "not_found", "nor a later link");
+  // An unlisted leftover of the draft can still go.
+  const r = await ui.upload(a, "photos", { name: "r.png", type: "image/png", bytes: await bytes() });
+  await ui.deleteFile(a, r.id);
+});
+
+await check("files: a link marked completed whose completed event was never recorded protects every photo listed before (UIC-38)", async () => {
+  class LosesCompleted extends MemoryStore {
+    override async appendEvent(e: Parameters<MemoryStore["appendEvent"]>[0]) {
+      if (e.type === "completed") throw new Error("disk on fire");
+      return super.appendEvent(e);
+    }
+  }
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store: new LosesCompleted(),
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-lost", subject: "user-lost" })).url);
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) });
+  const b = await link();
+  await ui.emit(b, "opened").catch(() => {}); // B's last event, older than A's listing below
+  await new Promise((r) => setTimeout(r, 5));
+  await ui.emit(a, "photos_added", { photos: [p.id] });
+  await ui.emit(b, "completed").catch(() => {}); // the status is set, then recording the event fails
+  await assert.rejects(ui.deleteFile(a, p.id), (err: { code: string }) => err.code === "not_found");
+});
+
+await check("files: a store without listSessions keeps each link to its own uploads, so no link deletes another's sent photo (UIC-38)", async () => {
+  const store = new MemoryStore();
+  (store as { listSessions?: unknown }).listSessions = undefined;
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store,
+    surfaces: [implement(claim, { resolve: async () => ({ photos: 0 }), summarize: () => "", on: { photos_added: async (p) => ({ photos: p.photos.length }), cover_set: async () => ({ photos: 1 }), id_sent: async () => ({ photos: 2 }) } })],
+  });
+  const link = async () => token((await ui.call("show_claim", {}, { conversationId: "c-nolist", subject: "user-nolist" })).url);
+  const a = await link();
+  const p = await ui.upload(a, "photos", { name: "p.png", type: "image/png", bytes: new Uint8Array(await png().arrayBuffer()) });
+  await ui.emit(a, "photos_added", { photos: [p.id] });
+  const b = await link();
+  await assert.rejects(ui.emit(b, "photos_added", { photos: [p.id] }), (err: { reason: string }) => err.reason === "unknown_file", "B can't reuse A's photo");
+  await assert.rejects(ui.deleteFile(b, p.id), (err: { code: string }) => err.code === "not_found", "nor delete it");
+  await assert.rejects(ui.file(b, p.id), (err: { code: string }) => err.code === "not_found", "nor show it");
+  await ui.deleteFile(a, p.id); // A's own, which no other link could have sent
 });
 
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {
