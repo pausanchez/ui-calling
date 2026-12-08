@@ -413,12 +413,12 @@ assert.ok(nothing.startsWith(MESSAGES.said), `the next request failed: ${nothing
 assert.ok(!nothing.includes(MESSAGES.opening) && !nothing.includes(MESSAGES.sent), nothing);
 await cut.hangUp();
 
-// 2. They hear the first reply whole and cut into the next one: the first stays, the next goes.
+// 2. They hear the first reply whole and cut into the next one: the first stays, once, and the next goes.
 const whole = await simulateCall({ webhook, authToken: "check", quietMs });
 void whole.say("Quiero cambiar la hora de mi visita");
 await until(() => whole.heard.join("").includes(MESSAGES.opening));
 const heard = await whole.interrupt(MESSAGES.recall);
-assert.ok(heard.includes(MESSAGES.opening) && !heard.includes(MESSAGES.sent), heard);
+assert.ok(heard.split(MESSAGES.opening).length === 2 && !heard.includes(MESSAGES.sent), heard);
 
 // 3. They cut into the agent's comment on the screen: it goes too.
 await event(tokenOf(), "opened");
