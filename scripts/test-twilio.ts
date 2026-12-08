@@ -906,6 +906,39 @@ await check("default pacing: a short sentence playing doesn't hold the next back
   }
 });
 
+await check("default pacing counts from when a reported segment's audio ended, not from when the report came (UIC-11)", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  try {
+    const sent: string[] = [];
+    const relay = conversationRelay({ send: (j) => void (JSON.parse(j).token && sent.push(JSON.parse(j).token.trim())) });
+    relay.receive(JSON.stringify({ type: "info", name: "tokensPlayed", value: "Hola." }));
+    // No commas: the report at the end of the first sentence is the last one until "Lo enviamos…" ends, 4 s later.
+    const first = "Vale ya tengo tu pedido delante.";
+    const long = "Lo enviamos ayer desde el almacén de Rapido Express y llega mañana por la tarde sin falta.";
+    const r = relay.reply();
+    for (const x of [first, long, "Te aviso cuando salga del reparto."]) r.write(x + " ");
+    r.end();
+    assert.deepEqual(sent, [first, long]);
+    relay.receive(JSON.stringify({ type: "info", name: "agentSpeaking", value: "on" }));
+    // The voice is slower than the estimate: the first sentence is reported at 3 s. Reports come 0.4–1.4 s after
+    // their audio (paced call A), so the long one started by 2.6 s; its estimate (55 ms a letter) ends 2.6 s +
+    // speech, and the last sentence goes 2.5 s before that (and 1 ms, the timer's).
+    mock.timers.tick(3000);
+    assert.equal(sent.length, 2, "the test needs the last sentence still waiting here");
+    relay.receive(JSON.stringify({ type: "info", name: "tokensPlayed", value: first }));
+    const speech = [...long].filter((c) => /[\p{L}\p{N}]/u.test(c)).length * 55;
+    const latest = 3000 - 400 + speech - 2500;
+    assert.ok(latest > 3000);
+    mock.timers.tick(latest - 3000);
+    assert.equal(sent.length, 2, "not before");
+    mock.timers.tick(1);
+    assert.equal(sent.length, 3, `sent at ${latest + 1} ms, counted from when the audio ended at the latest; from the report, 0.4 s later`);
+    relay.close();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 /** Runs `fn` on a mocked clock; `play(c)` moves Twilio's audio on by a segment, 1.5 s later. */
 async function onClock(fn: (play: (c: ReturnType<typeof fakeCall>, times?: number) => void) => Promise<void> | void) {
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
