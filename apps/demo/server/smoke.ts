@@ -17,7 +17,7 @@ globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
   return Response.json(next.body, { status: next.status });
 }) as typeof fetch;
 const { app, CONVERSATION } = await import("./app");
-const { settled, handleUiEvent } = await import("./agent");
+const { settled, handleUiEvent, getConversation } = await import("./agent");
 const { ui } = await import("./ui");
 const { DEMO_CODE, DEMO_PIN } = await import("./identity");
 const { createHmac } = await import("node:crypto");
@@ -107,18 +107,38 @@ await check("order: a wake with nothing new to say ends in stay_silent, is count
   await call("POST", "/api/demo/failures", { carrierApi: true });
   const move = { date: "2026-11-28", window: "10:00–14:00" };
   await event(a, "opened");
+  await event(b, "opened");
+  const opened = await chat();
+  assert.equal(opened.silentWakes, 2, "each open woke the agent (wakeOnOpen), which stayed silent");
   await event(a, "reschedule_delivery", move);
   const before = await chat();
-  assert.equal(before.silentWakes, 0);
-  assert.equal(before.calls.at(-1)?.tool, "show_order_status", "the first failure got an apology");
+  assert.equal(before.chat.length, opened.chat.length + 1, "the first failure got an apology");
+  assert.equal(before.silentWakes, 2);
   // The second screen fails the same way: its error wakes the agent, but the apology was already sent.
-  await event(b, "opened");
   await event(b, "reschedule_delivery", move);
   const after = await chat();
   assert.equal(after.chat.length, before.chat.length, "nothing new in the chat");
   assert.equal(after.calls.at(-1)?.tool, "stay_silent");
   assert.match(after.calls.at(-1)?.silent ?? "", /order_status error/);
-  assert.equal(after.silentWakes, 1, "ui.onSilentWake counted it");
+  assert.equal(after.silentWakes, 3, "ui.onSilentWake counted it");
+});
+
+await check("order: opening the link wakes the agent once, which stays silent; leaving and coming back don't", async () => {
+  await call("POST", "/api/chat/reset");
+  const t = token((await say("Where is my order?")).cta!.url);
+  const before = await chat();
+  await event(t, "opened");
+  const opened = await chat();
+  assert.equal((await lastEvent("opened")).wake, true, "wakeOnOpen is on in the demo");
+  assert.equal(opened.chat.length, before.chat.length, "nothing sent for an open");
+  assert.equal(opened.calls.at(-1)?.tool, "stay_silent");
+  assert.match(opened.calls.at(-1)?.silent ?? "", /order_status opened/);
+  assert.equal(opened.silentWakes, before.silentWakes + 1);
+  await event(t, "left");
+  await event(t, "opened");
+  const back = await chat();
+  assert.equal((await lastEvent("returned")).wake, false);
+  assert.equal(back.silentWakes, opened.silentWakes, "returned and left wait for the next turn");
 });
 
 await check("shifts: Spanish chat opens the picker in Spanish", async () => {
@@ -470,6 +490,12 @@ await check("jobs: a stalled application gets a nudge naming the step, and after
   handleUiEvent({ ...abandon("ab-3"), type: "application_sent", kind: "domain" });
   await settled(CONVERSATION);
   assert.equal((await chat()).silentWakes, before + 1);
+  // Opening the fresh link wakes the agent, which can't write: the open waits for the user's next message.
+  await event(token(late.cta!.url), "opened");
+  assert.equal((await chat()).silentWakes, before + 2);
+  const waiting = getConversation(CONVERSATION).pending;
+  assert.ok(waiting.some((e) => e.type === "opened" && e.wake), "the open that woke the turn isn't dropped");
+  assert.ok(!waiting.some((e) => e.id === "ab-2"), "an abandon a template answered doesn't wait");
   await call("POST", "/api/demo/failures", { serviceWindowClosed: false });
 });
 

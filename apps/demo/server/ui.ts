@@ -25,6 +25,9 @@ export const ui = createUiCalling({
   baseUrl: PUBLIC_URL,
   store,
   abandonAfterMs: Number(process.env.ABANDON_AFTER_MS ?? 90_000),
+  // The first open of each link wakes the agent, which stays silent: it then knows the user has the screen, and
+  // doesn't ask them to open it again. WAKE_ON_OPEN=0 turns it off.
+  wakeOnOpen: process.env.WAKE_ON_OPEN !== "0",
   onEvent: (e) => listeners.forEach((fn) => fn(e)),
   // The link joins the agent turn's trace (server/otel.ts); without OTEL_EXPORTER_OTLP_ENDPOINT it's a no-op.
   traceContext: otel.traceContext,

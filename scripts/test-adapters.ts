@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { Client } from "@modelcontextprotocol/sdk/client";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { STAY_SILENT, SurfaceError, createUiCalling, defineSurface, event, implement, type SilentWake, type SurfaceLink } from "@ui-calling/core";
+import { STAY_SILENT, SurfaceError, createUiCalling, formatEventsForAgent, type UiEvent, defineSurface, event, implement, type SilentWake, type SurfaceLink } from "@ui-calling/core";
 import { anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
 import { aiSdkTools } from "@ui-calling/ai-sdk";
 import { openaiChatTools, openaiResponsesTools, runChatToolCall, runResponsesFunctionCall } from "@ui-calling/openai";
@@ -92,6 +92,70 @@ await check("core: stay_silent is listed on every turn of an agent that wakes, r
     () => createUiCalling({ baseUrl: "https://ui.example.com", toolPrefix: "stay_", surfaces: [implement(defineSurface({ ...ticket, name: "silent" }), { resolve: async () => ({ id: "", status: "" }), summarize: () => "" })] }),
     /reserves/,
   );
+});
+
+await check("core: wakeOnOpen wakes on a link's first opened only, in any channel, without using up maxWakesPerMinute", async () => {
+  const offToken = (await ui.runTool("show_ticket", input, who)) as { link: SurfaceLink };
+  const off = await ui.emit(offToken.link.url.split("/s/")[1]!, "opened");
+  assert.equal(off.event?.wake, false, "off by default: the agent reads the open on the next message");
+
+  const woke: UiEvent[] = [];
+  const chat = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    wakeOnOpen: true,
+    maxWakesPerMinute: 1,
+    onEvent: (e) => void (e.wake && woke.push(e)),
+    surfaces: [
+      implement(defineSurface({ ...ticket, events: { closed: event(z.object({}), { describe: () => "User closed the ticket", wake: true }) } }), {
+        resolve: async ({ ticket_id }) => ({ id: ticket_id, status: "open" }),
+        summarize: (d) => `Ticket ${d.id} is ${d.status}.`,
+        on: { closed: async () => {} },
+      }),
+    ],
+  });
+  const run = await chat.runTool("show_ticket", input, who);
+  assert.ok(run.ok && !run.silent);
+  const token = run.link.url.split("/s/")[1]!;
+  await chat.emit(token, "opened");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(woke.map((e) => [e.type, e.conversationId, e.subject]), [["opened", "c1", "user-1"]], "onEvent gets it with who to run the woken turn for");
+
+  // In a chat the woken turn is for the agent to know: it's told to stay silent.
+  const prompt = formatEventsForAgent(woke, { woken: true });
+  assert.match(prompt, /User opened the screen/);
+  assert.match(prompt, /just opened the screen/);
+  assert.match(prompt, new RegExp(`call ${STAY_SILENT}`));
+  assert.doesNotMatch(prompt, /phone call/);
+  // The same turn through an adapter: stay_silent ends it with nothing sent.
+  let silent: string | undefined;
+  const tools = aiSdkTools(chat, who, { woken: true, onSilent: (r) => (silent = r) });
+  const quiet = await tools[STAY_SILENT].execute!({ reason: "they just opened it" }, { toolCallId: "o1", messages: [] } as never);
+  assert.equal(silent, "they just opened it");
+  assert.equal((quiet as { status: string }).status, "silent");
+
+  // Coming back, leaving, a second tab: recorded, never woken.
+  await chat.emit(token, "left");
+  const again = await chat.emit(token, "opened");
+  assert.equal(again.event?.type, "returned");
+  assert.equal(again.event?.wake, false);
+  assert.equal(woke.length, 1);
+
+  // The open isn't a domain wake: the one wake this minute is still there for a real action.
+  const closed = await chat.emit(token, "closed", {});
+  assert.equal(closed.event?.wake, true, "maxWakesPerMinute: 1 still lets the action wake the agent");
+  // A batch with an action isn't "just opened": the usual guidance applies.
+  const batch = formatEventsForAgent([woke[0]!, closed.event!], { woken: true });
+  assert.doesNotMatch(batch, /just opened/);
+  // Closed before the turn ran (`complete()` with no action): it isn't open any more.
+  const at = (e: UiEvent, type: string, extra: Partial<UiEvent> = {}): UiEvent => ({ ...e, id: `${e.id}-${type}`, type, kind: "lifecycle", wake: false, ...extra });
+  assert.doesNotMatch(formatEventsForAgent([woke[0]!, at(woke[0]!, "completed")], { woken: true }), /just opened/);
+  // Another link's `left` or quiet step in the same batch doesn't hide that this one was just opened.
+  const other = { sessionId: "older-link" };
+  assert.match(formatEventsForAgent([at(woke[0]!, "left", other), woke[0]!], { woken: true }), /just opened/);
+  assert.match(formatEventsForAgent([at(woke[0]!, "note", { ...other, kind: "domain" }), woke[0]!], { woken: true }), /just opened/);
+  assert.doesNotMatch(formatEventsForAgent([woke[0]!, at(woke[0]!, "left")], { woken: true }), /just opened/, "this link's own `left` still does");
+  // The tool says the same as the prompt: an open is a reason to stay silent.
+  assert.match(chat.tools({ woken: true }).find((t) => t.name === STAY_SILENT)!.description, /just opened a screen/);
 });
 
 await check("anthropic: tool definitions, manual tool_result, runnable tools", async () => {

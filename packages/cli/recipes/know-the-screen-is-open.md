@@ -1,0 +1,64 @@
+# Know when the user has the screen open
+
+Use it when the agent's next move depends on whether the user is looking at the screen: it shouldn't keep saying "open the link", send a reminder, or send the link again once they have it. By default the agent learns about `opened` only on the user's next message; with this it learns at once, and stays silent.
+
+Full example: `wakeOnOpen` in the demo's `server/ui.ts`, and the woken turn in `handleUiEvent` in `server/agent.ts`.
+
+## Setup
+
+Off by default. Turn it on for every channel:
+
+```ts
+export const ui = createUiCalling({
+  // ...
+  wakeOnOpen: true,
+});
+```
+
+The first `opened` of each link is then recorded with `wake: true`, so `onEvent` runs a woken turn exactly as for a tap (GUIDE.md, "Running the agent on events"). Nothing else changes in your loop.
+
+## What the agent gets
+
+| What the user did | Wakes the agent? | What the woken prompt says |
+|---|---|---|
+| Opened the link for the first time | Yes, once per link | "They just opened the screen and haven't done anything on it yet: call `stay_silent`" |
+| Opened it in a second tab, or came back to it (`returned`) | No | Read on the next turn |
+| Left it (`left`) | No | Read on the next turn |
+| Opened it and acted before the turn ran (a step, a submit, an error) | The action decides | The usual woken guidance: no "just opened" |
+
+The open never counts toward `maxWakesPerMinute`: a link opens once, so it adds at most one turn per link, and a real action right after it still wakes the agent.
+
+## Prompt
+
+Send the batch with `formatEventsForAgent(events, { woken: true })` and offer `stay_silent` on every turn (`woken` on the adapter, GUIDE.md, "A woken turn may say nothing"). That line tells the model to stay silent on an open: in a chat a message only to say "I see you opened it" is noise. What matters is that the open is now in its history, with what the screen showed (`state`), so its next reply fits what they're looking at.
+
+```ts
+ui.onEvent(async (e) => {
+  if (!e.wake) return;
+  await ui.turn(e.conversationId, async () => {
+    const events = await unreadEvents(e.conversationId);           // the cursor, as in GUIDE.md
+    const text = await runAgent(e.conversationId, formatEventsForAgent(events, { woken: true }), { woken: true });
+    if (text) await sendToUser(e.conversationId, text);           // undefined when it called stay_silent
+  });
+});
+```
+
+Count the opens that ended silent with `ui.onSilentWake`: they're expected here, one per link. If you also want a reply on an open in some flow (say, "start with the invoice"), say so in your system prompt for that surface.
+
+## On a phone call
+
+`speakScreenEvents` (`@ui-calling/twilio/voice`) runs the same woken turn when `createUiCalling`'s `wakeOnOpen` is on, or for one call only with `speakScreenEvents(ui, relay, { wakeOnOpen: true, ... })`. There the prompt asks for one short spoken line instead of silence, and the line waits for the end of the agent's reply instead of cutting it off. See the recipe `voice-agent` (`npx ui-calling guide voice-agent`).
+
+## Watch out
+
+- **One model call per link.** It's cheap, but it's a call: leave it off when the agent has nothing to do differently once the screen is open.
+- **Don't reply by default.** A woken turn that writes "I see you opened it" on every link trains users to ignore the agent.
+- **Off, the open still reaches the agent**, with the user's next message: the events that didn't wake it go before it (GUIDE.md, "Running the agent on events").
+
+## In the ui-calling repo
+
+Not in the package; for reading if you have the repo.
+
+- Setting: `wakeOnOpen` in [`ui.ts`](../../../apps/demo/server/ui.ts) (`WAKE_ON_OPEN=0` turns it off)
+- The woken turn: `handleUiEvent` in [`agent.ts`](../../../apps/demo/server/agent.ts); with it off, `opened` waits in `c.pending` and goes before the user's next message (`handleUserMessage`)
+- Proof: "opening the link wakes the agent once, which stays silent" in [`smoke.ts`](../../../apps/demo/server/smoke.ts); "core: wakeOnOpen wakes on a link's first opened only" in [`test-adapters.ts`](../../../scripts/test-adapters.ts); "createUiCalling's wakeOnOpen wakes the call too" in [`test-twilio.ts`](../../../scripts/test-twilio.ts)
