@@ -103,11 +103,15 @@ function tsconfigText(file, seen = new Set()) {
   seen.add(file);
   // Without comments: a commented-out option isn't set.
   const t = readFileSync(file, "utf8").replace(/^\s*\/\*[\s\S]*?\*\//gm, "").replace(/^\s*\/\/.*$/gm, "");
-  const base = t.match(/"extends"\s*:\s*"([^"]+)"/)?.[1];
-  if (!base) return t;
-  const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
-  const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
-  return parent ? `${t}\n${tsconfigText(parent, seen)}` : t;
+  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first.
+  const value = t.match(/"extends"\s*:\s*("[^"]+"|\[[^\]]*\])/)?.[1];
+  const bases = value ? [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1]).reverse() : [];
+  const parents = bases.map((base) => {
+    const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
+    const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+    return parent ? tsconfigText(parent, seen) : "";
+  });
+  return [t, ...parents].join("\n");
 }
 const tsconfig = tsconfigText(join(root, "tsconfig.json"));
 const tsOption = (key) => tsconfig.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|true|false)`, "i"))?.[1].replace(/"/g, "").toLowerCase();

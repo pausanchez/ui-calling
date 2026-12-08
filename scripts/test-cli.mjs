@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const tmp = join(root, ".tmp-cli-test");
@@ -259,10 +259,16 @@ try {
     ["node-esm-no-tsconfig", {}],
     // The settings come from the file tsconfig.json extends.
     ["node-esm-extends", { "tsconfig.json": JSON.stringify({ extends: "./tsconfig.base.json" }), "tsconfig.base.json": JSON.stringify(nodeTs) }],
+    // An array: later entries override earlier ones (here, a package's Node settings over a bundler base).
+    ["node-esm-extends-array", {
+      "tsconfig.json": JSON.stringify({ extends: ["./tsconfig.bundler.json", "@tsconfig/node-ts"] }),
+      "tsconfig.bundler.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler" } }),
+      "node_modules/@tsconfig/node-ts/tsconfig.json": JSON.stringify(nodeTs),
+    }],
     // ESM by its .mjs files, with no "type": Node still runs .ts with import syntax.
     ["node-mjs", { "server.mjs": "" }, { scripts: { dev: "node server.mjs" } }],
   ]) {
-    const dir = project(name, { ...pkg, devDependencies: { vite: "7" } }, [], files);
+    const dir = project(name, { ...pkg, devDependencies: { vite: "7" } }, [...new Set(Object.keys(files).map((f) => dirname(f)))], files);
     const out = run(dir, "init", "--framework", "other");
     if (!files["tsconfig.json"]) assert.match(out, /allowImportingTsExtensions/, "says how to typecheck .ts imports");
     run(dir, "new", "my-case");
@@ -298,7 +304,7 @@ try {
   run(viteTs, "new", "order-tracker");
   assert.match(read("init-vite-ts-ext", "server/ui.ts"), /from "\.\/order-tracker\.server";/);
   assert.match(read("init-vite-ts-ext", "server/index.ts"), /from "\.\/ui";/);
-  console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends, node-mjs (+2 surfaces each), init-vite-ts-ext");
+  console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
