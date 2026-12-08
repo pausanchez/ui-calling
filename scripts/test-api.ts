@@ -26,6 +26,7 @@ const ENTRIES = [
   "@ui-calling/twilio",
   "@ui-calling/twilio/voice",
   "@ui-calling/twilio/sms",
+  "@ui-calling/twilio/testing",
 ];
 
 const actual: Record<string, string[]> = {};

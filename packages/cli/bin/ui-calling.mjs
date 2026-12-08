@@ -532,8 +532,8 @@ function init() {
 
   // Flags become string literals in ui.ts: escape them, so a quote can't break the file.
   const literal = (v) => JSON.stringify(String(v)).slice(1, -1);
-  if (!["button", "message"].includes(deliver)) {
-    console.error(`--deliver is "button" or "message", not "${deliver}".`);
+  if (!["button", "message", "sms"].includes(deliver)) {
+    console.error(`--deliver is "button", "message" or "sms", not "${deliver}".`);
     process.exit(1);
   }
   // Your dev address: --base-url, else the port in your dev script, else the framework's default.
@@ -702,7 +702,9 @@ function init() {
     steps[steps.length - 1] += " These two make links work in your app; tsc passes without them.";
   }
   steps.push(
-    `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai, /bedrock, /adk or /mcp (see the guide).`,
+    deliver === "sms"
+      ? `Give the tools to your phone agent: the whole server (Twilio, the SMS, a check with no phone) is in npx ui-calling guide voice-agent.`
+      : `Give the tools to your agent: @ui-calling/anthropic, /ai-sdk, /openai, /bedrock, /adk or /mcp (see the guide).`,
     `Add your first screen: npx ui-calling new <name>`,
   );
   console.log(`\n${done.length ? `Done: ${done.join("; ")}.\n\n` : ""}Next:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}\n\nGuide: npx ui-calling guide`);
@@ -966,7 +968,7 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
   init              set up ui-calling in this project (detects Next.js, Vite, React Router,
                     and Express, Fastify or Koa for the API step)
                     --dir (default src/ui-calling, app/ui-calling or ui-calling), --server-dir
-                    (default: the same for Next.js, server/ otherwise), --deliver button|message,
+                    (default: the same for Next.js, server/ otherwise), --deliver button|message|sms,
                     --framework next|vite|react-router|other, --base-url (your dev address, e.g.
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)

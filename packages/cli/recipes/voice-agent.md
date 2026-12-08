@@ -2,130 +2,474 @@
 
 Use it when your agent answers the phone and some things are easier to do on a screen than to say: attach an invoice, pick a slot, check an address. It's built on Twilio ConversationRelay: Twilio turns speech into text and text into speech, and your server talks to the model over a WebSocket. The screen is the same one a chat would open. What changes is how the link reaches the caller (SMS), who may speak when, and what goes in the history.
 
-Full example: `scripts/test-twilio.ts` in the repo runs everything below against a simulated call, with no phone and no network.
+Below is one whole server, and a check that calls it with no phone, no Twilio account and no API key.
 
-## TwiML
+## Set up
 
-Point your number's voice webhook at a route that answers with TwiML:
+Node 22 or later (the check uses its built-in `WebSocket`), in a project with `"type": "module"` (the server uses top-level `await`). Install first, so `init` finds Express:
 
-```ts
-import { validateTwilioSignature } from "@ui-calling/twilio";
-import { conversationRelayTwiml } from "@ui-calling/twilio/voice";
-
-app.post("/voice", async (req, res) => {
-  const url = `${PUBLIC_URL}/voice`; // the address Twilio called, not the one behind your tunnel
-  if (!(await validateTwilioSignature(AUTH_TOKEN, url, req.body, req.get("x-twilio-signature")))) return res.sendStatus(403);
-  res.type("text/xml").send(
-    conversationRelayTwiml({
-      url: `${PUBLIC_URL.replace(/^http/, "ws")}/ws`,
-      language: "es-ES",
-      welcomeGreeting: "Hola, ¿en qué te ayudo?",
-    }),
-  );
-});
+```bash
+npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite @ui-calling/twilio @ui-calling/anthropic @anthropic-ai/sdk express ws zod react react-dom
+npm install -D tsx vite @vitejs/plugin-react tailwindcss @tailwindcss/vite @types/express @types/ws @types/react @types/react-dom
+npx ui-calling init --deliver sms
+npx ui-calling new pick-slot
 ```
 
-`events` defaults to speaker events, which the next part needs to know who is speaking. `ignoreBackchannel` defaults to `true` (Twilio's is `false`), so a "vale" while the agent speaks doesn't cut it off.
+`--deliver sms` sets `deliverLinks: "sms"` in `server/ui.ts`: when a tool makes a link, the model reads that it's on its way by text message and never sees the URL, so it can't read one out. Not `"message"`: that one gives the model the URL to write. The server below does init's "Next" steps for the API and the screens' page; the design tokens go in `ui-calling/screen.css`.
 
-## The call
+The SMS says the surface's `cta` and the link. `new` writes `cta: { en: "Open", es: "Abrir" }`: give it words that say what the caller will do, like `{ en: "Choose a time", es: "Elegir hora" }`.
+
+## The server
+
+`server/voice.ts`, next to `server/ui.ts`. It imports `./ui.ts` as init wrote it in an ES module project; match your other imports if init wrote them without the extension.
 
 ```ts
-import { createUiCalling } from "@ui-calling/core";
-import { anthropicTools, anthropicToolResult } from "@ui-calling/anthropic";
+// server/voice.ts: a phone agent that opens your screens. Run it: npx tsx server/voice.ts
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import Anthropic from "@anthropic-ai/sdk";
+import express from "express";
+import { WebSocketServer } from "ws";
+import { STAY_SILENT, type Who } from "@ui-calling/core";
+import { anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
+import { uiCallingNodeHandler } from "@ui-calling/server/node";
+import { validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
 import { sendSms } from "@ui-calling/twilio/sms";
-import { callSubject, conversationRelay } from "@ui-calling/twilio/voice";
+import { fakeTwilioApi } from "@ui-calling/twilio/testing";
+import { callSubject, conversationRelay, conversationRelayTwiml, speakScreenEvents, type RelayReply, type ScreenEvents, type ScreenEventsTurn } from "@ui-calling/twilio/voice";
+import { ui } from "./ui.ts"; // init --deliver sms: the model is told the link goes by text and never sees the URL
 
-const ui = createUiCalling({ surfaces, baseUrl, store, deliverLinks: "sms" });
+const PORT = Number(process.env.PORT ?? 3000);
+// The address Twilio calls (your tunnel's, in development), not the one behind it: signatures are made for it.
+const PUBLIC_URL = process.env.PUBLIC_URL ?? `http://localhost:${PORT}`;
+const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN ?? "";
+const NUMBER = process.env.TWILIO_NUMBER ?? "+34900000000";
+const credentials: TwilioCredentials = { accountSid: process.env.TWILIO_ACCOUNT_SID ?? "", authToken: AUTH_TOKEN };
+const LANGUAGE = "es-ES";
+const locale = LANGUAGE.startsWith("es") ? "es" : "en";
+export const MESSAGES = {
+  en: { greeting: "Hi, how can I help?", opening: "I'm texting you a link so you can do it on the screen.", sent: "It's on its way: open it whenever you like.", noSms: "I can't text you the link, sorry. I'll help you over the phone.", ack: "I see it on my side, thanks.", listening: "Okay, I'm listening.", recall: "What were you saying?", said: "I said:" },
+  es: { greeting: "Hola, ¿en qué te ayudo?", opening: "Te mando un enlace por SMS para que lo hagas en la pantalla.", sent: "Ya te lo he enviado: ábrelo cuando quieras.", noSms: "No puedo mandarte el enlace, lo siento. Te ayudo por teléfono.", ack: "Ya lo veo en mi pantalla, gracias.", listening: "Vale, te escucho.", recall: "¿Qué me decías?", said: "Te decía:" },
+}[locale];
+const SYSTEM = `You are a phone agent. Reply in one or two short sentences to be spoken: no lists, links or markdown; say amounts and dates in words. Being interrupted is normal: carry on from what the caller heard. Speak ${LANGUAGE}.`;
+
+// Without Twilio credentials, texts go to a fake Twilio and the console instead: the check reads them there.
+export const texts = fakeTwilioApi({ onMessage: (sms) => console.log(`[sms to ${sms.to}] ${sms.body}`) });
+const twilioFetch: { fetch?: typeof fetch } = process.env.TWILIO_ACCOUNT_SID ? {} : { fetch: texts.fetch };
+if (!AUTH_TOKEN) console.warn("TWILIO_AUTH_TOKEN isn't set: anyone can call this agent. Set it before you give Twilio this address.");
+
+const app = express();
+// The screens' API, before any body parser (it reads the raw body).
+app.use("/api/ui", uiCallingNodeHandler(ui, { dev: process.env.NODE_ENV !== "production" }));
+
+// The screens' page: the texted link opens /s/<token>. In development Vite builds it on request (index.html,
+// vite.config.ts and ui-calling/screen.tsx, below); in production, run `npx vite build` and dist/ is served.
+const noReferrer = { "Referrer-Policy": "no-referrer" }; // the link's token never leaks to other sites
+if (process.env.NODE_ENV === "production") {
+  app.use("/assets", express.static("dist/assets"));
+  app.get("/s/:token", (_req, res) => res.set(noReferrer).sendFile("index.html", { root: "dist" }));
+} else {
+  const vite = await (await import("vite")).createServer({ server: { middlewareMode: true }, appType: "custom" });
+  app.use(vite.middlewares);
+  app.get("/s/:token", async (req, res) => {
+    res.set(noReferrer).type("html").send(await vite.transformIndexHtml(req.originalUrl, await readFile("index.html", "utf8")));
+  });
+}
+
+// Your number's voice webhook. Twilio posts a form: parse it here only, never before /api/ui.
+app.post("/voice", express.urlencoded({ extended: false }), async (req, res) => {
+  const signature = req.get("x-twilio-signature");
+  if (AUTH_TOKEN && !(await validateTwilioSignature(AUTH_TOKEN, `${PUBLIC_URL}/voice`, req.body, signature))) return void res.sendStatus(403);
+  res.type("text/xml").send(conversationRelayTwiml({ url: `${PUBLIC_URL.replace(/^http/, "ws")}/ws`, language: LANGUAGE, welcomeGreeting: MESSAGES.greeting }));
+});
+
+export const server = createServer(app);
+// The WebSocket ConversationRelay opens. Its handshake is signed too, for the wss:// URL with no params: refuse
+// before upgrading, or anyone can talk to your agent for free.
+const wss = new WebSocketServer({ noServer: true });
+server.on("upgrade", async (req, socket, head) => {
+  const url = `${PUBLIC_URL.replace(/^http/, "ws")}/ws`;
+  const signature = req.headers["x-twilio-signature"];
+  const ok = new URL(req.url ?? "/", "http://x").pathname === "/ws" && (!AUTH_TOKEN || (await validateTwilioSignature(AUTH_TOKEN, url, undefined, String(signature ?? ""))));
+  if (!ok) return void socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+});
 
 wss.on("connection", (ws) => {
-  const history = [];
-  /** Each reply's entry in the history, to correct it to what the caller heard. */
-  const entries = new Map();
-  let who;
+  const history: Anthropic.MessageParam[] = [];
+  /** What each reply (and screen comment) added to the history, to correct it to what the caller heard. */
+  const entries = new Map<RelayReply | ScreenEventsTurn, Anthropic.MessageParam[]>();
+  let who: Who | undefined;
+  let screen: ScreenEvents | undefined;
   const relay = conversationRelay({
     send: (json) => ws.send(json),
-    onSetup: (setup) => (who = { conversationId: setup.callSid, subject: callSubject(setup) }),
-    // One turn at a time, with the screen's comments too (below): they never write to the history at once.
-    onPrompt: (text) => ui.turn(who.conversationId, () => answer(text)).catch(console.error),
-    // The caller cut in, or a comment from the screen replaced the end of a reply, maybe after its turn ended:
-    // keep only what they heard.
+    onSetup: (setup) => {
+      who = { conversationId: setup.callSid, subject: callSubject(setup) };
+      // A tap on the screen that wakes the agent is said on the call (see "When the screen talks back").
+      screen = speakScreenEvents(ui, relay, {
+        conversationId: setup.callSid,
+        turn: (turn) => woken(turn),
+        // The caller cut into the comment while it played: keep what they heard of it, as for a reply.
+        onInterrupt: (heard, turn) => keepHeard(turn, heard),
+      });
+    },
+    // One turn at a time, with the screen's comments too: they never write to the history at once.
+    onPrompt: (text) => void (who && ui.turn(who.conversationId, () => answer(text)).catch(console.error)),
+    // The caller cut in, or a screen comment replaced the end of a reply, maybe after its turn ended. A reply queued
+    // behind the one they cut into gets "": none of it played.
     onInterrupt: (heard, reply) => keepHeard(reply, heard),
     onPreempted: (heard, reply) => keepHeard(reply, heard),
   });
   ws.on("message", (data) => relay.receive(String(data)));
-  ws.on("close", () => relay.close());
+  ws.on("close", () => (screen?.stop(), relay.close()));
 
-  function keepHeard(reply, heard) {
-    const entry = reply && entries.get(reply);
-    if (!entry) return;
-    if (heard) entry.content = heard;
-    // They heard none of it: drop the entry (the API refuses an empty assistant message).
-    else if (history.includes(entry)) history.splice(history.indexOf(entry), 1);
+  /** Keep only what the caller heard: in place of the text, never of the tool calls (their results follow them). */
+  function keepHeard(key: RelayReply | ScreenEventsTurn | undefined, heard: string) {
+    (key && entries.get(key))?.forEach((entry, i) => {
+      if (typeof entry.content === "string") return;
+      const calls = entry.content.filter((b) => b.type !== "text");
+      // What they heard goes in the first message; any later one keeps only its tool calls.
+      entry.content = heard && i === 0 ? [{ type: "text", text: heard }, ...calls] : calls;
+      // Nothing heard and no tool called: drop it (the API refuses an empty assistant message).
+      if (!entry.content.length && history.includes(entry)) history.splice(history.indexOf(entry), 1);
+    });
   }
 
-  async function answer(text) {
-    history.push({ role: "user", content: text });
-    const reply = relay.reply();
-    const stream = anthropic.messages.stream({ model, system, tools: anthropicTools(ui), messages: history });
-    stream.on("text", (delta) => (reply.stopped ? stream.abort() : reply.write(delta)));
-    const message = await stream.finalMessage().catch(() => null); // aborted when the caller cut in
-    reply.end();
-    // What the caller heard, if they already cut in; otherwise what was said, corrected later by keepHeard.
-    const entry = { role: "assistant", content: reply.heard ?? reply.text };
-    if (entry.content) history.push(entry);
-    entries.set(reply, entry);
-    // Tool calls: run them, text the link, and let the model say it's on its way.
-    for (const block of message?.content ?? []) {
-      if (block.type !== "tool_use") continue;
-      const { result, run } = await anthropicToolResult(ui, block, who);
-      if (run.ok && !run.silent && who.subject.startsWith("tel:")) {
-        await sendSms(credentials, { to: who.subject.slice(4), from: TWILIO_NUMBER, body: `${run.summary} ${run.link.url}` });
-      }
-      // ...push the tool_use turn and `result` as in any manual loop, and stream the next reply the same way.
+  /** The caller's turn: what happened on the screen since the agent last looked, their words, then one reply per round of tool calls. */
+  async function answer(text: string) {
+    const events = (await screen?.unseen()) ?? "";
+    history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
+    for (let round = 0; ; round++) {
+      const reply = relay.reply();
+      const blocks = await model(history, false, reply);
+      reply.end();
+      // The text and the tool calls are one assistant message, followed by their results: the API refuses them apart.
+      const said = (reply.heard ?? reply.text).trim(); // what the caller heard if they already cut in; keepHeard corrects it later
+      const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use");
+      const entry: Anthropic.MessageParam = { role: "assistant", content: [...(said ? [{ type: "text" as const, text: said }] : []), ...calls] };
+      if (!entry.content.length) return;
+      history.push(entry);
+      entries.set(reply, [entry]);
+      if (!calls.length) return;
+      history.push({ role: "user", content: await runTools(calls, false) });
+      // The caller cut in: their next prompt carries on. After four rounds that all called tools, the turn ends on
+      // their results (valid for the API), and the model answers them on the caller's next turn.
+      if (reply.stopped || round === 3) return;
     }
   }
+
+  async function runTools(calls: Anthropic.ToolUseBlockParam[], woken: boolean) {
+    const results: Anthropic.ToolResultBlockParam[] = [];
+    for (const call of calls) results.push(await runTool(call, woken));
+    return results;
+  }
+
+  /** Run a tool and text its link. If the text can't go, tell the model, so it doesn't promise a link that never comes. */
+  async function runTool(call: Anthropic.ToolUseBlockParam, woken: boolean): Promise<Anthropic.ToolResultBlockParam> {
+    const { result, run } = await anthropicToolResult(ui, call, { ...who!, woken });
+    if (!run.ok || run.silent) return result;
+    const failed = (why: string) => ({ ...result, is_error: true, content: `The screen was made, but ${why}. Don't say a link is on its way: help them on the call.` });
+    if (!who!.subject.startsWith("tel:")) return failed("the caller's number is withheld, so there's nowhere to text the link");
+    try {
+      // The link's label: the surface's `cta`, in the caller's language. run.summary is English, for the agent.
+      await sendSms(credentials, { to: who!.subject.slice(4), from: NUMBER, body: `${run.link.label}: ${run.link.url}` }, twilioFetch);
+      return result;
+    } catch (err) {
+      console.error(`SMS not sent: ${err}`); // e.g. TwilioError code 21408: SMS to that country isn't enabled
+      return failed("the text message with the link couldn't be sent");
+    }
+  }
+
+  /**
+   * A woken turn: the screen did something. What it returns is said on the call; nothing, to stay silent. It can
+   * open a screen too ("I'm texting you another link"): its tools run like the caller's, so the SMS really goes.
+   */
+  async function woken(turn: ScreenEventsTurn) {
+    const user: Anthropic.MessageParam = { role: "user", content: turn.prompt };
+    let blocks = await model([...history, user], true);
+    // Into the history once the model answered: if it throws, these events come back in a later turn.
+    history.push(user);
+    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
+    const said: Anthropic.MessageParam[] = [];
+    for (let round = 0; ; round++) {
+      const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use" && b.name !== STAY_SILENT);
+      const text = blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ").trim();
+      // Text blocks, not a string: keepHeard corrects them if the caller cuts into the comment.
+      const entry: Anthropic.MessageParam = { role: "assistant", content: [...(text ? [{ type: "text" as const, text }] : []), ...calls] };
+      if (!entry.content.length) break;
+      history.push(entry);
+      said.push(entry);
+      if (!calls.length) break;
+      history.push({ role: "user", content: await runTools(calls, true) });
+      if (round === 3) break;
+      blocks = await model(history, true);
+    }
+    entries.set(turn, said);
+    return said.flatMap((m) => (Array.isArray(m.content) ? m.content.flatMap((b) => (b.type === "text" ? [b.text] : [])) : [])).join(" ");
+  }
 });
+
+const anthropic = process.env.ANTHROPIC_API_KEY ? new Anthropic() : undefined;
+const MODEL = process.env.ANTHROPIC_MODEL ?? "claude-haiku-5-5";
+
+/**
+ * One model call, streamed into `reply` when there is one. The same tools on every turn, `stay_silent` included:
+ * models with preserved thinking refuse a tool list that changes. Without ANTHROPIC_API_KEY, a scripted model
+ * stands in, and refuses a history the API would refuse.
+ */
+async function model(messages: Anthropic.MessageParam[], woken: boolean, reply?: RelayReply): Promise<Anthropic.ContentBlockParam[]> {
+  const tools = anthropicTools(ui, undefined, { woken });
+  if (!anthropic) {
+    checkHistory(messages);
+    const blocks = scripted(messages, woken, tools);
+    for (const b of blocks) if (b.type === "text") reply?.write(b.text);
+    return blocks;
+  }
+  const stream = anthropic.messages.stream({ model: MODEL, max_tokens: 300, system: SYSTEM, tools, messages });
+  stream.on("text", (delta) => (reply?.stopped ? stream.abort() : reply?.write(delta)));
+  const message = await stream.finalMessage().catch((err) => (reply?.stopped ? null : Promise.reject(err))); // aborted when the caller cut in
+  return (message?.content ?? []).flatMap((b): Anthropic.ContentBlockParam[] =>
+    b.type === "text" ? [{ type: "text", text: b.text }] : b.type === "tool_use" ? [{ type: "tool_use", id: b.id, name: b.name, input: b.input }] : [],
+  );
+}
+
+/**
+ * Opens the first screen on the caller's first turn. The input is the one `ui-calling new` writes: change it with your
+ * contract. Asked what it was saying (MESSAGES.recall), it repeats what the history says it said: the check uses
+ * that to see the history kept what the caller heard, and nothing else.
+ */
+function scripted(messages: Anthropic.MessageParam[], woken: boolean, tools: Anthropic.Tool[]): Anthropic.ContentBlockParam[] {
+  const last = messages.at(-1)?.content;
+  const result = (Array.isArray(last) ? last : []).flatMap((b) => (b.type === "tool_result" ? [b] : []))[0];
+  if (woken) return [{ type: "text", text: MESSAGES.ack }];
+  if (typeof last === "string" && last.endsWith(MESSAGES.recall)) {
+    const said = messages.flatMap((m) => (m.role !== "assistant" ? [] : typeof m.content === "string" ? [m.content] : m.content.flatMap((b) => (b.type === "text" ? [b.text] : []))));
+    return [{ type: "text", text: `${MESSAGES.said} ${said.join(" ")}` }];
+  }
+  if (result) return [{ type: "text", text: result.is_error ? MESSAGES.noSms : MESSAGES.sent }];
+  const tool = tools.find((t) => t.name !== STAY_SILENT);
+  const opened = messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "tool_use"));
+  if (!tool || opened) return [{ type: "text", text: MESSAGES.listening }];
+  return [
+    { type: "text", text: MESSAGES.opening },
+    { type: "tool_use", id: `toolu_${crypto.randomUUID().replace(/-/g, "")}`, name: tool.name, input: { id: "1", locale } },
+  ];
+}
+
+/** The API's rules for a history: no empty message, and each tool call answered in the very next message. */
+function checkHistory(messages: Anthropic.MessageParam[]) {
+  messages.forEach((m, i) => {
+    const blocks: Anthropic.ContentBlockParam[] = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
+    if (!blocks.length) throw new Error(`messages.${i}: empty ${m.role} message`);
+    if (blocks.some((b) => b.type === "text" && !b.text.trim())) throw new Error(`messages.${i}: empty text block`);
+    const calls = m.role === "assistant" ? blocks.flatMap((b) => (b.type === "tool_use" ? [b.id] : [])) : [];
+    const next = messages[i + 1]?.content;
+    const answered = Array.isArray(next) ? next.flatMap((b) => (b.type === "tool_result" ? [b.tool_use_id] : [])) : [];
+    if (calls.some((id) => !answered.includes(id))) throw new Error(`messages.${i + 1}: tool_use ids without a tool_result right after them`);
+    if (m.role === "user" && blocks.some((b) => b.type === "tool_result")) {
+      const before = messages[i - 1];
+      if (before?.role !== "assistant" || typeof before.content === "string" || !before.content.some((b) => b.type === "tool_use")) throw new Error(`messages.${i}: tool_result without a tool_use before it`);
+    }
+  });
+}
+
+server.listen(PORT, () => console.log(`Voice agent on ${PUBLIC_URL}: point your number's voice webhook at ${PUBLIC_URL}/voice`));
 ```
 
-With `deliverLinks: "sms"` the model reads that the link is on its way by text message, and never sees the URL, so it can't read one out.
+Run it with `npx tsx server/voice.ts`. Then point your number's voice webhook at `PUBLIC_URL/voice` (a tunnel in development), with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER` and `ANTHROPIC_API_KEY` set. What each part does:
+
+- **`/voice`** answers with TwiML. Twilio posts a form, so `express.urlencoded()` parses it on that route only: the screens' API reads the raw body and must come before any body parser. `conversationRelayTwiml` turns on speaker events, which the relay needs to know who is speaking, and `ignoreBackchannel` (Twilio's default is off), so a "vale" while the agent speaks doesn't cut it off.
+- **Signatures, on both.** The webhook is signed for the URL Twilio called, with its form; the WebSocket handshake for its `wss://` URL, with no params. The server refuses a bad one before upgrading. Without `TWILIO_AUTH_TOKEN` it checks nothing and warns: set it before Twilio has the address.
+- **One message per round, text and tool calls together.** The API wants a reply's text and its `tool_use` blocks in one assistant message, and their `tool_result`s in the next one. Each round streams into a new `relay.reply()`, the follow-up after a tool call too; it queues behind the reply still playing, so the agent never cuts its own sentence.
+- **Four rounds at most.** If every round calls a tool, the turn ends on their results, which the API accepts, and the model answers them on the caller's next turn. Raise it if your agent chains more tools.
+- **`keepHeard`.** When the caller cuts in, or a screen comment replaces the end of a reply, the history keeps what they heard (`reply.heard`, ending in " —"), not what the model wrote. It changes only the text: dropping the `tool_use` would leave its `tool_result` with nothing before it, and the next request would fail. On `""` (none of it played, like a reply queued behind the one they cut into) it drops the text, keeps any `tool_use` blocks, and drops a message only if nothing is left. It can run after the turn saved the reply, since the audio plays on after the model finishes. Each reply's messages, and each screen comment's (keyed on its `turn`), are kept in `entries`, as text blocks; a reply heard whole gets no call and stays as written.
+- **The SMS** says the link's label (the surface's `cta`, in the session's language) and the URL. Not `run.summary`: that's `summarize`'s English line, written for the agent. When the text can't go (a withheld number, Twilio refusing it), the tool result becomes an error, so the agent helps on the call instead of promising a link that never comes.
+- **The same tools on every turn.** `anthropicTools(ui, undefined, { woken })` lists `stay_silent` on the caller's turns too, and `anthropicToolResult` refuses it there (`woken: false` in `who`): models with preserved thinking refuse a tool list that changes between turns.
+- **Without `ANTHROPIC_API_KEY`** a scripted model stands in: it opens the first screen on the caller's first turn and acknowledges what the screen did. It also refuses a history the API would refuse (an empty message or text block, a `tool_use` not answered in the next message, a `tool_result` with no `tool_use` before it), so the check catches a broken one without a key. Asked "¿Qué me decías?" (`MESSAGES.recall`), it repeats every line the history says it said: that's how the check sees the history kept what the caller heard and nothing else. Its tool input is the one `ui-calling new` writes (`{ id: "1" }`): change it with your contract.
+
+## The screens' page
+
+The texted link opens `/s/<token>` on this server. In development, `server/voice.ts` runs Vite inside it to build the page on request; for production, `npx vite build` writes `dist/`, which it serves when `NODE_ENV=production`. Four small files, at the project's root and in `ui-calling/`:
+
+```ts
+// vite.config.ts: the screens' page, built by Vite (in server/voice.ts during development; `npx vite build` for production).
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [react(), tailwindcss()] });
+```
+
+```html
+<!-- index.html: the page every /s/<token> link opens. -->
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Acme Store</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/ui-calling/screen.tsx"></script>
+  </body>
+</html>
+```
+
+```tsx
+// ui-calling/screen.tsx: renders the screen the link's token points to.
+/// <reference types="vite/client" />
+import "./screen.css";
+import { createRoot } from "react-dom/client";
+import { SurfaceScreen } from "./surface-screen.tsx";
+
+const token = location.pathname.match(/^\/s\/([^/]+)/)?.[1] ?? "";
+createRoot(document.getElementById("root")!).render(<SurfaceScreen token={token} />);
+```
+
+```css
+/* ui-calling/screen.css: Tailwind, then the screens' design tokens (init wrote tokens.css). */
+@import "tailwindcss";
+@import "./tokens.css";
+```
+
+## Check it without a phone
+
+`server/voice.check.ts` starts the server and calls it the way Twilio would, with `simulateCall` from `@ui-calling/twilio/testing`:
+
+```ts
+// server/voice.check.ts: whole calls against server/voice.ts, with no phone, no Twilio account and no API key.
+// Run it: npx tsx server/voice.check.ts
+import assert from "node:assert/strict";
+import { simulateCall } from "@ui-calling/twilio/testing";
+
+const port = 3199;
+process.env.PORT = String(port);
+process.env.PUBLIC_URL = `http://localhost:${port}`;
+process.env.TWILIO_AUTH_TOKEN = "check"; // signed and checked as Twilio would
+delete process.env.TWILIO_ACCOUNT_SID; // texts go to the fake Twilio, never to a phone
+const { server, texts, MESSAGES } = await import("./voice.ts");
+if (!server.listening) await new Promise((resolve) => server.once("listening", resolve));
+
+const webhook = `http://localhost:${port}/voice`;
+// A real model can think for seconds between a tool call and its next words.
+const quietMs = process.env.ANTHROPIC_API_KEY ? 3000 : 500;
+const tokenOf = (sms = texts.messages.at(-1)) => new URL(sms!.body.slice(sms!.body.indexOf("http"))).pathname.split("/").pop()!;
+const until = async (ok: () => boolean) => {
+  while (!ok()) await new Promise((r) => setTimeout(r, 5));
+};
+const event = (token: string, type: string, payload?: unknown) =>
+  fetch(`http://localhost:${port}/api/ui/sessions/${token}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) }).then((r) => {
+    assert.ok(r.ok, `${type}: ${r.status}`);
+  });
+
+// Without the Auth Token, Twilio's webhook is refused, and so is a WebSocket that isn't signed.
+await assert.rejects(simulateCall({ webhook, authToken: "wrong" }), /403/);
+await new Promise<void>((resolve, reject) => {
+  const ws = new WebSocket(`ws://localhost:${port}/ws`);
+  ws.onopen = () => reject(new Error("an unsigned WebSocket was let in"));
+  ws.onerror = () => resolve();
+});
+
+// The caller asks; the agent answers and texts the link.
+const call = await simulateCall({ webhook, authToken: "check", quietMs });
+console.log(`agent: ${call.heard[0]}`);
+console.log(`agent: ${await call.say("Quiero cambiar la hora de mi visita")}`);
+const sms = texts.messages.at(-1);
+assert.ok(sms, "the link was texted to the caller");
+console.log(`sms:   ${sms.body}`);
+const link = new URL(sms.body.slice(sms.body.indexOf("http")));
+const token = tokenOf(sms);
+// The link opens the screens' page, and its script builds.
+const page = await fetch(link);
+assert.equal(page.status, 200);
+assert.match(await page.text(), /screen\.tsx/);
+assert.equal((await fetch(new URL("/ui-calling/screen.tsx", link))).status, 200);
+
+// They open it and confirm on the screen, as the page would: the agent says so on the call, unasked.
+const comment = call.listen();
+await event(token, "opened");
+await event(token, "confirmed", { note: "" }); // an event of your surface's with `wake: true`
+const said = await comment;
+assert.ok(said, "the agent spoke about the screen");
+console.log(`agent, on its own: ${said}`);
+
+// They cut the agent off: what they didn't hear leaves the history, and the next turn still goes through.
+void call.say("¿Y ahora qué?");
+await call.speaking();
+const after = await call.interrupt("Perdona, una cosa más");
+assert.ok(after, "the agent answered after being cut off");
+console.log(`agent, after the interruption: ${after}`);
+await call.hangUp();
+
+// The history keeps what the caller heard, and nothing else: asked what it was saying (MESSAGES.recall), the
+// scripted model repeats what the history says it said. Each request on the way is checked as the API would.
+// 1. They cut into a reply that called a tool, before any of it played: its text goes, its tool call stays.
+const cut = await simulateCall({ webhook, authToken: "check", quietMs });
+void cut.say("Quiero cambiar la hora de mi visita");
+await cut.speaking();
+const nothing = await cut.interrupt(MESSAGES.recall);
+assert.ok(nothing.startsWith(MESSAGES.said), `the next request failed: ${nothing}`);
+assert.ok(!nothing.includes(MESSAGES.opening) && !nothing.includes(MESSAGES.sent), nothing);
+await cut.hangUp();
+
+// 2. They hear the first reply whole and cut into the next one: the first stays, the next goes.
+const whole = await simulateCall({ webhook, authToken: "check", quietMs });
+void whole.say("Quiero cambiar la hora de mi visita");
+await until(() => whole.heard.join("").includes(MESSAGES.opening));
+const heard = await whole.interrupt(MESSAGES.recall);
+assert.ok(heard.includes(MESSAGES.opening) && !heard.includes(MESSAGES.sent), heard);
+
+// 3. They cut into the agent's comment on the screen: it goes too.
+await event(tokenOf(), "opened");
+await event(tokenOf(), "confirmed", { note: "" });
+await whole.speaking();
+const cutComment = await whole.interrupt(MESSAGES.recall);
+assert.ok(cutComment.includes(MESSAGES.opening) && !cutComment.includes(MESSAGES.ack), cutComment);
+await whole.hangUp();
+
+// Twilio refuses the SMS (21408: that country isn't enabled): the agent doesn't promise the link.
+const texted = texts.messages.length;
+texts.fail = { status: 400, code: 21408, message: "Permission to send an SMS has not been enabled for the region" };
+const refused = await simulateCall({ webhook, authToken: "check", quietMs });
+console.log(`agent, SMS refused: ${await refused.say("Quiero cambiar la hora de mi visita")}`);
+assert.equal(texts.messages.length, texted);
+texts.fail = undefined;
+await refused.hangUp();
+
+// A withheld number has nowhere to text the link: no SMS, and the agent doesn't promise one.
+const sent = texts.messages.length;
+const withheld = await simulateCall({ webhook, authToken: "check", quietMs, from: "anonymous" });
+console.log(`agent, number withheld: ${await withheld.say("Quiero cambiar la hora de mi visita")}`);
+assert.equal(texts.messages.length, sent);
+await withheld.hangUp();
+
+console.log("ok: the call, the SMS, the page, the screen's comment, interruptions, a refused SMS and a withheld number");
+server.close();
+process.exit(0);
+```
+
+```bash
+npx tsx server/voice.check.ts
+```
+
+`simulateCall({ webhook, authToken })` posts Twilio's signed form to the webhook, opens the WebSocket its TwiML names (signed), and sends `setup`. Then:
+
+- `say(text)` sends `clientSpeaking` on and off and a `prompt`, and resolves with what the agent says back once it's quiet (`quietMs`).
+- The agent's text plays segment by segment, ending at a comma, colon or sentence end, each reported in `tokensPlayed` between `agentSpeaking` on and off (`msPerChar`, 5 ms by default: much faster than a voice).
+- `interrupt(text)` drops what hadn't played and sends `interrupt` with what had, then says `text`. `listen()` waits for the agent to speak unasked, like a comment on a screen event; `speaking()` for its audio to start.
+
+The SMS goes to `fakeTwilioApi()`, which `sendSms` reaches through its `{ fetch }` option: the server uses it whenever `TWILIO_ACCOUNT_SID` isn't set, and prints each text. Set its `fail` to make it refuse them, as the check does with Twilio's 21408. Change the event in the check (`confirmed`) to one of your surface's with `wake: true`. With `ANTHROPIC_API_KEY` set, the same check runs on the real model.
+
+On a real call, log the time from the last `prompt` to the next `agentSpeaking: on`. Under 1.5 s feels like a conversation.
 
 ## When the screen talks back
 
-The caller attaches the invoice while you talk, and the agent says so on the call: that's what makes the screen and the voice one conversation. `speakScreenEvents` does it. An event that wakes the agent (`wake: true`, an error, an abandon) runs your `turn` inside `ui.turn`, like a woken turn in a chat, and what it returns is said on the call:
+The caller attaches the invoice while you talk, and the agent says so on the call: that's what makes the screen and the voice one conversation. `speakScreenEvents` does it, in the server's `onSetup`. An event that wakes the agent (`wake: true`, an error, an abandon) runs its `turn` (the server's `woken()`) inside `ui.turn`, like a woken turn in a chat, and what it returns is said on the call. `prompt` is `formatEventsForAgent(events, { woken: true, channel: "voice" })`: it asks for one or two sentences to say. `woken()` adds it to the history only once the model answered: if the call throws, these events come back in a later turn. When the model calls `stay_silent` it returns nothing, and nothing is said (run the call with `anthropicToolResult(ui, block, who)` if you count silent wakes). A woken turn can also open a screen ("I'm texting you another link"): its tool calls run like the caller's, in rounds, so the SMS really goes, and what it says across those rounds is the comment.
 
-```ts
-import { STAY_SILENT } from "@ui-calling/core";
-import { speakScreenEvents } from "@ui-calling/twilio/voice";
+`answer()` runs in `ui.turn` too, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
 
-// In onSetup, once you know the call:
-const screen = speakScreenEvents(ui, relay, {
-  conversationId: setup.callSid,
-  turn: async ({ prompt, who }) => {
-    // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
-    const turn = { role: "user", content: prompt };
-    const tools = anthropicTools(ui, undefined, { woken: true });
-    const messages = [...history, turn];
-    const message = await anthropic.messages.create({ model, system, tools, messages, max_tokens: 300 });
-    // Into the history once the model answered: if the call throws, these events come back in a later turn.
-    history.push(turn);
-    // stay_silent: say nothing. (Run it with anthropicToolResult(ui, block, who) if you count silent wakes.)
-    if (message.content.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
-    const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
-    if (text) history.push({ role: "assistant", content: text });
-    return text;
-  },
-});
-ws.on("close", () => (screen.stop(), relay.close()));
-```
-
-`answer()` above already runs in `ui.turn`, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
-
-Events that don't wake the agent (opening the link, leaving it, coming back, a step without `wake`) reach it only with the next woken turn, so when the caller asks "I have it open, do you see it?" the agent doesn't know yet. Give the caller's own turn what happened on the screen since the agent last looked: prepend `await screen.unseen()` to their prompt in `answer()`.
-
-```ts
-const events = await screen.unseen(); // "" when nothing new
-history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
-```
+Events that don't wake the agent (opening the link, leaving it, coming back, a step without `wake`) reach it only with the next woken turn, so when the caller asks "I have it open, do you see it?" the agent wouldn't know yet. That's why `answer()` starts with `await screen.unseen()` (`""` when nothing is new) before the caller's words: what happened on the screen since the agent last looked.
 
 It's every event the agent hasn't read yet, as `formatEventsForAgent(events, { channel: "voice" })`, and it shares the cursor with the woken turns, so none is read twice or skipped: one a woken turn already read (leaving and coming back included) isn't returned again, and a tap the caller's turn read first doesn't wake a turn of its own afterwards, so it gets no spoken comment and no `reply.delivered` trace: the caller's turn answers it. A woken turn whose model call throws leaves its events unread. Events from before the call stay out. Check: `scripts/test-twilio.ts`, "speakScreenEvents unseen()".
 
@@ -134,14 +478,15 @@ It's every event the agent hasn't read yet, as `formatEventsForAgent(events, { c
 ```ts
 import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic";
 
-turn: async ({ content, who }) => {
-  const turn = { role: "user", content: anthropicContent(await content()) }; // in place of `prompt`
-  // …the model call and history as above. Once the agent has commented the photo, stop resending it:
+// In speakScreenEvents, pass `content` to woken() in place of `prompt`:
+turn: async ({ content }) => {
+  const turn: Anthropic.MessageParam = { role: "user", content: anthropicContent(await content()) };
+  // …the model call and history as in woken(). Once the agent has commented the photo, stop resending it:
   history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
   return text;
 },
-// The caller's turn, in place of unseen():
-const parts = await screen.unseenContent(); // [] when nothing new
+// In answer(), in place of unseen():
+const parts = (await screen?.unseenContent()) ?? []; // [] when nothing new
 history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text }] });
 // …and after the model answered: history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
 ```
@@ -156,6 +501,7 @@ When the comment goes out:
 - **The agent's reply is playing:** the model stops (`reply.stopped`, so a stream still running aborts), the sentences it hadn't sent are dropped, and the comment plays after the ones Twilio already has: the sentence playing and at most one more, whole. `onPreempted(heard, reply)` says what the caller will have heard: `keepHeard` corrects the history, as after an interrupt. It comes at once, while those sentences still play; if the caller cuts into them, `onInterrupt` follows for the same reply with what they really heard, and `keepHeard` corrects it again. Pass `preempt: false` to wait until the agent has finished instead.
 - **The reply hasn't started playing** (the model is still writing it), **or answers something the caller said after the tap:** it goes first, then the comment. After the caller speaks, the comment waits `answerWaitMs` (1.5 s) for their prompt and, once it has come, for your `reply()`, so it never jumps in before the answer. That holds for a comment Twilio dropped because they cut in, too.
 - **A second comment** waits behind the first rather than replacing it.
+- **The caller cuts into the comment while it plays:** `onInterrupt(heard, turn)` (an option of `speakScreenEvents`) says what they heard of it, maybe after `onSpoken`, and `keepHeard` corrects the entry `woken()` saved for that `turn`, as for a reply. A reply queued behind it gets `onInterrupt("", reply)`: none of it played. The comment isn't said again.
 - **The caller cuts in just after it was sent:** Twilio drops it with the rest, and it goes again once they're done.
 
 How: Twilio can't replace part of a message at a sentence end. A `preemptible` message is cut about 120 ms after the next one arrives, mid-word. So nothing is sent preemptible, and the relay paces the reply instead: Twilio gets about 2.5 s of its audio (estimated from the text, and from `tokensPlayed` reports, on by default in `conversationRelayTwiml`, of what has played), and the rest waits on your server. A comment goes in place of what's waiting, so it waits for that and the sentence it ends in. The pacing costs nothing between sentences: the next is already at Twilio. Reports can come late (up to 2 s after the audio, since one also carries the start of the next sentence) or stall for seconds; the clock keeps the estimate going, and the next report puts it back on the real audio. Without reports on the call, all of the reply goes at once and the comment follows it. `relay.say(text, { preempt: true })` does the same for text you write yourself.
@@ -174,21 +520,13 @@ other scripts alone. `reply.text` keeps the model's comma; keep it in your histo
 reports each turn that starts with an opener, joined or not (also with the option off), with the clause's length:
 log it next to when the turn's audio started.
 
-A newer `reply()` while the previous one still plays (the follow-up after a tool call) queues behind it, so the agent never cuts its own sentence.
-
 The prompt for the voice turn differs from the chat one: in a chat, a success the screen already showed gets `stay_silent`; on a call the caller waits in silence, so hearing the agent notice what they did is the point. It asks for words to be spoken: no URLs, lists or IDs. What `turn` returns is also cleaned (`cleanReply`, markdown removed) before it's said.
 
 **Latency.** Each comment sends `reply.delivered` to `onTrace`, for the event that woke it: `ms` from the tap to the voice, split into `turnMs` (your model), `waitMs` (waiting for a moment to speak) and `audioMs` (Twilio's text to speech, about 310–410 ms). With `otelTrace()` it's a span, `ui-calling reply <type>`, in the trace the link started in. `onSpoken` gets the same numbers.
 
-## Check it
+## How the relay itself is tested
 
-```bash
-npx tsx -C ui-calling-source scripts/test-twilio.ts
-```
-
-It plays Twilio's side of a call as real calls did: segments split at commas and sentence ends, reported as they end, messages queued behind each other, the `tokensPlayed` strings from a real call, and a timed run that measures the silence between sentences. The caller speaks while a screen event waits, a tap replaces the rest of the agent's reply at the end of a sentence, the agent is cut off mid-sentence, and a fake REST API takes the SMS.
-
-On a real call, log the time from the last `prompt` to the next `agentSpeaking: on`. Under 1.5 s feels like a conversation.
+In the ui-calling repo, `npx tsx -C ui-calling-source scripts/test-twilio.ts` plays Twilio's side of a call as real calls did: segments split at commas and sentence ends, reported as they end, messages queued behind each other, the `tokensPlayed` strings from a real call, and a timed run that measures the silence between sentences. The caller speaks while a screen event waits, a tap replaces the rest of the agent's reply at the end of a sentence, the agent is cut off mid-sentence, and a fake REST API takes the SMS.
 
 ## What went wrong when we built it
 
@@ -205,13 +543,15 @@ On a real call, log the time from the last `prompt` to the next `agentSpeaking: 
 
 ## Watch out
 
-- **Validate the WebSocket too.** The handshake carries `X-Twilio-Signature` for the `wss://` URL: check it with no params and close the socket if it fails, or anyone can talk to your agent for free.
-- **SMS needs the country enabled.** Twilio refuses with code 21408 (`TwilioError.code`) until you enable it under Messaging Geographic Permissions, and texting US phones from a US number needs A2P 10DLC registration first. Tell the agent when the SMS fails so it doesn't promise a link that never comes.
-- **A withheld number has nowhere to send the link.** `callSubject` falls back to `call:<CallSid>`; give the agent another way (spell a short code, or a callback).
+- **Validate the WebSocket too.** The handshake carries `X-Twilio-Signature` for the `wss://` URL, with no params: without the check in `upgrade`, anyone can talk to your agent for free. Behind a tunnel or proxy, sign with the public URL (`PUBLIC_URL`), not the one your server sees.
+- **SMS needs the country enabled.** Twilio refuses with code 21408 (`TwilioError.code`) until you enable it under Messaging Geographic Permissions, and texting US phones from a US number needs A2P 10DLC registration first. The server's `runTool` turns the failure into an error result, so the agent doesn't promise a link that never comes.
+- **A withheld number has nowhere to send the link.** `callSubject` falls back to `call:<CallSid>`, and the server tells the model there's nowhere to text it; let it offer another way (spell a short code, or a callback).
+- **`locale` on a call.** The tool's `locale` says "the language the user is writing in": on a call, the one they speak. Say which in the system prompt if your callers mix languages.
 
 ## In the ui-calling repo
 
 Not in the package; for reading if you have the repo.
 
-- The helpers: [`voice.ts`](../../../packages/twilio/src/voice.ts), [`sms.ts`](../../../packages/twilio/src/sms.ts), [`index.ts`](../../../packages/twilio/src/index.ts)
-- The simulated call: [`test-twilio.ts`](../../../scripts/test-twilio.ts)
+- The helpers: [`voice.ts`](../../../packages/twilio/src/voice.ts), [`sms.ts`](../../../packages/twilio/src/sms.ts), [`index.ts`](../../../packages/twilio/src/index.ts), and the simulated Twilio [`testing.ts`](../../../packages/twilio/src/testing.ts)
+- This recipe's server and check: [`test-cli.mjs`](../../../scripts/test-cli.mjs) copies its six files into a project made with `init --deliver sms` and `new`, typechecks them and runs the check
+- The relay against calls recorded from Twilio: [`test-twilio.ts`](../../../scripts/test-twilio.ts)

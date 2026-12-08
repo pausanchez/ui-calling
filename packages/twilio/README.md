@@ -22,6 +22,7 @@ npm install @ui-calling/twilio
 | `@ui-calling/twilio/voice` | `conversationRelay()` takes turns on a call: `reply()` streams the answer sentence by sentence; `say()` speaks unprompted, never over the caller and queued behind the agent's reply, or with `preempt` in place of what the reply hadn't said yet, never mid-sentence; after an interrupt or a preempt, `heard` is what the caller actually heard (`onInterrupt`/`onPreempted` to correct your history, `onInterrupt("", reply)` for a reply that won't play). `speakScreenEvents()` turns screen events into spoken comments (its `onInterrupt(heard, turn)` corrects a comment the caller cut into), and its `unseen()` gives the caller's own turns the events the agent hasn't read yet. Also `conversationRelayTwiml()`, `callSubject()`, `heardText()` and `startCall()` |
 | `@ui-calling/twilio/sms` | `sendSms()`: the screen's link, to the caller's phone |
 | `@ui-calling/twilio` | `validateTwilioSignature()` for webhooks and the WebSocket, `phoneSubject()`, `TwilioError`, and the `TwilioCredentials` type (API key or Auth Token) |
+| `@ui-calling/twilio/testing` | `simulateCall()`: Twilio's side of a call against your server (the signed webhook, the WebSocket, the caller's turns, the audio played back), and `fakeTwilioApi()` for `sendSms`'s `{ fetch }`. Check your agent with no phone, no account and no network |
 
 ```ts
 const ui = createUiCalling({ surfaces, baseUrl, store, deliverLinks: "sms" });
@@ -40,7 +41,7 @@ wss.on("connection", (ws) => {
 });
 ```
 
-The whole server, with tool calls, the SMS and screen events: `npx ui-calling guide voice-agent`. What changes from a chat: the "A phone call" section of `npx ui-calling guide`.
+The whole server, with tool calls, the SMS, screen events and a check that runs it on a simulated call without an API key: `npx ui-calling guide voice-agent`. What changes from a chat: the "A phone call" section of `npx ui-calling guide`.
 
 ## License
 
