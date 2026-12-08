@@ -198,7 +198,9 @@ convo.messages.push({ role: "user", content: anthropicContent(parts) });
 convo.messages = anthropicDropOldImages(convo.messages);   // only the newest images are resent
 ```
 
-On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`. A turn that ended with `stay_silent` leaves its `tool_result` last: add to that user message instead of pushing another.
+On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
+
+**With every SDK:** when the history already ends in a user message, add to it instead of pushing another. A turn that ended with `stay_silent` leaves its tool result last, and a failed request leaves your content there; most APIs refuse two user messages in a row (Converse among them, below).
 
 **Vercel AI SDK** (`@ui-calling/ai-sdk`), AI SDK 6 or 7:
 
@@ -537,7 +539,7 @@ A link tracks the user's time on one screen, not your business process. Each sta
 - **The screen can explain failures.** A failed `emit` throws `SurfaceActionError`, and its `reason` is your `SurfaceError` code. Map known reasons to messages in the user's language ("that shift just filled up"), call `reload()` when the screen may be stale, and only offer "try again" for retryable failures.
 - **Declare the codes a handler throws.** `event(payload, { describe, reasons: ["shift_full", "shift_changed"] })` tells whoever reads the contract what can go wrong. In the screen, type the messages with `satisfies Record<SurfaceReason<typeof contract>, string>`, so a new code doesn't compile until it has a message. A code the event doesn't list still reaches the screen, and the server logs a warning.
 - **`complete()` means "the user is done here", and it closes the link.** Call it on the "back to chat" link or a final button, not after every action. It records a `completed` event and stops the screen counting as abandoned. From then on the link refuses everything (410, `error: "completed"`), so a tab left open or a forwarded link can't act again. The screen gets `status: "completed"`: show "all done" and a way back to the chat. `surface-screen.tsx` from `init` already does. If the user needs the screen again, the agent opens a new link.
-- **Delete what you don't need to keep.** Events hold what users typed, and files what they uploaded. `ui.forget({ subject })` answers a deletion request; run `ui.forget({ expiredBefore })` on a schedule for a retention policy. Your own tables (drafts, account links) are yours to clear.
+- **Delete what you don't need to keep.** Events hold what users typed, and files what they uploaded. `ui.forget({ subject })` answers a deletion request; run `ui.forget({ expiredBefore })` on a schedule for a retention policy. With files on object storage, your store's `forget` must delete them there too ("Persistence", files on object storage). Your own tables (drafts, account links) are yours to clear.
 - **Bind sensitive links to one device.** A link is a bearer token: forwarded, it works for anyone. Set `bindToDevice: true` on screens that show secrets: the first browser to open it gets a cookie, and any other device sees "this link was already opened on another device" (403 `other_device`). Link previews don't count as opening. It needs `@ui-calling/server`, which sets the cookie.
 - **Ask who it is before showing personal data.** A link opened on a shared or lent phone shows everything to whoever holds it. Set `verify: true` on screens with payslips, contracts or ID documents and pass a `verifier` to `createUiCalling` (`sqliteIdentity(store).pinVerifier()`, or `codeVerifier({ deliver })` for a code by SMS or email). `resolve` doesn't run until the user types the right PIN or code, once per link; `SurfaceProvider` shows the step. Wrong ones are refused quietly; after `maxVerifyAttempts` the link locks and the agent is woken. Recipe: `npx ui-calling guide verify-before-showing`.
 - **Short-lived links for sensitive screens.** Set `ttlSeconds` on the contract (e.g. `10 * 60` for identity checks or payments). It overrides `createUiCalling`'s default of 1 hour, and the agent is told the real expiry.
@@ -617,7 +619,7 @@ defineSurface({
 
   "Wiring the agent" shows each one in its loop.
 - **What the model can't see becomes a note.** At most `maxImages` images per call (default 4, the newest). A PDF, a HEIC, a file over 3.75 MB, one removed since, one the store can't read, and the files past `maxImages` get a note on their event's line instead: the agent can't see it, so it asks the user what it shows or says a person will review it. PDFs are stored and served to the screen like photos; only the model doesn't get them. For a text-only model pass `{ images: false }`: every file becomes that note and no file is loaded.
-- **Storage.** `sqliteStore()` and `postgresStore()` keep files in the database, which is fine for photos. For object storage, see "Persistence".
+- **Storage.** `sqliteStore()` keeps files in its database, fine for photos on one machine; `postgresStore()` keeps them in Postgres, for several machines. For object storage, see "Persistence".
 
 ### Screens the agent changes while they're open
 
@@ -895,10 +897,10 @@ createUiCalling({ store: sqliteStore(), ... })   // from @ui-calling/sqlite: .ui
 - **Status moves on several instances:** implement `updateSessionIf(id, status, patch)` as one conditional write that returns whether it changed a row (`UPDATE ui_sessions SET … WHERE id = $1 AND status = $2`). Without it, two tabs or instances can both record the first `opened`, or both mark a screen `abandoned` and wake the agent twice. Add `countEvents` so each event doesn't read the session's whole history to check its limits.
 - **Live screens on several instances:** implement `mergeLive(id, patch, at, release?)` as one atomic write that merges `patch` into the session's `live.data`, removes the `release` keys, adds one to `live.revision` and returns the new `live`, so two updates at once both land. Without it, the runtime reads then writes, one update at a time per instance only. Your `updateSession` must be atomic too (a read and a write in one transaction), or a status move can write back an older `live`. Let `listSessions` filter by `conversationId`, so `ui.update(contract, { conversationId })` doesn't read every session. `postgresStore` has the SQL; `mergeLive()` from `@ui-calling/core` builds the value.
 - **Safe retries:** implement `claimEventKey(sessionId, key, staleMs)`, `finishEventKey(sessionId, key, eventId)` and `releaseEventKey(sessionId, key)`, on a table keyed by `(session_id, key)`. The claim is one atomic upsert that succeeds when the key is new, or unfinished and older than `staleMs`; `releaseEventKey` deletes only unfinished keys, and `forget` deletes a session's keys with it. `postgresStore` has the SQL.
-- **Files on object storage** (S3 or the like): the store's four file methods are the only place files go, so wrap a store and replace them. `putFile(file, bytes)` and `getFile(id)` (returns `{ file, bytes }` or `undefined`), `listFiles(sessionId)` (that session's files, in upload order) and `deleteFile(id)`. Keep the metadata (`UiFile`: id, session, slot, name, type, size, time) where you can list it by session, and the bytes in the bucket:
+- **Files on object storage** (a bucket): the store's four file methods are the only place files go, so wrap a store and replace them. `putFile(file, bytes)` and `getFile(id)` (returns `{ file, bytes }` or `undefined`), `listFiles(sessionId)` (that session's files, in upload order) and `deleteFile(id)`. Keep the metadata (`UiFile`: id, session, slot, name, type, size, time) where you can list it by session, and the bytes in the bucket:
 
   ```ts
-  const base = sqliteStore();
+  const base = postgresStore(pool);   // or sqliteStore() on one machine
   const store: UiStore = {
     ...base,
     putFile: async (file, bytes) => { await bucket.put(file.id, bytes, file.type); await meta.insert(file); },
@@ -1105,13 +1107,13 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `ui.onEvent(handler)` | Get every event from code that imports `ui` (your agent module), like the `onEvent` option. Returns an unsubscribe function |
 | `ui.turn(conversationId, fn, { ttlMs?, waitMs? })` | What `fn` returns, after running it as the conversation's only agent turn, here and on instances sharing the store. Throws `TurnBusyError` after waiting `waitMs` (default 5 min) |
 | `ui.onSilentWake(handler)` | Like the `onSilentWake` option, from code that imports `ui`. Returns an unsubscribe function |
-| `ui.forget({ conversationId } \| { subject } \| { expiredBefore })` | Deletes matching sessions with their events and files: a deletion request, or a retention policy run on a schedule. Returns the counts |
+| `ui.forget({ conversationId } \| { subject } \| { expiredBefore })` | Deletes matching sessions with their events and files: a deletion request, or a retention policy run on a schedule. Returns the counts. It only calls the store's `forget`: files on object storage are deleted only if that does it ("Persistence") |
 | `ui.ready` | Resolves once abandon timers from before a restart are re-armed |
 | `ui.sweep()` | Records `abandoned` for every opened screen idle past `abandonAfterMs`, now. For a cron where timers don't run (`abandonTimers: false`); safe on several instances. Returns `{ abandoned }` |
 | `ui.verify(token, typed)` / `ui.sendCode(token)` | For `verify` surfaces, what the screen calls (`POST /sessions/:token/verify` with `{ code }`, `POST /sessions/:token/verify/send`). `verify` returns what `open` does, with the data |
 | `ui.timeZone` | The zone times are written in for the agent (`timeZone`, default `"UTC"`): pass it to `formatEventsForAgent` |
 | `ui.agentContent(events, { timeZone?, woken?, channel?, images?, maxImages? })` | `AgentPart[]`: `formatEventsForAgent`'s text, then a label and the image (`{ type: "image", mediaType, data, fileId, name }`, `data` in base64) for each photo the events recorded, at most `maxImages` (4), newest first. A file the model can't see gets a note on its line instead. Turn it into your SDK's user content with the adapter's converter (`anthropicContent`, `aiSdkContent`, …) |
-| `formatEventsForAgent(events, { timeZone?, woken? })` | The events as one `<ui_events>` message. `woken: true` adds when to reply and when to call `stay_silent`, for a turn a screen started; after an `error` or `abandoned` event it says to reply |
+| `formatEventsForAgent(events, { timeZone?, woken?, channel? })` | The events as one `<ui_events>` message. `woken: true` adds when to reply and when to call `stay_silent`, for a turn a screen started; after an `error` or `abandoned` event it says to reply |
 | `cleanReply(text, { urls? })` | The model's reply without a drawn button, an invented URL, echoed `<ui_events>`, a tool call written as text or a trailing colon. `urls` are the URLs it may keep |
 
 `who` is `{ conversationId, subject }`: the conversation events report to, and the user the data is scoped to.

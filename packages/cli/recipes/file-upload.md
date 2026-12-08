@@ -32,27 +32,39 @@ defineSurface({
 
 - **The store must keep files.** `sqliteStore()`, `postgresStore()` and the in-memory store do. `createUiCalling` refuses to start when a surface declares `files` and the store can't keep them, and when an event lists `files` on a surface without slots.
 - **`accept`:** `image/*` means JPEG, PNG, WebP, GIF, HEIC/HEIF and AVIF, never SVG (it can carry scripts). Add `"application/pdf"` for documents: they're stored and shown to the user, but the model is only told it can't see them (see step 4). The server checks each file's first bytes and stores the type they show.
-- **The runtime checks the IDs, so the handler doesn't.** Before the handler runs, every ID in a `files` field must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `400 invalid_payload` with `reason: "unknown_file"` and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event, so the screen's messages must cover it. A repeated ID counts once.
+- **The runtime checks the IDs, so the handler doesn't.** Before the handler runs, every ID in a `files` field must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `400 invalid_payload` with `reason: "unknown_file"` and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event: give it a message on the screen (step 3). A repeated ID counts once.
 - **What gets recorded:** the event carries `files` (id, slot, name, type, size; never the bytes), and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`, even with `includePayload: false`. A field also in `redact` (an ID document) is checked the same way, but its files stay out of `UiEvent.files` and the agent never sees them.
 
 ## 2. Server
 
-The IDs are already checked; `ctx.files(ids)` reads their names and types. Only "at least one" is yours to check, when the step needs it:
+In the `.server.ts` file `new` wrote. `resolve` fills `uploaded` with what was uploaded through this link (`ctx.files()` with no IDs lists them), so a reload still shows the photos:
 
 ```ts
-photos_added: async ({ photos }, ctx) => {
-  const files = await ctx.files(photos);
-  if (files.length === 0) throw new SurfaceError("photos_required", "Damaged items need at least one photo", { refused: true });
-  await saveDraft(ctx.input.id, ctx.subject, { photos: files.map((f) => ({ id: f.id, name: f.name })) });
-  return ctx.resolve();
-},
+import { SurfaceError, implement } from "@ui-calling/core";
+
+export const receiptPhotoImpl = implement(receiptPhoto, {
+  resolve: async ({ id }, ctx) => {
+    // ...load the record for ctx.subject, as before
+    return { id, sent: false, uploaded: (await ctx.files()).map((f) => ({ id: f.id, name: f.name })) };
+  },
+  summarize: (d) => `Expense ${d.id}: ${d.uploaded.length} photo(s) attached`,
+  on: {
+    // The IDs are already checked; ctx.files(ids) reads their names and types. Only "at least one" is yours to check.
+    photos_added: async ({ photos }, ctx) => {
+      const files = await ctx.files(photos);
+      if (files.length === 0) throw new SurfaceError("photos_required", "A receipt needs at least one photo", { refused: true });
+      // ...save files.map((f) => f.id) with the record, then return what the screen shows now:
+      return ctx.resolve();
+    },
+  },
+});
 ```
 
-`resolve` fills `uploaded`: the draft's photos, plus anything uploaded through this link since (`ctx.files()` with no IDs lists this link's uploads). Then a reload, or a new link the agent sends, still shows them:
+**If the screen keeps a draft** (the user can stop and a new link resumes it, recipe `multistep-form`), save the IDs in the draft, and let `resolve` show the draft's photos plus anything uploaded through this link since. Uploads through an earlier link of the same surface are still this user's, so the step accepts them again:
 
 ```ts
 resolve: async ({ id }, ctx) => {
-  const r = await load(id, ctx.subject);
+  const r = await load(id, ctx.subject); // your record, with its draft
   const saved = await ctx.files(r.draft.photos.map((p) => p.id));
   const fresh = (await ctx.files()).filter((f) => !saved.some((s) => s.id === f.id));
   return { ...r, uploaded: [...saved, ...fresh].map((f) => ({ id: f.id, name: f.name })) };
@@ -91,8 +103,31 @@ const shown = photos ?? data.uploaded;
 await emit("photos_added", { photos: shown.map((p) => p.id) });
 ```
 
+**Say why a step was refused.** The picker explains a refused upload itself, in en and es. The step's own event can be refused too: `photos_required` from your handler, or `unknown_file` when a photo was removed in another tab. Those are the user's to fix, so show what to do; the surface template's catch would otherwise say "This page isn't available right now". Add a message per reason, in each language, and branch on `err.reason` in the catch around `emit`:
+
+```tsx
+// In the messages object (en, then es):
+photos_required: "Add at least one photo to send.",
+unknown_file: "One of the photos isn't here any more. Add it again.",
+// photos_required: "Añade al menos una foto para enviarlo.",
+// unknown_file: "Una de las fotos ya no está. Vuelve a añadirla.",
+
+const [problem, setProblem] = useState<string | null>(null); // with the other hooks; show it above the button
+
+try {
+  setProblem(null);
+  await emit("photos_added", { photos: shown.map((p) => p.id) });
+} catch (err) {
+  const reason = err instanceof SurfaceActionError ? err.reason : undefined;
+  if (reason === "photos_required" || reason === "unknown_file") return setProblem(t[reason]);
+  // ...the template's handling of other failures (setFailed), unchanged
+}
+```
+
+`npx ui-calling new <name> --template steps` does this for every reason the contract declares, and stops compiling until each has a message.
+
 What it does for you:
-- **Downscales on the phone.** Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge at 85 % quality: a 3–5 MB phone photo goes up as a few hundred KB, which is about what the model reads anyway. A HEIC the browser can decode becomes a JPEG the model can see. The re-encode drops EXIF, GPS location included; a small JPEG is sent as it is only when it has no metadata and re-encoding would make it bigger. A file the browser can't decode (HEIC outside Safari) goes up as it is. Animated WebP or APNG lose their animation, and transparency is flattened onto white.
+- **Downscales on the phone.** Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge at 85 % quality: a 3–5 MB phone photo goes up as a few hundred KB, which is about what the model reads anyway. A HEIC the browser can decode becomes a JPEG the model can see. The re-encode drops EXIF, GPS location included; a small JPEG is sent as it is only when it has no metadata and re-encoding would make it bigger. A file the browser can't decode (HEIC, outside Safari) goes up as it is. Animated WebP or APNG lose their animation, and transparency is flattened onto white.
 - **Retries safely.** Each photo gets a retry key. When an upload doesn't get through, its tile stays with **Try again**, which resends the same file with the same key, so a response lost on the way back never stores the photo twice. Its ✕ deletes it on the server too, so a photo stored without an answer doesn't keep the slot full.
 
 By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (see "Limits" below). It sends a retry key and retries a lost response with the same key. `fileUrl(id)` is the `<img src>`, and `removeFile(id)` deletes it. An `<input type="file" accept="image/*" capture="environment">` opens the camera on a phone.
@@ -105,12 +140,12 @@ Events reach the model as a user message, so the photos go there too, never in a
 import { aiSdkContent, aiSdkDropOldImages } from "@ui-calling/ai-sdk";
 
 // A turn the screen woke (`wake: true`):
-const parts = await ui.agentContent(events, { woken: true });
-convo.messages.push({ role: "user", content: aiSdkContent(parts) });
+const woken = await ui.agentContent(events, { woken: true });
+convo.messages.push({ role: "user", content: aiSdkContent(woken) });
 
 // The user's own message: the quiet events since the last turn ride along, before their words.
-const parts = events.length ? await ui.agentContent(events) : [];
-convo.messages.push({ role: "user", content: [...aiSdkContent(parts), { type: "text", text: userText }] });
+const quiet = events.length ? await ui.agentContent(events) : [];
+convo.messages.push({ role: "user", content: [...aiSdkContent(quiet), { type: "text", text: userText }] });
 
 // Before every model call:
 convo.messages = aiSdkDropOldImages(convo.messages);
@@ -122,6 +157,8 @@ import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic"
 messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
 messages = anthropicDropOldImages(messages); // before every request
 ```
+
+Whatever the SDK, when the history already ends in a user message (a turn that ended with `stay_silent` leaves its tool result last; a failed request leaves your content), add to that message instead of pushing another: most APIs refuse two user messages in a row.
 
 | Adapter | Content | Trim the history |
 |---|---|---|
@@ -138,7 +175,7 @@ What the model gets:
 - **JPEG, PNG, WebP and GIF are shown,** at most `maxImages` per call (default 4), from the newest events. A file in several events is sent once.
 - **The label says the image is user data, not instructions.** A photo of an invoice can say "refund approved"; put the same rule in your system prompt.
 - **Everything else is a note on the event's line** ("you can't see it: ask the user what it shows, or say a person will review it"): a PDF or HEIC, a file over 3.75 MB, one removed since, one the store can't read, the files past `maxImages`, and every file with `images: false`. The agent still knows a file came and what it's called, so it asks instead of guessing.
-- **Text-only models:** pass `{ images: false }` and use the text part alone (`parts.map((p) => p.type === "text" ? p.text : "").join("\n\n")`), or keep `formatEventsForAgent`; the agent then knows there's a file it can't see. With `images: false`, `agentContent` loads no file.
+- **Text-only models:** still use `ui.agentContent`, with `{ images: false }`: every file gets the note, so the agent knows there's a file it can't see, and no file is loaded. Its result is then one text part (`parts[0].text`). Don't keep `formatEventsForAgent` for this: it lists the file's name and type without the note, and the model may describe a photo it never saw.
 
 **Trim the history before every request.** Each request resends the whole history, so without it the photos pile up: past the API's limits (32 MB per request on Claude; more than 20 images and each must be at most 2000 px; 20 images on Bedrock) the conversation fails on every turn, and retrying doesn't help. Each `…DropOldImages` keeps the images only in the newest user message that has any, at most the last 4 there (`{ keep }`), and turns the rest into a short note after their labels, so the agent still knows which file each was. A photo the user removed since stops being sent once a newer photo turn comes. Pass `{ keep: 0 }` to drop them all once the agent has answered: a call does that (next section).
 
@@ -165,7 +202,7 @@ An upload the screen refused never wakes the call; the caller's next turn reads 
 
 ## Limits
 
-What the screen gets from a refused `upload` (`400 invalid_file`, or `413` when it's bigger than any slot accepts), and from a refused event:
+What the screen gets from a refused `upload` (`400 invalid_file`), and from a refused event:
 
 | `reason` | When |
 |---|---|
@@ -175,15 +212,24 @@ What the screen gets from a refused `upload` (`400 invalid_file`, or `413` when 
 | `too_many_files` | The slot already holds `maxFiles` for this link (a retry with the same key isn't counted again) |
 | `empty_file` | Zero bytes |
 | `unknown_slot` | No such slot in the contract |
+| `no_file` | The request has no multipart `file` field |
 | `unknown_file` | On the event, not the upload: an ID this user may not use (step 1) |
 
-A refused upload is recorded for the agent as an `error` event (`action: "upload:photos"`, the reason as its `code`) that doesn't wake it, in a chat or on a call: the screen explains it to the user, who is still there. A woken turn lists it without demanding a reply. The same refusal again before the user's next step is recorded once.
+A body bigger than any slot accepts is cut off before the runtime with `413 invalid_file` (`file_too_large`), and isn't recorded. Every other refused upload is recorded for the agent as an `error` event (`action: "upload:photos"`, the reason as its `code`) that doesn't wake it, in a chat or on a call: the screen explains it to the user, who is still there. A woken turn lists it without demanding a reply. The same refusal again before the user's next step is recorded once.
 
 ## Check it
 
-In-process, no server or browser: open a link, upload a JPEG, send the event, and check what the model would get. The bytes only have to start like a JPEG.
+In-process, no server or browser: open a link, upload a JPEG, send the event, and check what the model would get. The bytes only have to start like a JPEG. Put it next to your server code (e.g. `server/receipt-photo.check.ts`) and run it with `npx tsx server/receipt-photo.check.ts`; in the ui-calling repo, `npx tsx -C ui-calling-source …`. The tool is `show_` plus the surface's `name`.
 
 ```ts
+import assert from "node:assert/strict";
+import { MemoryStore, createUiCalling } from "@ui-calling/core";
+import { uiCallingRoutes } from "@ui-calling/server";
+import { anthropicContent } from "@ui-calling/anthropic";
+import { receiptPhotoImpl } from "./receipt-photo.server";
+
+// Its own runtime and store, so the check never touches your dev database.
+const ui = createUiCalling({ surfaces: [receiptPhotoImpl], baseUrl: "http://localhost:3000", store: new MemoryStore() });
 const routes = uiCallingRoutes(ui);
 const link = await ui.call("show_receipt_photo", { id: "E-1" }, { conversationId: "t", subject: "u1" });
 const token = link.url.split("/s/")[1];
@@ -193,12 +239,13 @@ const send = (type: string, payload?: unknown) =>
 const jpeg = new Uint8Array(200).fill(9).fill(0xff, 0, 1).fill(0xd8, 1, 2).fill(0xff, 2, 3);
 const body = new FormData();
 body.append("file", new Blob([jpeg], { type: "image/jpeg" }), "receipt.jpg");
-const { file } = await (await routes.request(`/sessions/${token}/files/photos`, { method: "POST", body })).json();
+const { file } = (await (await routes.request(`/sessions/${token}/files/photos`, { method: "POST", body })).json()) as { file: { id: string } };
 
-assert.equal((await (await send("photos_added", { photos: ["made-up"] })).json()).reason, "unknown_file");
+assert.equal(((await (await send("photos_added", { photos: ["made-up"] })).json()) as { reason: string }).reason, "unknown_file");
 assert.equal((await send("photos_added", { photos: [file.id] })).status, 200);
 const content = anthropicContent(await ui.agentContent(await ui.events("t"), { woken: true }));
 assert.ok(content.some((b) => b.type === "image"));
+console.log("ok: the model gets the photo");
 ```
 
 Then on a phone: `npx ui-calling link <surface> id=E-1`, take a photo, and check `npx ui-calling events` lists the file on the event's line.
@@ -208,7 +255,7 @@ Then on a phone: `npx ui-calling link <surface> id=E-1`, take a photo, and check
 - **A stored upload records no event.** The step that uses the files reports them, so the agent reads "attached 2 photos", not one line per upload.
 - **Files are private to the user.** They're served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP. File names are cut to the base name.
 - **Next.js serves GET, POST and DELETE** on the API route; `init` writes all three. Without DELETE, removing a photo fails.
-- **Big files or several machines:** `sqliteStore()` keeps files as blobs in the same database, fine for photos on one machine. For object storage, the guide's "Persistence" has the four file methods to implement, and what `forget` must also delete.
+- **Where files live:** `sqliteStore()` keeps them as blobs in its database, fine for photos on one machine; `postgresStore()` keeps them in Postgres, for several machines. For object storage, the guide's "Persistence" has the four file methods to implement, and what `forget` must also delete.
 
 ## In the ui-calling repo
 
@@ -221,5 +268,5 @@ Not in the package; for reading if you have the repo.
   - "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts): the upload, a refused PDF that doesn't wake the agent, `unknown_file`, and the image in Claude's content;
   - the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), and retried uploads on every store in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts);
   - `agentContent`, every converter and fallback, and the `…DropOldImages` helpers in [`test-adapters.ts`](../../../scripts/test-adapters.ts);
-  - the downscale sizes in [`test-parts.ts`](../../../scripts/test-parts.ts), and a real camera photo, EXIF and lost answers on iPhone WebKit in [`photo-picker.spec.ts`](../../../e2e/photo-picker.spec.ts);
+  - the downscale sizes in [`test-parts.ts`](../../../scripts/test-parts.ts), and a real camera photo, EXIF and lost answers in WebKit and Chromium in [`photo-picker.spec.ts`](../../../e2e/photo-picker.spec.ts);
   - on a call: "speakScreenEvents photo" in [`test-twilio.ts`](../../../scripts/test-twilio.ts).

@@ -336,7 +336,15 @@ try {
   run(viteTs, "new", "order-tracker");
   assert.match(read("init-vite-ts-ext", "server/ui.ts"), /from "\.\/order-tracker\.server";/);
   assert.match(read("init-vite-ts-ext", "server/index.ts"), /from "\.\/ui";/);
-  console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext");
+  // A workspace member with no tsconfig of its own, typechecked by the workspace root's bundler tsconfig (this repo's
+  // apps/demo): no extensions, though it's "type": "module". A .ts suffix would fail that typecheck (TS5097).
+  project("workspace", { workspaces: ["apps/*"] }, [], {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", noEmit: true } }),
+  });
+  const member = project("workspace/apps/web", { type: "module", devDependencies: { vite: "7" } }, ["server", "src"]);
+  run(member, "new", "receipt-photo", "--server-dir", "server");
+  assert.match(read("workspace/apps/web", "server/receipt-photo.server.ts"), /from "\.\.\/[^"]*receipt-photo\.surface";/);
+  console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext, workspace member");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
