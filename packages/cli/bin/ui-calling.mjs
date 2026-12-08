@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -66,7 +66,7 @@ function write(target, content) {
     return false;
   }
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, nodeNextImports(target, content));
+  writeFileSync(target, withImportExtensions(target, content));
   console.log(`  write  ${relative(process.cwd(), target)}`);
   return true;
 }
@@ -74,7 +74,7 @@ function write(target, content) {
 /** Write a file even if it exists (for --replace). */
 function writeOver(target, content) {
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, nodeNextImports(target, content));
+  writeFileSync(target, withImportExtensions(target, content));
   console.log(`  write  ${relative(process.cwd(), target)}`);
   return true;
 }
@@ -97,32 +97,75 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
+/** tsconfig.json with the files it `extends` (relative or from node_modules) after it: the first match of a key wins. */
+function tsconfigText(file, seen = new Set()) {
+  if (!existsSync(file) || seen.has(file)) return "";
+  seen.add(file);
+  // Without comments: a commented-out option isn't set.
+  const t = readFileSync(file, "utf8").replace(/^\s*\/\*[\s\S]*?\*\//gm, "").replace(/^\s*\/\/.*$/gm, "");
+  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first.
+  const value = t.match(/"extends"\s*:\s*("[^"]+"|\[[^\]]*\])/)?.[1];
+  const bases = value ? [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1]).reverse() : [];
+  const parents = bases.map((base) => {
+    const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
+    const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+    return parent ? tsconfigText(parent, seen) : "";
+  });
+  return [t, ...parents].join("\n");
+}
+const tsconfig = tsconfigText(join(root, "tsconfig.json"));
+const tsOption = (key) => tsconfig.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|true|false)`, "i"))?.[1].replace(/"/g, "").toLowerCase();
+
 /**
- * A project whose tsconfig.json resolves modules like Node (`"module": "nodenext"`, a plain Express app) needs `.js` on
- * every relative import; bundlers (Next.js, Vite, React Router) don't. create-vite's tsconfig.node.json only covers
- * vite.config, so only tsconfig.json counts.
+ * How relative imports end, so the generated code compiles and runs where it lands:
+ * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one).
+ * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code tsc compiles.
+ * - "ts": the file's own name (`./store.ts`). Node runs .ts files itself (type stripping) and only finds a file by its
+ *   real name. Chosen when a Node-resolving tsconfig allows it (`allowImportingTsExtensions`,
+ *   `rewriteRelativeImportExtensions`), or when a Node ESM project (`"type": "module"`, or `.mjs` files) has no
+ *   tsconfig.json and no framework that writes one: every runner and bundler accepts `.ts`.
+ * create-vite's tsconfig.node.json only covers vite.config, so only tsconfig.json (and what it extends) counts.
  */
-const nodeNext = (() => {
-  const file = join(root, "tsconfig.json");
-  if (!existsSync(file)) return false;
-  const t = readFileSync(file, "utf8");
-  if (/"moduleResolution"\s*:\s*"bundler"/i.test(t)) return false;
-  return /"(module|moduleResolution)"\s*:\s*"node(16|18|20|next)"/i.test(t);
+const importStyle = (() => {
+  if (!tsconfig) {
+    const pkg = existsSync(join(root, "package.json")) ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")) : {};
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+    if (deps.next || deps["@react-router/dev"]) return "";
+    const mjs = (d) => existsSync(d) && readdirSync(d).some((f) => f.endsWith(".mjs"));
+    const esm = pkg.type === "module" || /\.mjs\b/.test(JSON.stringify([pkg.main, pkg.scripts])) || mjs(root) || mjs(join(root, "src"));
+    return esm ? "ts" : "";
+  }
+  if (!/^node(16|18|20|next)$/.test(tsOption("moduleResolution") ?? tsOption("module") ?? "")) return "";
+  return tsOption("allowImportingTsExtensions") === "true" || tsOption("rewriteRelativeImportExtensions") === "true" ? "ts" : "js";
 })();
 
-/** `./x` → `./x.js` on NodeNext. Paths that already name a file type are left alone. */
-const withExtension = (p) => (nodeNext && !/\.(m?js|cjs|jsx|json|css)$/.test(p) ? `${p}.js` : p);
+/** For "js": Node itself can't run these imports, so say how to get ones it can. */
+const JS_IMPORTS_HINT = `Imports end in .js, for code tsc compiles to JavaScript first. To run the .ts files with Node as they are (type stripping), set "allowImportingTsExtensions": true and "noEmit": true in tsconfig.json: new imports then name their .ts files.`;
 
-/** Import path from the file at `fromFile` to `toFile`: without extension, or `.js` on NodeNext. */
-function importPath(fromFile, toFile) {
-  let p = relative(dirname(resolve(fromFile)), resolve(toFile)).split(sep).join("/").replace(/\.(tsx?|jsx?)$/, "");
-  return withExtension(p.startsWith(".") ? p : `./${p}`);
+/**
+ * `./x` as this project imports it (see importStyle). `file` is the absolute path without extension, to tell `.tsx`
+ * from `.ts`; one not written yet is a `.ts` (screens and parts are written before what imports them). Paths that
+ * already name a file type are left alone.
+ */
+function withExtension(p, file) {
+  if (!importStyle || /\.(m?[jt]s|cjs|[jt]sx|json|css)$/.test(p)) return p;
+  if (importStyle === "js") return `${p}.js`;
+  return `${p}${file && existsSync(`${file}.tsx`) && !existsSync(`${file}.ts`) ? ".tsx" : ".ts"}`;
 }
 
-/** The relative imports templates write as `./x`, with `.js` added on NodeNext. */
-function nodeNextImports(target, content) {
-  if (!nodeNext || !/\.(tsx?|mts)$/.test(target) || typeof content !== "string") return content;
-  return content.replace(/(from\s+|import\s*\(\s*)"(\.\.?\/[^"]+)"/g, (_, lead, p) => `${lead}"${withExtension(p)}"`);
+/** Import path from the file at `fromFile` to `toFile`, ending as this project needs (see importStyle). */
+function importPath(fromFile, toFile) {
+  const ext = toFile.match(/\.(tsx?|jsx?)$/)?.[0];
+  let p = relative(dirname(resolve(fromFile)), resolve(toFile)).split(sep).join("/").replace(/\.(tsx?|jsx?)$/, "");
+  p = p.startsWith(".") ? p : `./${p}`;
+  if (importStyle === "ts" && ext) return `${p}${ext}`;
+  return withExtension(p, resolve(toFile).replace(/\.(tsx?|jsx?)$/, ""));
+}
+
+/** The relative imports templates write as `./x`, with the extension this project needs (see importStyle). */
+function withImportExtensions(target, content) {
+  if (!importStyle || !/\.(tsx?|mts)$/.test(target) || typeof content !== "string") return content;
+  return content.replace(/(from\s+|import\s*\(\s*)"(\.\.?\/[^"]+)"/g, (_, lead, p) => `${lead}"${withExtension(p, resolve(dirname(target), p))}"`);
 }
 
 function fill(template, vars) {
@@ -189,9 +232,17 @@ function newSurface(name) {
   const words = name.split("-");
   const cap = (w) => w[0].toUpperCase() + w.slice(1);
   // The contract's constant is the camelCase name; the templates already use these names for their own variables.
-  const TAKEN = ["note", "busy", "failed", "problem", "details", "choice", "nav", "step", "status", "data", "locale", "emit", "reload", "complete", "returnUrl", "errorCode", "options", "drafts", "saved", "store", "tableReady", "draftsTable", "readDraft", "writeDraft", "reached", "upstream", "known", "retryable", "key", "id", "base", "load", "save", "next", "go", "confirm", "btn", "messages", "t", "d", "e", "v"];
+  const TAKEN = ["note", "busy", "failed", "problem", "details", "choice", "nav", "step", "status", "data", "locale", "emit", "reload", "complete", "returnUrl", "errorCode", "options", "drafts", "saved", "store", "tableReady", "draftsTable", "readDraft", "writeDraft", "draftKey", "reached", "upstream", "known", "retryable", "key", "id", "base", "load", "save", "next", "go", "confirm", "btn", "messages", "t", "d", "e", "v", "z", "event", "implement", "defineSurface", "pickLocalized", "useState", "useEffect", "useSurface", "useSurfaceSteps"];
+  // The component is the PascalCase name: the screens already import or declare these.
+  const TAKEN_COMPONENTS = ["Card", "Shell", "Skeleton", "ActionBar", "ChoiceCard", "StepBar", "Steps", "Done", "Section", "Summary", "Data", "Router", "SurfaceActionError", "SurfaceProvider", "SurfaceScreen", "SurfaceLoading", "ReactNode"];
+  // Words JavaScript reserves can't name a constant (`export const case` doesn't parse).
+  const RESERVED = ["arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"];
   const constName = words[0] + words.slice(1).map(cap).join("");
-  if (TAKEN.includes(constName)) {
+  if (RESERVED.includes(constName)) {
+    console.error(`"${name}" is a word JavaScript reserves, so it can't name the contract's constant. Pick a more specific one, e.g. support-${name} or ${name}-details.`);
+    process.exit(1);
+  }
+  if (TAKEN.includes(constName) || TAKEN_COMPONENTS.includes(words.map(cap).join(""))) {
     console.error(`"${name}" clashes with a name the generated code already uses. Pick a more specific one, e.g. ${name}-form or site-${name}.`);
     process.exit(1);
   }
@@ -233,6 +284,12 @@ function newSurface(name) {
 
   // With a ui-calling.json from `init`, wire it up too.
   const registered = registerSurface({ impl: `${vars.__const__}Impl`, component: vars.__Component__, surface: vars.__surface__ }, serverFile, screenFile);
+  // Files written before the project could run .ts (no tsconfig flag yet) keep their old imports, which Node can't load.
+  const stale = importStyle === "ts" && [config?.runtime, config?.screen].filter((f) => f && existsSync(f) && /from "\.\.?\/[^"]*?(?<!\.tsx?|\.css)"/.test(readFileSync(f, "utf8")));
+  const extra = [
+    importStyle === "js" && JS_IMPORTS_HINT,
+    stale?.length && `${stale.map(shown).join(" and ")} still import some files without their .ts/.tsx name, which Node can't load: rename those imports.`,
+  ].filter(Boolean);
 
   console.log(`
 Next:
@@ -242,7 +299,7 @@ Next:
       ? `\n  3. Already registered in ${shown(config.runtime)} and ${shown(config.screen)}.`
       : `\n  3. Register it: createUiCalling({ surfaces: [${vars.__const__}Impl, ...] }),\n     and render <${vars.__Component__} /> inside <SurfaceProvider> on your surface route.`
   }
-  4. Run your typechecker: it points at anything left to change.
+  4. Run your typechecker: it points at anything left to change.${extra.map((s, i) => `\n  ${5 + i}. ${s}`).join("")}
 
 Patterns and rules: npx ui-calling guide`);
 }
@@ -468,6 +525,10 @@ function init() {
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
+  if (importStyle === "ts" && !tsconfig) {
+    todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true and "allowImportingTsExtensions": true.`);
+  }
+  if (importStyle === "js") todo.push(JS_IMPORTS_HINT);
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }

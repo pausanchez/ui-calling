@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const tmp = join(root, ".tmp-cli-test");
@@ -239,15 +239,72 @@ try {
   assert.match(read("init-express", ".gitignore"), /^\.ui-calling\/$/m, "created when missing: Tailwind v4 scans what git doesn't ignore");
   // Express on "module": "nodenext": every relative import the CLI writes ends in .js (the final typecheck resolves them).
   const nn = project("init-express-nodenext", { type: "module", dependencies: { express: "5" } }, [], {
-    "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext", moduleResolution: "nodenext" } }),
+    // As `tsc --init` writes it: comments, and options left commented out (not set).
+    "tsconfig.json": '{\n  // Visit https://aka.ms/tsconfig\n  "compilerOptions": {\n    "module": "nodenext",\n    // "allowImportingTsExtensions": true,\n    /* "rewriteRelativeImportExtensions": true, */\n    "moduleResolution": "nodenext"\n  }\n}\n',
   });
-  run(nn, "init");
+  // Like `tsc --init`: .js, which Node itself can't load, so init says how to get .ts imports.
+  assert.match(run(nn, "init"), /"allowImportingTsExtensions": true/);
   run(nn, "new", "shift-picker");
   run(nn, "new", "intake", "--template", "steps");
   assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/store\.js";/);
   assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/shift-picker\.server\.js";/);
   assert.match(read("init-express-nodenext", "ui-calling/shift-picker.tsx"), /from "\.\/shift-picker\.surface\.js";/);
   assert.match(read("init-express-nodenext", "ui-calling/surface-screen.tsx"), /from "\.\/shift-picker\.js";/);
+  // Node ESM without a bundler: Node runs the server's .ts files itself (type stripping) and finds a module only by its
+  // real file name, so imports name their .ts/.tsx files. With the app's tsconfig, and with none at all.
+  const nodeEsm = [];
+  const nodeTs = { compilerOptions: { module: "nodenext", moduleResolution: "nodenext", allowImportingTsExtensions: true, noEmit: true } };
+  for (const [name, files, pkg = { type: "module" }] of [
+    ["node-esm", { "tsconfig.json": JSON.stringify(nodeTs) }],
+    ["node-esm-no-tsconfig", {}],
+    // The settings come from the file tsconfig.json extends.
+    ["node-esm-extends", { "tsconfig.json": JSON.stringify({ extends: "./tsconfig.base.json" }), "tsconfig.base.json": JSON.stringify(nodeTs) }],
+    // An array: later entries override earlier ones (here, a package's Node settings over a bundler base).
+    ["node-esm-extends-array", {
+      "tsconfig.json": JSON.stringify({ extends: ["./tsconfig.bundler.json", "@tsconfig/node-ts"] }),
+      "tsconfig.bundler.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler" } }),
+      "node_modules/@tsconfig/node-ts/tsconfig.json": JSON.stringify(nodeTs),
+    }],
+    // ESM by its .mjs files, with no "type": Node still runs .ts with import syntax.
+    ["node-mjs", { "server.mjs": "" }, { scripts: { dev: "node server.mjs" } }],
+  ]) {
+    const dir = project(name, { ...pkg, devDependencies: { vite: "7" } }, [...new Set(Object.keys(files).map((f) => dirname(f)))], files);
+    const out = run(dir, "init", "--framework", "other");
+    if (!files["tsconfig.json"]) assert.match(out, /allowImportingTsExtensions/, "says how to typecheck .ts imports");
+    run(dir, "new", "my-case");
+    run(dir, "new", "intake", "--template", "steps");
+    // `export const case` doesn't parse; `Card` would clash with the screen's own import.
+    assert.match(fails(dir, "new", "case"), /reserves/);
+    assert.match(fails(dir, "new", "card"), /clashes with a name/);
+    assert.match(read(name, "server/ui.ts"), /from "\.\/store\.ts";/);
+    assert.match(read(name, "server/ui.ts"), /from "\.\/my-case\.server\.ts";/);
+    assert.match(read(name, "server/intake.server.ts"), /from "\.\.\/ui-calling\/intake\.surface\.ts";/);
+    assert.match(read(name, "ui-calling/surface-screen.tsx"), /from "\.\/intake\.tsx";/);
+    assert.match(read(name, "ui-calling/intake.tsx"), /from "\.\/parts\/step-bar\.tsx";/);
+    // What Node does: every relative import is a file that exists under exactly that name.
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : /\.tsx?$/.test(e.name) ? [join(d, e.name)] : []));
+    for (const f of walk(dir)) {
+      for (const [, p] of readFileSync(f, "utf8").matchAll(/from "(\.\.?\/[^"]+)"/g)) {
+        if (!p.endsWith(".css")) assert.ok(existsSync(join(f, "..", p)) && /\.tsx?$/.test(p), `${f.slice(tmp.length + 1)} imports "${p}", which Node can't load`);
+      }
+    }
+    nodeEsm.push(name);
+  }
+  // tsconfig.json gains the flag after init wrote .js imports: new ones name .ts, and the old ones are pointed out.
+  writeFileSync(join(nn, "tsconfig.json"), JSON.stringify(nodeTs));
+  assert.match(run(nn, "new", "payslip"), /server\/ui\.ts and ui-calling\/surface-screen\.tsx still import/);
+  assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/payslip\.server\.ts";/);
+  nodeEsm.push("init-express-nodenext");
+  // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
+  // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
+  const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", allowImportingTsExtensions: true, noEmit: true } }),
+  });
+  run(viteTs, "init");
+  run(viteTs, "new", "order-tracker");
+  assert.match(read("init-vite-ts-ext", "server/ui.ts"), /from "\.\/order-tracker\.server";/);
+  assert.match(read("init-vite-ts-ext", "server/index.ts"), /from "\.\/ui";/);
+  console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
@@ -289,8 +346,11 @@ try {
   assert.match(printed, /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\/scripts\/test-guarantees\.ts/);
   console.log(`ok         ${recipes.length} recipes listed, printed, and their links resolve`);
 
-  writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts", "./**/*.tsx"] }));
+  writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts", "./**/*.tsx"], exclude: nodeEsm }));
   execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.json")], { cwd: root, stdio: "inherit" });
+  // .ts imports typecheck only with allowImportingTsExtensions, as in those projects.
+  writeFileSync(join(tmp, "tsconfig.node-esm.json"), JSON.stringify({ extends: "../tsconfig.json", compilerOptions: { allowImportingTsExtensions: true }, include: nodeEsm }));
+  execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.node-esm.json")], { cwd: root, stdio: "inherit" });
   console.log("ok         init and new produce code that typechecks in every layout");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
