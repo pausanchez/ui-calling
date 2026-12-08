@@ -545,13 +545,16 @@ Declare slots in the contract. The screen uploads into them; events carry only t
 defineSurface({
   // ...
   files: { photos: { accept: ["image/*"], maxBytes: 8 * 1024 * 1024, maxFiles: 5 } },
-  events: { photos_added: event(z.object({ photos: z.array(z.string()) }), { describe: (p) => `Attached ${p.photos.length} photos` }) },
+  events: {
+    photos_added: event(z.object({ photos: z.array(z.string()) }), { describe: (p) => `Attached ${p.photos.length} photos`, files: ["photos"] }),
+  },
 });
 ```
 
 - **On the screen:** the `photo-picker` part does all of this (`npx ui-calling add photo-picker`). By hand: `const ref = await upload("photos", file)` (the slot name is typed), `removeFile(id)`, and `fileUrl(id)` for an `<img>`. A rejected file throws `SurfaceActionError` with `code: "invalid_file"` and a `reason`: `file_too_large`, `file_type_not_allowed`, `file_type_mismatch` (its bytes aren't what its type says, e.g. a renamed non-image), `too_many_files`, `empty_file` or `unknown_slot`. The server checks each file's first bytes (JPEG, PNG, WebP, GIF, HEIC/HEIF, AVIF, PDF) and stores the type they show. `image/*` covers only those image types: list any other (e.g. `"image/tiff"`, `"image/bmp"`) by name, and it's taken as declared, unchecked. `upload` sends a retry key per file and retries a lost response with the same key, so a file is stored once. A key reused in the same slot of the same link always returns the first file, whatever bytes are sent with it: use a new key for a new file. Check size and type on the screen too, so the user doesn't wait for an upload that will be refused.
-- **In handlers:** `await ctx.files(p.photos)` returns the files this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs when the agent opens the screen again). Compare lengths to reject anything else. `ctx.files()` with no IDs lists this link's uploads.
-- **Uploading records no event.** The step that uses the files reports them, so the agent reads "Attached 2 photos", not one line per upload.
+- **The event's `files`** names the top-level payload fields holding file IDs (a `string` or a `string[]`; a typo or a field of another type doesn't compile). Before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs when the agent opens the screen again). Anything else gets `invalid_payload` with `reason: "unknown_file"`, which `SurfaceReason` includes for that event. The recorded event carries `files` (id, slot, name, type, size; never bytes), and `formatEventsForAgent` shows them on its line. Repeated IDs count once. A field also in `redact` is checked, but its files stay out of `UiEvent.files`.
+- **In handlers:** `await ctx.files(p.photos)` reads those files' names and types. `ctx.files()` with no IDs lists this link's uploads.
+- **A stored upload records no event.** The step that uses the files reports them, so the agent reads "Attached 2 photos", not one line per upload. A refused upload is recorded as an `error` event (`action: "upload:<slot>"`, the reason as its `code`) that doesn't wake the agent: it reads it on its next turn.
 - **Safety.** `image/*` never matches SVG, which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP. File names are cut to the base name.
 - **Storage.** `sqliteStore()` keeps files as blobs in the same database, which is fine for photos on one machine. For more, implement the store's four file methods (`putFile`, `getFile`, `listFiles`, `deleteFile`) on object storage.
 

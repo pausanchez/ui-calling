@@ -73,9 +73,8 @@ export const orderReturnImpl = implement(orderReturn, {
     },
     photos_added: async ({ photos }, ctx) => {
       const r = getReturn(ctx.input.order_id, ctx.subject);
-      // Only files uploaded through this link count; anything else in the payload is rejected.
+      // The runtime already refused IDs that aren't this user's (the event's `files`): this reads their names.
       const files = await ctx.files(photos);
-      if (files.length !== photos.length) throw new SurfaceError("unknown_photo", "A photo isn't from this screen", { refused: true });
       if (needsPhotos(r) && files.length === 0) throw new SurfaceError("photos_required", "Damaged or wrong items need at least one photo", { refused: true });
       return withUploads(saveDraft(r.orderId, ctx.subject, { photos: files.map((f) => ({ id: f.id, name: f.name })) }, "pickup"), ctx);
     },
