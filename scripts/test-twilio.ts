@@ -1215,6 +1215,25 @@ await check("interrupt: a cut into the tail of a reply reported whole too early 
   c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Te llamo luego.Te llamo", durationUntilInterruptMs: 2000 });
   assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["Te llamo —", r2]]);
   assert.equal(r1.heard, undefined);
+  // Cut into the next one that begins like it, with none of the first in the utterance (Twilio was idle between them),
+  // or after a whole copy of the first that ends as it begins: the next one's.
+  for (const [first, second, utterance, heard] of [
+    ["Hola. Te llamo luego. ", "Hola, ¿me oyes? ", "Hola", "Hola —"],
+    ["Sí, sí, claro que sí. ", "Sí, te lo confirmo. ", "Sí, sí, claro que sí.Sí", "Sí —"],
+  ] as const) {
+    const d = fakeCall();
+    const q1 = d.relay.reply();
+    q1.write(first);
+    q1.end();
+    const q2 = d.relay.reply();
+    q2.write(second);
+    q2.end();
+    d.next(first.split(/(?<=[,.]) /).filter(Boolean).length + 1); // on, then every segment of the first reported
+    d.stall();
+    d.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 2000 });
+    assert.deepEqual(d.interrupts.map((i) => [i.heard, i.reply]), [[heard, q2]], utterance);
+    assert.equal(q1.heard, undefined, utterance);
+  }
 });
 
 await check("interrupt: a reply that played out in an earlier turn doesn't hide the next turn's first sentence (UIC-51 review)", () => {

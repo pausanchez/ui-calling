@@ -1089,11 +1089,19 @@ function cutInto<M extends { text: string; reportAt?: number }>(
     const both = g + lettersOf(msgs[0]!.text).text;
     const endsWith = (s: string) => u.text.endsWith(s) && wordStart(u.text.length - s.length);
     if (g && endsWith(g) && !endsWith(both)) return nothingOf(msgs[0]!);
-    // The utterance ends inside it, not after an earlier whole copy of it: its report came before its audio ended
-    // ("Hola. Te llamo luego." reported, cut at "Hola.Te llamo lue"), and the next, with no report, hadn't started.
-    let from = 0;
-    while (from < u.text.length && !(g.startsWith(u.text.slice(from)) && wordStart(from))) from++;
-    if (g && from < u.text.length && !u.text.slice(0, from).endsWith(g)) {
+    // The utterance ends inside it, not after a whole copy of it: its report came before its audio ended ("Hola. Te
+    // llamo luego." reported, cut at "Hola.Te llamo lue"), and the next, with no report, hadn't started. Not when the
+    // next begins with that same end ("Hola" of "Hola, ¿me oyes?"): it may be all Twilio played since it was idle.
+    let from: number | undefined;
+    for (let i = 0; g && i < u.text.length; i++) {
+      if (!g.startsWith(u.text.slice(i)) || !wordStart(i)) continue;
+      if (u.text.slice(0, i).endsWith(g)) {
+        from = undefined;
+        break;
+      }
+      from ??= i;
+    }
+    if (from !== undefined && !lettersOf(msgs[0]!.text).text.startsWith(u.text.slice(from))) {
       return { msg: gone, heard: text.slice(u.at[from]), matched: true };
     }
   }
