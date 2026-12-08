@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -97,28 +97,46 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
+/** tsconfig.json with the files it `extends` (relative or from node_modules) after it: the first match of a key wins. */
+function tsconfigText(file, seen = new Set()) {
+  if (!existsSync(file) || seen.has(file)) return "";
+  seen.add(file);
+  // Without comments: a commented-out option isn't set.
+  const t = readFileSync(file, "utf8").replace(/^\s*\/\*[\s\S]*?\*\//gm, "").replace(/^\s*\/\/.*$/gm, "");
+  const base = t.match(/"extends"\s*:\s*"([^"]+)"/)?.[1];
+  if (!base) return t;
+  const from = base.startsWith(".") ? resolve(dirname(file), base) : join(root, "node_modules", base);
+  const parent = [from, `${from}.json`, join(from, "tsconfig.json")].find((f) => existsSync(f) && !statSync(f).isDirectory());
+  return parent ? `${t}\n${tsconfigText(parent, seen)}` : t;
+}
+const tsconfig = tsconfigText(join(root, "tsconfig.json"));
+const tsOption = (key) => tsconfig.match(new RegExp(`"${key}"\\s*:\\s*("[^"]*"|true|false)`, "i"))?.[1].replace(/"/g, "").toLowerCase();
+
 /**
  * How relative imports end, so the generated code compiles and runs where it lands:
+ * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one).
+ * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code tsc compiles.
  * - "ts": the file's own name (`./store.ts`). Node runs .ts files itself (type stripping) and only finds a file by its
- *   real name. Chosen when tsconfig.json allows it (`allowImportingTsExtensions`, `rewriteRelativeImportExtensions`),
- *   or when a Node ESM project (`"type": "module"`) has no tsconfig.json and no framework that writes one: every
- *   runner and bundler accepts `.ts`, and nothing else runs there without a build step.
- * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code compiled by tsc.
- * - "": no extension, for bundlers (Next.js, Vite, React Router).
- * create-vite's tsconfig.node.json only covers vite.config, so only tsconfig.json counts.
+ *   real name. Chosen when a Node-resolving tsconfig allows it (`allowImportingTsExtensions`,
+ *   `rewriteRelativeImportExtensions`), or when a Node ESM project (`"type": "module"`, or `.mjs` files) has no
+ *   tsconfig.json and no framework that writes one: every runner and bundler accepts `.ts`.
+ * create-vite's tsconfig.node.json only covers vite.config, so only tsconfig.json (and what it extends) counts.
  */
 const importStyle = (() => {
-  const file = join(root, "tsconfig.json");
-  if (!existsSync(file)) {
+  if (!tsconfig) {
     const pkg = existsSync(join(root, "package.json")) ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")) : {};
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-    return pkg.type === "module" && !deps.next && !deps["@react-router/dev"] ? "ts" : "";
+    if (deps.next || deps["@react-router/dev"]) return "";
+    const mjs = (d) => existsSync(d) && readdirSync(d).some((f) => f.endsWith(".mjs"));
+    const esm = pkg.type === "module" || /\.mjs\b/.test(JSON.stringify([pkg.main, pkg.scripts])) || mjs(root) || mjs(join(root, "src"));
+    return esm ? "ts" : "";
   }
-  const t = readFileSync(file, "utf8");
-  if (/"(allowImportingTsExtensions|rewriteRelativeImportExtensions)"\s*:\s*true/i.test(t)) return "ts";
-  if (/"moduleResolution"\s*:\s*"bundler"/i.test(t)) return "";
-  return /"(module|moduleResolution)"\s*:\s*"node(16|18|20|next)"/i.test(t) ? "js" : "";
+  if (!/^node(16|18|20|next)$/.test(tsOption("moduleResolution") ?? tsOption("module") ?? "")) return "";
+  return tsOption("allowImportingTsExtensions") === "true" || tsOption("rewriteRelativeImportExtensions") === "true" ? "ts" : "js";
 })();
+
+/** For "js": Node itself can't run these imports, so say how to get ones it can. */
+const JS_IMPORTS_HINT = `Imports end in .js, for code tsc compiles to JavaScript first. To run the .ts files with Node as they are (type stripping), set "allowImportingTsExtensions": true and "noEmit": true in tsconfig.json: new imports then name their .ts files.`;
 
 /**
  * `./x` as this project imports it (see importStyle). `file` is the absolute path without extension, to tell `.tsx`
@@ -262,6 +280,12 @@ function newSurface(name) {
 
   // With a ui-calling.json from `init`, wire it up too.
   const registered = registerSurface({ impl: `${vars.__const__}Impl`, component: vars.__Component__, surface: vars.__surface__ }, serverFile, screenFile);
+  // Files written before the project could run .ts (no tsconfig flag yet) keep their old imports, which Node can't load.
+  const stale = importStyle === "ts" && [config?.runtime, config?.screen].filter((f) => f && existsSync(f) && /from "\.\.?\/[^"]*?(?<!\.tsx?|\.css)"/.test(readFileSync(f, "utf8")));
+  const extra = [
+    importStyle === "js" && JS_IMPORTS_HINT,
+    stale?.length && `${stale.map(shown).join(" and ")} still import some files without their .ts/.tsx name, which Node can't load: rename those imports.`,
+  ].filter(Boolean);
 
   console.log(`
 Next:
@@ -271,7 +295,7 @@ Next:
       ? `\n  3. Already registered in ${shown(config.runtime)} and ${shown(config.screen)}.`
       : `\n  3. Register it: createUiCalling({ surfaces: [${vars.__const__}Impl, ...] }),\n     and render <${vars.__Component__} /> inside <SurfaceProvider> on your surface route.`
   }
-  4. Run your typechecker: it points at anything left to change.
+  4. Run your typechecker: it points at anything left to change.${extra.map((s, i) => `\n  ${5 + i}. ${s}`).join("")}
 
 Patterns and rules: npx ui-calling guide`);
 }
@@ -497,9 +521,10 @@ function init() {
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
-  if (importStyle === "ts" && !existsSync(join(root, "tsconfig.json"))) {
-    todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "noEmit": true and "allowImportingTsExtensions": true.`);
+  if (importStyle === "ts" && !tsconfig) {
+    todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true and "allowImportingTsExtensions": true.`);
   }
+  if (importStyle === "js") todo.push(JS_IMPORTS_HINT);
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
