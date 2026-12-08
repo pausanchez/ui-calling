@@ -510,6 +510,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     if (!l.msg) {
       // A turn's start: Twilio has nothing to play while it makes this sentence.
       start = !agentSpeaking && unplayed() === 0;
+      // An interrupt's utterance covers only what Twilio has played since it last had nothing.
+      if (start) playedOut = undefined;
       l.msg = { line: l, text: "", ends: [], sentAts: [], startAts: [], pos: 0, est: 0, sentAt: Date.now(), started: false };
       msgs.push(l.msg);
     }
@@ -691,7 +693,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     const k = msgs.findIndex((m) => advance(m, words, endsInMark) !== undefined);
     if (k < 0) return; // not ours: the welcome greeting
     // Older messages are over, whatever we missed of them.
-    for (const old of msgs.splice(0, k)) (old.pos = old.text.length), begin(old, at || old.sentAt), (playedOut = old.text);
+    for (const old of msgs.splice(0, k)) {
+      old.pos = old.text.length;
+      begin(old, at || old.sentAt);
+      playedOut = old.text;
+    }
     let rest = words;
     while (rest.length && msgs.length) {
       const m = msgs[0]!;
@@ -815,8 +821,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
             } else {
               // Twilio played all it had.
               for (const m of msgs) if (m.started) m.pos = m.text.length;
-              for (const m of msgs) if (m.started && !lines.includes(m.line)) playedOut = m.text;
-              msgs = msgs.filter((m) => !m.started || lines.includes(m.line));
+              const left: Msg[] = [];
+              for (const m of msgs) {
+                if (!m.started || lines.includes(m.line)) left.push(m);
+                else playedOut = m.text;
+              }
+              msgs = left;
               quiet();
             }
           } else if (msg.name === "tokensPlayed") {
@@ -1008,7 +1018,9 @@ function cutInto<M extends { text: string; reportAt?: number }>(
   };
   // The utterance ends with the message that left the list, and not with it then all of the next: the cut came before
   // the next, though it may repeat that end ("Hola. Te llamo luego." then "Te llamo luego.", "Vale." twice). A
-  // message a report reached had started: it is matched below.
+  // message a report reached had started: it is matched below. Text alone can't tell this from the next's first
+  // sentence played with its report late ("Vale." then "Vale. Te digo algo.", cut at "Vale.Vale."): as for
+  // messages still listed, the one with no report is taken as not heard.
   if (gone && unreported(msgs[0])) {
     const g = lettersOf(gone).text;
     const both = g + lettersOf(msgs[0]!.text).text;

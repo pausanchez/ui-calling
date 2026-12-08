@@ -1182,6 +1182,30 @@ await check("interrupt: after a reply reported whole, the next one that really s
   }
 });
 
+await check("interrupt: a reply that played out in an earlier turn doesn't hide the next turn's first sentence (UIC-51 review)", () => {
+  // Reported whole; played out with no report (agentSpeaking off); or several prompts back.
+  for (const [first, second, how] of [
+    ["Vale.", "Vale. Te digo una cosa.", "reported"],
+    ["De acuerdo.", "De acuerdo. Lo miro ahora.", "agentSpeaking off"],
+    ["Perfecto.", "Perfecto. Sigo.", "three prompts"],
+  ] as const) {
+    const c = fakeCall();
+    const r1 = c.relay.reply();
+    r1.write(first + " ");
+    r1.end();
+    if (how === "agentSpeaking off") c.stall();
+    c.next(2); // on, then the sentence plays; agentSpeaking off
+    for (let i = 0; i < (how === "three prompts" ? 3 : 1); i++) c.twilio({ type: "prompt", voicePrompt: "Ajá.", last: true });
+    const r2 = c.relay.reply();
+    r2.write(second + " ");
+    r2.end();
+    c.stall();
+    c.next(); // on: its first sentence plays, the report is late
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: first, durationUntilInterruptMs: 1500 });
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [[`${first} —`, r2]], how);
+  }
+});
+
 await check("interrupt: \"heard to its end\" starts at a word (\"Vale.\" isn't the end of \"equivale\")", () => {
   const c = fakeCall();
   const r1 = c.relay.reply();
