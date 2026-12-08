@@ -15,7 +15,7 @@ defineSurface({
   events: {
     photos_added: event(z.object({ photos: z.array(z.string()).max(5) }), {
       describe: (p) => `Step 3 of 5: attached ${p.photos.length} photo${p.photos.length === 1 ? "" : "s"}`,
-      files: ["photos"], // a field holding one ID (string) or several (string[]); a typo doesn't compile
+      files: ["photos"], // a top-level string or string[] field; a typo, or a field of another type, doesn't compile
       reasons: ["photos_required"],
     }),
   },
@@ -24,7 +24,7 @@ defineSurface({
 
 The store must keep files: `sqliteStore()` and the in-memory store do. `createUiCalling` refuses to start otherwise, and when an event lists `files` on a surface without file slots.
 
-With `files`, before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `invalid_payload` with `reason: "unknown_file"`, and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event, so the screen's messages must cover it. The recorded event carries `files` (id, slot, name, type, size; never the bytes) and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`.
+With `files`, before the handler runs, every ID must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs). Anything else (made up, deleted, another user's) gets `invalid_payload` with `reason: "unknown_file"`, and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event, so the screen's messages must cover it. The recorded event carries `files` (id, slot, name, type, size; never the bytes) and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`, even with `includePayload: false`. A repeated ID counts once, for the handler too. A field that is also in `redact` (an ID document) is checked the same way, but its files are left out of `UiEvent.files`, like its value.
 
 ## Server
 
@@ -82,7 +82,7 @@ By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `
 ## Watch out
 
 - **A stored upload records no event.** The step that uses the files reports them, so the agent reads "attached 2 photos", not one line per upload.
-- **A refused upload is recorded, quietly.** When `ui.upload` refuses a file (`file_too_large`, `file_type_not_allowed`, `too_many_files`…), the agent gets an `error` event (`action: "upload:photos"`, the reason as its `code`) on its next turn. It doesn't wake the agent, in a chat or on a call: the screen explains it to the user, who is still there.
+- **A refused upload is recorded, quietly.** When `ui.upload` refuses a file (`file_too_large`, `file_type_not_allowed`, `too_many_files`…), the agent gets an `error` event (`action: "upload:photos"`, the reason as its `code`) on its next turn. It doesn't wake the agent, in a chat or on a call: the screen explains it to the user, who is still there. A woken turn lists it without demanding a reply. The same rejection again before the user's next step is recorded once, and none past `maxEventsPerSession`.
 - **`image/*` never matches SVG,** which can carry scripts. Files are served only to links of the user who uploaded them, for the same surface, with `nosniff` and a sandboxing CSP.
 - **Next.js serves GET, POST and DELETE** on the API route; `init` writes all three. Without DELETE, removing a photo fails.
 - **Big files:** `sqliteStore()` keeps files as blobs in the same database, fine for photos on one machine. For more, implement `putFile`, `getFile`, `listFiles` and `deleteFile` on object storage.

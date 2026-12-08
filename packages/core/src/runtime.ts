@@ -578,38 +578,70 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   /**
-   * The files an event's `files` fields point at, in payload order (each ID once). An ID this link may not use
-   * (unknown, deleted, or another user's) refuses the event: `invalid_payload` with `reason: "unknown_file"`.
+   * An event's payload with every `files` field checked to hold file IDs (a string, or an array of them; absent is
+   * fine), each array without repeats, so the handler, `describe` and the agent all count the same files. A field
+   * holding anything else is the contract's mistake, but the screen still gets a reason it has a message for.
    */
-  async function eventFiles(session: UiSession, fields: readonly string[], payload: unknown) {
-    const ids: string[] = [];
+  function withFileIds(session: UiSession, fields: readonly string[], payload: unknown) {
+    const out = { ...(payload as Record<string, unknown>) };
     for (const field of fields) {
-      const value = (payload as Record<string, unknown> | null)?.[field];
+      const value = out[field];
       if (value === undefined || value === null) continue;
       const list = Array.isArray(value) ? value : [value];
-      if (!list.every((id): id is string => typeof id === "string")) {
-        throw atSession(new UiCallingError("invalid_payload", `${field} must hold file IDs`), session);
+      if (!list.every((id) => typeof id === "string")) {
+        throw atSession(new UiCallingError("invalid_payload", `${field} must hold file IDs`, 400, false, "unknown_file"), session);
       }
-      for (const id of list) if (!ids.includes(id)) ids.push(id);
+      if (Array.isArray(value)) out[field] = [...new Set(value)];
     }
-    const found = await Promise.all(ids.map((id) => usableFile(session, id)));
-    if (found.some((f) => !f)) {
+    return out;
+  }
+
+  /**
+   * The files an event's `files` fields point at, in payload order (each ID once), leaving out `redact`ed fields: like
+   * their values, those files never reach storage or the agent. Every ID is checked, redacted or not: one this link may
+   * not use (unknown, deleted, or another user's) refuses the event, `invalid_payload` with `reason: "unknown_file"`.
+   */
+  async function eventFiles(session: UiSession, fields: readonly string[], payload: Record<string, unknown>, redact: readonly string[] = []) {
+    const ids = (only: (field: string) => boolean) => [
+      ...new Set(fields.filter(only).flatMap((f) => (payload[f] === undefined || payload[f] === null ? [] : ([] as string[]).concat(payload[f] as string)))),
+    ];
+    const found = await Promise.all(ids(() => true).map(async (id) => [id, await usableFile(session, id)] as const));
+    if (found.some(([, f]) => !f)) {
       throw atSession(new UiCallingError("invalid_payload", "A file isn't one this user uploaded to this screen", 400, false, "unknown_file"), session);
     }
-    return found.map((f) => fileRef(f!.file));
+    const byId = new Map(found.map(([id, f]) => [id, fileRef(f!.file)]));
+    return ids((f) => !redact.includes(f)).map((id) => byId.get(id)!);
   }
 
   /**
    * An upload `ui.upload` refused (too large, wrong type, slot full) becomes an error event the agent reads on its
    * next turn. Refused, so it never wakes the agent: the screen explains it to the user, who is still there.
+   * The browser picks the slot, name and type: only values the runtime checked go into its own words, the name quoted.
+   * Bounded: the same rejection (slot and reason) again before the user's next step isn't recorded twice, and none is
+   * recorded once the link has `maxEventsPerSession` events, so a looping screen can't crowd out the real ones.
    */
   async function recordUploadRejection(token: string, slotName: string, input: { name: string; type: string; bytes: Uint8Array }, err: unknown) {
     if (!(err instanceof UiCallingError) || err.code !== "invalid_file") return;
     try {
       const session = await sessionFor(token);
-      const info: ErrorInfo = { code: err.reason ?? "invalid_file", message: err.message, retryable: err.retryable, refused: true };
-      const attempted = `upload ${JSON.stringify(cleanFileName(input.name))} (${input.type || "no type"}, ${formatBytes(input.bytes.byteLength)}) into "${slotName}"`;
-      await recordError(session, info, "action", `upload:${slotName}`, attempted);
+      const declared = impls.get(session.surface)!.surface.files ?? {};
+      const known = Object.hasOwn(declared, slotName);
+      const action = known ? `upload:${slotName}` : "upload";
+      const code = err.reason ?? "invalid_file";
+      const events = await store.listEvents({ sessionId: session.id });
+      if (events.length >= (opts.maxEventsPerSession ?? 500)) return;
+      const sinceStep = events.slice(events.findLastIndex((e) => e.kind === "domain") + 1);
+      if (sinceStep.some((e) => e.kind === "error" && (e.payload as { action?: string }).action === action && (e.payload as { code?: string }).code === code)) return;
+      const type = MIME.test(input.type) && input.type.length <= 100 ? input.type.toLowerCase() : input.type ? "a type that isn't valid" : "no type";
+      const info: ErrorInfo = {
+        code,
+        // An unknown slot's message repeats the name the browser sent: say it in the runtime's own words instead.
+        message: known ? err.message : "This screen has no such file slot",
+        retryable: err.retryable,
+        refused: true,
+      };
+      const attempted = `upload ${JSON.stringify(cleanFileName(input.name))} (${type}, ${formatBytes(input.bytes.byteLength)}) into ${known ? `"${slotName}"` : "a slot this screen doesn't have"}`;
+      await recordError(session, info, "action", action, attempted);
     } catch (recordErr) {
       // The user still gets the rejection: a store failure here must not turn it into a 500.
       console.error("[ui-calling] recording an upload rejection failed", recordErr);
@@ -937,13 +969,12 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
     const parsed = def.payload.safeParse(rawPayload);
     if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
-    // Every file ID the event points at must be this user's, before anything runs: handlers don't check it themselves.
-    const files = def.files?.length ? await eventFiles(session, def.files, parsed.data) : undefined;
+    const payload = def.files?.length ? withFileIds(session, def.files, parsed.data) : parsed.data;
 
     // Redacted fields go to the handler only: never to storage, describe() or the agent.
     const visible = def.redact?.length
-      ? { ...(parsed.data as object), ...Object.fromEntries(def.redact.map((k: string) => [k, "[redacted]"])) }
-      : parsed.data;
+      ? { ...(payload as object), ...Object.fromEntries(def.redact.map((k: string) => [k, "[redacted]"])) }
+      : payload;
     // Claim the key before running anything: a retry that arrives while the first try is still running, or after
     // it finished, must not run the handler again.
     const keyed = key !== undefined && store.claimEventKey ? key : undefined;
@@ -958,13 +989,24 @@ export function createUiCalling(opts: UiCallingOptions) {
         return { event, data: shown(session, data, live), live: liveForScreen(live), repeat: true as const };
       }
     }
+    // Every file ID the event points at must be this user's, before the handler runs: handlers don't check it
+    // themselves. After the key, so a retry of an action that already ran gets its result even if a file is gone since.
+    let files: UiFileRef[] | undefined;
+    if (def.files?.length) {
+      try {
+        files = await eventFiles(session, def.files, payload as Record<string, unknown>, def.redact);
+      } catch (err) {
+        if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+        throw err;
+      }
+    }
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
     let data: unknown;
     const started = Date.now();
     const finished = (outcome: TraceStep["outcome"]) =>
       handler && trace(session, { step: "handler.finished", type, ...(key ? { key } : {}), ms: Date.now() - started, outcome });
     try {
-      data = handler ? await handler(parsed.data, ctxOf(session, key)) : undefined;
+      data = handler ? await handler(payload, ctxOf(session, key)) : undefined;
     } catch (err) {
       finished("failed");
       // A code the contract doesn't list: the screen has no message for it.
@@ -1560,7 +1602,10 @@ function asData(text: string) {
  * alone still left some models silent.
  */
 function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
-  const mustReply = events.some((e) => e.type === "error" || e.type === "abandoned");
+  // A refused upload was explained on the screen, where the user usually just picks another file: it's listed for the
+  // agent, but doesn't demand a reply about a problem they may already have fixed.
+  const quietUpload = (e: UiEvent) => e.type === "error" && !e.wake && (e.payload as { action?: string }).action?.startsWith("upload") === true;
+  const mustReply = events.some((e) => (e.type === "error" && !quietUpload(e)) || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
   // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again ("opened, left" isn't
@@ -1702,6 +1747,9 @@ export function pickLocalized<T>(map: Record<string, T> | undefined, locale: str
 function fileRef({ id, slot, name, type, size }: UiFile): UiFileRef {
   return { id, slot, name, type, size };
 }
+
+/** A MIME type's shape, e.g. "image/jpeg". */
+const MIME = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i;
 
 /** "312 KB", "4.2 MB": a size as the agent reads it. */
 function formatBytes(n: number) {

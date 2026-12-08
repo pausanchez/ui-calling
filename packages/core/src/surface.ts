@@ -16,11 +16,13 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string,
    */
   redact?: (keyof z.infer<P> & string)[];
   /**
-   * Payload fields holding file IDs the screen uploaded (a `string`, or a `string[]` for several), e.g. `["photo"]`.
+   * Payload fields holding file IDs the screen uploaded (a top-level `string`, or `string[]` for several), e.g. `["photo"]`.
    * Before the handler runs, every ID must be a file this user may use (uploaded through this link, or through an
    * earlier link of theirs to the same surface): otherwise the screen gets `invalid_payload` with
-   * `reason: "unknown_file"`, which `SurfaceReason` then includes. The recorded event lists the files (`UiEvent.files`:
-   * name, type and size, never the bytes) and the agent reads them. Needs `files` slots on the surface.
+   * `reason: "unknown_file"`, which `SurfaceReason` then includes. Repeated IDs in an array are dropped. The recorded
+   * event lists the files (`UiEvent.files`: name, type and size, never the bytes) and the agent reads them, even with
+   * `includePayload: false`; a field also in `redact` is checked but its files are left out, like its value.
+   * Needs `files` slots on the surface.
    */
   files?: readonly F[];
   /**
@@ -38,11 +40,17 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string,
 
 export function event<P extends z.ZodType, const R extends string = never, const F extends string = never>(
   payload: P,
-  // `files` names payload fields, checked here like `redact`, so a typo doesn't compile.
-  opts: Omit<EventDef<P, R, F>, "payload"> & { files?: readonly (keyof z.infer<P> & string)[] },
+  // `files` names payload fields holding file IDs, checked here like `redact`: a typo, or a field that isn't a
+  // string or string[], doesn't compile.
+  opts: Omit<EventDef<P, R, F>, "payload"> & { files?: readonly FileIdField<z.infer<P>>[] },
 ): EventDef<P, R, F> {
   return { payload, ...opts };
 }
+
+/** The top-level fields of a payload that can hold file IDs: a `string` or `string[]`, optional or nullable. */
+export type FileIdField<T> = {
+  [K in keyof T & string]-?: NonNullable<T[K]> extends string | readonly string[] ? K : never;
+}[keyof T & string];
 
 /**
  * Files the screen may upload into one slot. Uploads go to the store, never through events: events carry
