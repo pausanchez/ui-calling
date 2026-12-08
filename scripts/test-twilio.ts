@@ -1183,6 +1183,40 @@ await check("interrupt: after a reply reported whole, the next one that really s
   }
 });
 
+await check("interrupt: a cut into the tail of a reply reported whole too early goes to that reply, not the next (UIC-52)", () => {
+  for (const [second, utterance, heard] of [
+    ["Te llamo luego. ", "Hola.Te llamo lue", "Hola. Te llamo lue —"],
+    ["Adiós. ", "Hola.Te ll", "Hola. Te ll —"],
+  ] as const) {
+    const c = fakeCall();
+    const r1 = c.relay.reply();
+    r1.write("Hola. Te llamo luego. ");
+    r1.end();
+    const r2 = c.relay.reply();
+    r2.write(second);
+    r2.end();
+    c.next(3); // on, "Hola." and " Te llamo luego." reported, though its audio hasn't ended: the first reply leaves the list
+    c.stall();
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: utterance, durationUntilInterruptMs: 2000 });
+    assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [[heard, r1], ["", r2]], utterance);
+    assert.equal(r1.heard, heard, utterance);
+    assert.equal(r2.heard, "", utterance);
+  }
+  // Heard whole, then cut into the start of the next one that begins like it: the next one's.
+  const c = fakeCall();
+  const r1 = c.relay.reply();
+  r1.write("Te llamo luego. ");
+  r1.end();
+  const r2 = c.relay.reply();
+  r2.write("Te llamo mañana. ");
+  r2.end();
+  c.next(2);
+  c.stall();
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Te llamo luego.Te llamo", durationUntilInterruptMs: 2000 });
+  assert.deepEqual(c.interrupts.map((i) => [i.heard, i.reply]), [["Te llamo —", r2]]);
+  assert.equal(r1.heard, undefined);
+});
+
 await check("interrupt: a reply that played out in an earlier turn doesn't hide the next turn's first sentence (UIC-51 review)", () => {
   // Reported whole; played out with no report (agentSpeaking off); or several prompts back.
   for (const [first, second, how] of [
