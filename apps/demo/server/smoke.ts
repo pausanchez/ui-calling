@@ -17,7 +17,7 @@ globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
   return Response.json(next.body, { status: next.status });
 }) as typeof fetch;
 const { app, CONVERSATION } = await import("./app");
-const { settled, handleUiEvent } = await import("./agent");
+const { settled, handleUiEvent, getConversation } = await import("./agent");
 const { ui } = await import("./ui");
 const { DEMO_CODE, DEMO_PIN } = await import("./identity");
 const { createHmac } = await import("node:crypto");
@@ -490,6 +490,12 @@ await check("jobs: a stalled application gets a nudge naming the step, and after
   handleUiEvent({ ...abandon("ab-3"), type: "application_sent", kind: "domain" });
   await settled(CONVERSATION);
   assert.equal((await chat()).silentWakes, before + 1);
+  // Opening the fresh link wakes the agent, which can't write: the open waits for the user's next message.
+  await event(token(late.cta!.url), "opened");
+  assert.equal((await chat()).silentWakes, before + 2);
+  const waiting = getConversation(CONVERSATION).pending;
+  assert.ok(waiting.some((e) => e.type === "opened" && e.wake), "the open that woke the turn isn't dropped");
+  assert.ok(!waiting.some((e) => e.id === "ab-2"), "an abandon a template answered doesn't wait");
   await call("POST", "/api/demo/failures", { serviceWindowClosed: false });
 });
 

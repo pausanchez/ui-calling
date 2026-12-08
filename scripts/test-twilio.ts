@@ -1437,6 +1437,16 @@ await check("speakScreenEvents: createUiCalling's wakeOnOpen wakes the call too,
   stop();
 });
 
+await check("speakScreenEvents: both wakeOnOpen options on still run one turn per open", async () => {
+  const { ui, token, turns, start } = await openCall("CA3c", undefined, true, true);
+  const stop = start();
+  await ui.emit(token, "opened");
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened"]);
+  stop();
+});
+
 await check("speakScreenEvents wakeOnOpen: an open and a tap in one batch are one turn, which preempts as a tap does", async () => {
   const { ui, token, c, turns, start, hold } = await openCall("CA4", "Ya veo la factura.");
   const stop = start();

@@ -146,6 +146,16 @@ await check("core: wakeOnOpen wakes on a link's first opened only, in any channe
   // A batch with an action isn't "just opened": the usual guidance applies.
   const batch = formatEventsForAgent([woke[0]!, closed.event!], { woken: true });
   assert.doesNotMatch(batch, /just opened/);
+  // Closed before the turn ran (`complete()` with no action): it isn't open any more.
+  const at = (e: UiEvent, type: string, extra: Partial<UiEvent> = {}): UiEvent => ({ ...e, id: `${e.id}-${type}`, type, kind: "lifecycle", wake: false, ...extra });
+  assert.doesNotMatch(formatEventsForAgent([woke[0]!, at(woke[0]!, "completed")], { woken: true }), /just opened/);
+  // Another link's `left` or quiet step in the same batch doesn't hide that this one was just opened.
+  const other = { sessionId: "older-link" };
+  assert.match(formatEventsForAgent([at(woke[0]!, "left", other), woke[0]!], { woken: true }), /just opened/);
+  assert.match(formatEventsForAgent([at(woke[0]!, "note", { ...other, kind: "domain" }), woke[0]!], { woken: true }), /just opened/);
+  assert.doesNotMatch(formatEventsForAgent([woke[0]!, at(woke[0]!, "left")], { woken: true }), /just opened/, "this link's own `left` still does");
+  // The tool says the same as the prompt: an open is a reason to stay silent.
+  assert.match(chat.tools({ woken: true }).find((t) => t.name === STAY_SILENT)!.description, /just opened a screen/);
 });
 
 await check("anthropic: tool definitions, manual tool_result, runnable tools", async () => {

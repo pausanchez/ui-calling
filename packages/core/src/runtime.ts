@@ -1473,7 +1473,8 @@ const STAY_SILENT_SPEC: ToolSpec = {
   description:
     // "The screen already shows the outcome" read as true for failures too: many models went silent after an error.
     "Ends this turn without sending the user anything. Only for turns a screen started (the user hasn't written). " +
-    "Use it only when the screen showed them a successful outcome and a message would just repeat it. " +
+    "Use it only when the screen showed them a successful outcome and a message would just repeat it, " +
+    "or when the events only say they just opened a screen (you now know they have it). " +
     "Never use it when an action failed, when the user reported a problem, or when they stopped before finishing: they need a reply then. " +
     "Don't write a reply as well.",
   input_schema: {
@@ -1502,13 +1503,17 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   const mustReply = events.some((e) => e.type === "error" || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
-  // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again: "opened, left"
-  // isn't "you have it open".
-  const visits = events.filter((e) => e.type === "opened" || e.type === "returned" || e.type === "left");
+  // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again ("opened, left" isn't
+  // "you have it open") or it closed (`completed`). Judged per link: a quiet step or a `left` from another link in
+  // the same batch doesn't change that this one was just opened; anything else that wakes the agent does.
+  const untouched = (opened: UiEvent) => {
+    const own = events.filter((e) => e.sessionId === opened.sessionId);
+    const visits = own.filter((e) => e.type === "opened" || e.type === "returned" || e.type === "left");
+    return visits.at(-1)?.type !== "left" && !own.some((e) => e.kind === "domain" || e.type === "completed");
+  };
   const justOpened =
-    events.some((e) => e.type === "opened") &&
-    visits.at(-1)?.type !== "left" &&
-    !events.some((e) => (e.wake && e.type !== "opened") || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
+    events.some((e) => e.type === "opened" && untouched(e)) &&
+    !events.some((e) => (e.wake && e.type !== "opened") || e.type === "error" || e.type === "abandoned");
   if (channel === "voice") {
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.
