@@ -1493,8 +1493,11 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   const mustReply = events.some((e) => e.type === "error" || e.type === "abandoned");
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   if (channel === "voice") {
-    // Woken by the link opening (`speakScreenEvents`' `wakeOnOpen`): nothing else in the batch would have woken it.
-    const justOpened = events.some((e) => e.type === "opened") && !events.some((e) => e.wake || e.type === "error" || e.type === "abandoned");
+    // Woken by the link opening (`speakScreenEvents`' `wakeOnOpen`), and they haven't done anything on it yet: no step
+    // taken while the turn waited, nor a submit recorded quietly past `maxWakesPerMinute`.
+    const justOpened =
+      events.some((e) => e.type === "opened") &&
+      !events.some((e) => e.wake || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.
     return (

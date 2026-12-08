@@ -931,8 +931,9 @@ export type SpeakScreenEventsOptions = {
   preempt?: boolean;
   /**
    * Default `false`. `true`: the caller opening a link (its first `opened`) runs a turn too, so the agent knows they
-   * have the screen while they wait in silence, and can say one short line or call `stay_silent`. Coming back to it
-   * (`returned`) or leaving never wakes it. A link opens once, so this adds at most one turn per link.
+   * have the screen while they wait in silence, and can say one short line or call `stay_silent`. That line never
+   * preempts: it waits for the end of the agent's reply. Coming back to it (`returned`) or leaving never wakes it. A
+   * link opens once, so this adds at most one turn per link.
    */
   wakeOnOpen?: boolean;
   /** For the times in `prompt`. Default `ui.timeZone`. */
@@ -944,8 +945,8 @@ export type SpeakScreenEventsOptions = {
 
 /**
  * Turn screen events into speech on the call: a tap that wakes the agent (`wake: true`, an error, an abandon, and
- * with `wakeOnOpen` the caller opening the link) runs `turn`, and what it returns is said as soon as the caller is quiet. Returns a function that stops listening; call
- * it when the WebSocket closes.
+ * with `wakeOnOpen` the caller opening the link) runs `turn`, and what it returns is said as soon as the caller is
+ * quiet. Returns a function that stops listening; call it when the WebSocket closes.
  *
  * ```ts
  * const stop = speakScreenEvents(ui, relay, {
@@ -993,7 +994,10 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     const readyAt = Date.now();
     let heard!: (at: number | undefined) => void;
     const playing = new Promise<number | undefined>((r) => (heard = r));
-    const sent = await relay.say(ran.text, { preempt: opts.preempt ?? true, onPlay: (at) => heard(at) });
+    // The caller often opens the link while the agent is still explaining: "I see you have it open" waits for the end
+    // of that reply instead of cutting it off. Anything else that woke it in the batch preempts as usual.
+    const openOnly = !ran.events.some((e) => e.wake);
+    const sent = await relay.say(ran.text, { preempt: !openOnly && (opts.preempt ?? true), onPlay: (at) => heard(at) });
     if (!sent) return;
     const sentAt = Date.now();
     // The relay always calls onPlay: when the audio starts, or after its audioTimeoutMs without knowing.
