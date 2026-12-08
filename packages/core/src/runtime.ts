@@ -1495,8 +1495,11 @@ function wokenGuidance(events: UiEvent[], channel: "chat" | "voice") {
   if (channel === "voice") {
     // Woken by the link opening (`speakScreenEvents`' `wakeOnOpen`), and they haven't done anything on it yet: no step
     // taken while the turn waited, nor a submit recorded quietly past `maxWakesPerMinute`.
+    // Nor when they left it again: "opened, left" isn't "you have it open".
+    const visits = events.filter((e) => e.type === "opened" || e.type === "returned" || e.type === "left");
     const justOpened =
       events.some((e) => e.type === "opened") &&
+      visits.at(-1)?.type !== "left" &&
       !events.some((e) => e.wake || e.kind === "domain" || e.type === "error" || e.type === "abandoned");
     // On a call the caller waits in silence while they use the screen: hearing the agent notice what they did is the
     // point, so a success gets a short spoken acknowledgement too, unlike in a chat where the screen already said it.

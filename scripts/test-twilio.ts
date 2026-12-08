@@ -1195,6 +1195,11 @@ await check("formatEventsForAgent voice: spoken sentences, nothing to read; chat
   assert.match(formatEventsForAgent([opened], { woken: true, channel: "voice" }), /just opened the screen/);
   assert.doesNotMatch(formatEventsForAgent([opened, quiet], { woken: true, channel: "voice" }), /just opened the screen/);
   assert.doesNotMatch(formatEventsForAgent([opened, e], { woken: true, channel: "voice" }), /just opened the screen/);
+  // Opened and left again: not "you have it open"; back on it: it is.
+  const left: UiEvent = { ...opened, id: "e3", type: "left", description: "User left the screen" };
+  const returned: UiEvent = { ...opened, id: "e4", type: "returned", description: "User came back to the screen" };
+  assert.doesNotMatch(formatEventsForAgent([opened, left], { woken: true, channel: "voice" }), /just opened the screen/);
+  assert.match(formatEventsForAgent([opened, left, returned], { woken: true, channel: "voice" }), /just opened the screen/);
 });
 
 await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken, the latency reaches onTrace", async () => {
@@ -1347,7 +1352,7 @@ await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one 
 });
 
 /** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
-async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.") {
+async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true) {
   const form = defineSurface({
     name: "case_form",
     description: "Lets the caller attach the invoice of their billing problem.",
@@ -1370,7 +1375,7 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   const c = fakeCall();
   const turns: ScreenEventsTurn[] = [];
   const start = () =>
-    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen: true, turn: (t) => (turns.push(t), answer) });
+    speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen, turn: (t) => (turns.push(t), answer) });
   /** Holds the conversation's turn, as the caller's own turn would, until the returned function is called. */
   const hold = () => {
     let release!: () => void;
@@ -1469,4 +1474,166 @@ await check("speakScreenEvents wakeOnOpen: stop() while the open's turn waits fo
   await tick(20);
   assert.equal(turns.length, 0);
   assert.deepEqual(c.tokens(), []);
+});
+
+await check("speakScreenEvents unseen(): an open before the caller speaks is in their turn, and not again in the next wake", async () => {
+  const { ui, token, turns, start } = await openCall("CA8", "Ya veo la factura.", false);
+  const screen = start();
+  assert.equal(await screen.unseen(), "", "nothing yet");
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await tick(20);
+  assert.equal(turns.length, 0, "an open doesn't wake it without wakeOnOpen");
+  const pending = await screen.unseen();
+  assert.match(pending, /<ui_events/);
+  assert.match(pending, /User opened the screen/);
+  assert.match(pending, /\] left:/, "the caller's turn hears they left it too");
+  assert.doesNotMatch(pending, /phone call|stay_silent/, "not a woken turn");
+  assert.equal(await screen.unseen(), "", "read once");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["invoice_attached"], "the wake doesn't read the open again");
+  screen.stop();
+});
+
+await check("speakScreenEvents unseen(): what a wake read isn't returned, and what the caller's turn read doesn't wake", async () => {
+  const { ui, token, turns, start, hold } = await openCall("CA9", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "invoice_attached"]);
+  assert.equal(await screen.unseen(), "", "the wake read them");
+
+  // The caller's turn holds the conversation, the tap's wake waits for it, and unseen() inside it reads the tap.
+  const release = hold();
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "invoice_attached", {});
+  await tick(5);
+  const pending = await screen.unseen();
+  assert.match(pending, /Typed a note/);
+  assert.match(pending, /Attached the invoice/);
+  assert.doesNotMatch(pending, /User opened the screen/, "the wake read it");
+  release();
+  await tick(20);
+  assert.equal(turns.length, 1, "the waiting wake finds nothing new: the caller's turn already told the agent");
+  screen.stop();
+});
+
+await check("speakScreenEvents unseen(): leaves out events from before the call; stop() works as before", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA10", "Ya veo la factura.", false);
+  await ui.emit(token, "opened");
+  await tick(5);
+  const screen = start();
+  assert.equal(typeof screen, "function", "still callable as the stop function");
+  assert.equal(await screen.unseen(), "", "the open was before the call");
+  await ui.emit(token, "note_typed", {});
+  screen(); // the old way
+  assert.equal(await screen.unseen(), "", "nothing once stopped");
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 0);
+  assert.deepEqual(c.tokens(), []);
+  screen.stop(); // twice is fine
+});
+
+await check("speakScreenEvents unseen(): a wake whose tap the caller's turn read leaves the events after it unread", async () => {
+  const { ui, token, turns, start, hold } = await openCall("CA11", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await tick(5);
+  const release = hold(); // the caller's turn
+  await ui.emit(token, "invoice_attached", {}); // its wake waits for the caller's turn
+  await tick(5);
+  assert.match(await screen.unseen(), /Attached the invoice/, "the caller's turn reads the tap");
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "left");
+  release();
+  await tick(20);
+  assert.equal(turns.length, 0, "the queued wake finds nothing that wakes");
+  const pending = await screen.unseen();
+  assert.match(pending, /Typed a note/, "and doesn't skip past what it found");
+  assert.match(pending, /\] left:/);
+  assert.equal(await screen.unseen(), "");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn reads leaving and coming back too, so unseen() has nothing left over", async () => {
+  const { ui, token, turns, start } = await openCall("CA12", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await ui.emit(token, "opened"); // recorded as returned
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "left", "returned", "invoice_attached"]);
+  assert.equal(await screen.unseen(), "", "nothing skipped, nothing read twice");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn that throws leaves its events unread", async () => {
+  const { ui, token, c } = await openCall("CA13", "", false);
+  const errors: unknown[] = [];
+  let fail = true;
+  const turns: ScreenEventsTurn[] = [];
+  const screen = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA13",
+    turn: (t) => {
+      turns.push(t);
+      if (fail) throw new Error("model down");
+      return "Ya veo la factura.";
+    },
+    onError: (err) => void errors.push(err),
+  });
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(errors.length, 1);
+  fail = false;
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached", "note_typed", "invoice_attached"], "the failed batch is read again");
+  assert.equal(await screen.unseen(), "");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn that calls unseen() doesn't wait on itself, and a throw after it loses nothing", async () => {
+  const { ui, token, c } = await openCall("CA14", "", false);
+  const errors: unknown[] = [];
+  const inside: string[] = [];
+  let fail = true;
+  const turns: ScreenEventsTurn[] = [];
+  const screen: ReturnType<typeof speakScreenEvents> = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA14",
+    turn: async (t) => {
+      turns.push(t);
+      await ui.emit(token, "note_typed", {}); // a step while the model runs
+      inside.push(await screen.unseen()); // e.g. a prompt helper shared with the caller's turns
+      if (fail) throw new Error("model down");
+      return "Ya veo la factura.";
+    },
+    onError: (err) => void errors.push(err),
+  });
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1, "it ran, and didn't hang");
+  assert.equal(errors.length, 1);
+  assert.match(inside[0]!, /Typed a note/, "unseen() inside the turn reads what came after its batch");
+  assert.doesNotMatch(inside[0]!, /Attached the invoice/);
+  // The caller's next turn isn't stuck behind it, and gets the failed batch back, but not the note it already read.
+  const pending = await ui.turn("CA14", () => screen.unseen());
+  assert.match(pending, /Attached the invoice/);
+  assert.doesNotMatch(pending, /Typed a note/);
+  assert.equal(await screen.unseen(), "");
+  fail = false;
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached"]);
+  assert.match(inside[1]!, /Typed a note/);
+  screen.stop();
 });

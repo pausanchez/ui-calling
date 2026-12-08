@@ -98,13 +98,16 @@ import { STAY_SILENT } from "@ui-calling/core";
 import { speakScreenEvents } from "@ui-calling/twilio/voice";
 
 // In onSetup, once you know the call:
-const stop = speakScreenEvents(ui, relay, {
+const screen = speakScreenEvents(ui, relay, {
   conversationId: setup.callSid,
   turn: async ({ prompt, who }) => {
     // `prompt` is formatEventsForAgent(events, { woken: true, channel: "voice" }): one or two sentences to say.
-    history.push({ role: "user", content: prompt });
+    const turn = { role: "user", content: prompt };
     const tools = anthropicTools(ui, undefined, { woken: true });
-    const message = await anthropic.messages.create({ model, system, tools, messages: history, max_tokens: 300 });
+    const messages = [...history, turn];
+    const message = await anthropic.messages.create({ model, system, tools, messages, max_tokens: 300 });
+    // Into the history once the model answered: if the call throws, these events come back in a later turn.
+    history.push(turn);
     // stay_silent: say nothing. (Run it with anthropicToolResult(ui, block, who) if you count silent wakes.)
     if (message.content.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
     const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
@@ -112,10 +115,19 @@ const stop = speakScreenEvents(ui, relay, {
     return text;
   },
 });
-ws.on("close", () => (stop(), relay.close()));
+ws.on("close", () => (screen.stop(), relay.close()));
 ```
 
 `answer()` above already runs in `ui.turn`, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
+
+Events that don't wake the agent (opening the link, leaving it, coming back, a step without `wake`) reach it only with the next woken turn, so when the caller asks "I have it open, do you see it?" the agent doesn't know yet. Give the caller's own turn what happened on the screen since the agent last looked: prepend `await screen.unseen()` to their prompt in `answer()`.
+
+```ts
+const events = await screen.unseen(); // "" when nothing new
+history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
+```
+
+It's every event the agent hasn't read yet, as `formatEventsForAgent(events, { channel: "voice" })`, and it shares the cursor with the woken turns, so none is read twice or skipped: one a woken turn already read (leaving and coming back included) isn't returned again, and a tap the caller's turn read first doesn't wake a turn of its own afterwards, so it gets no spoken comment and no `reply.delivered` trace: the caller's turn answers it. A woken turn whose model call throws leaves its events unread. Events from before the call stay out. Check: `scripts/test-twilio.ts`, "speakScreenEvents unseen()".
 
 Opening the link doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` and the first `opened` of each link runs a turn too, with the same rules as a tap (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining, so the line waits for the end of that reply. When nothing else happened on the screen yet, the prompt tells the agent the caller just opened it: it says one short line ("I see you have it open: start with the invoice") or calls `stay_silent`. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link. Check: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
 
