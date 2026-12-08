@@ -31,6 +31,18 @@ rmSync(tmp, { recursive: true, force: true });
 // npm 11 rewrites a bin path that starts with "./" on publish, with a warning that it "was invalid and removed".
 const cliPkg = JSON.parse(readFileSync(join(root, "packages/cli/package.json"), "utf8"));
 for (const [name, path] of Object.entries(cliPkg.bin)) assert.ok(!path.startsWith("./"), `bin ${name}: write "${path.slice(2)}", not "${path}"`);
+// init asks Vite apps for hono: a major @ui-calling/server doesn't accept installs a second copy, and the generated
+// API server stops typechecking (UIC-21). The CLI's list must follow the server's range.
+const serverHono = JSON.parse(readFileSync(join(root, "packages/server/package.json"), "utf8")).dependencies.hono;
+const cliHono = readFileSync(cli, "utf8").match(/const HONO_MIN = \[([^\]]*)\]/)[1];
+assert.deepEqual(cliHono.split(",").map((v) => v.trim().replace(/"/g, "")), [...serverHono.matchAll(/\^(\S+)/g)].map((m) => m[1]), `HONO_MIN in the CLI must list the lower bounds of @ui-calling/server's hono range (${serverHono})`);
+// npm test typechecks the server on hono 5 too (tsconfig.hono5.json); an unmapped subpath would quietly use hono 4.
+const hono5Paths = Object.keys(JSON.parse(readFileSync(join(root, "tsconfig.hono5.json"), "utf8").replace(/^\s*\/\/.*$/gm, "")).compilerOptions.paths);
+for (const f of readdirSync(join(root, "packages/server/src"))) {
+  for (const [, spec] of readFileSync(join(root, "packages/server/src", f), "utf8").matchAll(/from "(hono(?:\/[^"]*)?)"/g)) {
+    assert.ok(hono5Paths.includes(spec), `packages/server/src/${f} imports "${spec}": map it in tsconfig.hono5.json`);
+  }
+}
 try {
   // `new` on its own, in three layouts (no ui-calling.json).
   for (const [name, args] of [
@@ -130,6 +142,26 @@ try {
   });
   const viteOut = run(vite, "init");
   assert.match(viteOut, /npm run dev:api/);
+  assert.match(viteOut, /npm install [^\n]*hono@\^5 /, "a hono major @ui-calling/server accepts, not latest");
+  assert.doesNotMatch(viteOut, /isn't one @ui-calling\/server accepts/);
+  const oldHono = project("init-vite-old-hono", { scripts: { dev: "vite" }, dependencies: { hono: "^3.12.0" }, devDependencies: { vite: "7" } }, ["src"]);
+  assert.match(run(oldHono, "init"), /Your hono \(\^3\.12\.0\) isn't one @ui-calling\/server accepts \(4\.13\+ or 5\.x\)[^\n]*npm install hono@\^5\n/);
+  // Hono 4 below 4.13: npm nests a hono 5 under the server. The installed version counts, not the range.
+  const hono46 = project("init-vite-hono-4-6", { scripts: { dev: "vite" }, dependencies: { hono: "^4.6.0" }, devDependencies: { vite: "7" } }, ["src", "node_modules/hono"], {
+    "node_modules/hono/package.json": JSON.stringify({ name: "hono", version: "4.6.3" }),
+  });
+  assert.match(run(hono46, "init"), /Your hono \(4\.6\.3\) isn't one[^\n]*npm install hono@\^4\.13 \(or hono@\^5\)/);
+  writeFileSync(join(hono46, "node_modules/hono/package.json"), JSON.stringify({ name: "hono", version: "4.13.24" }));
+  assert.doesNotMatch(run(hono46, "init"), /Your hono/, "an installed 4.13+ is fine under a ^4.6 range");
+  // A hono the app doesn't list (a dependency's) isn't the app's to change: no warning, and Vite still gets hono@^5.
+  const transitive = { "node_modules/hono/package.json": JSON.stringify({ name: "hono", version: "4.6.3" }) };
+  const viteTransitive = run(project("init-vite-hono-transitive", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src", "node_modules/hono"], transitive), "init");
+  assert.doesNotMatch(viteTransitive, /Your hono/);
+  assert.match(viteTransitive, /npm install [^\n]*hono@\^5 /);
+  const nextTransitive = project("init-next-hono-transitive", { dependencies: { next: "16", react: "19" } }, ["app", "node_modules/hono"], transitive);
+  assert.doesNotMatch(run(nextTransitive, "init"), /hono/);
+  const hono4Range = project("init-vite-hono-4-range", { scripts: { dev: "vite" }, dependencies: { hono: "~4.12.0" }, devDependencies: { vite: "7" } }, ["src"]);
+  assert.match(run(hono4Range, "init"), /Your hono \(~4\.12\.0\)[^\n]*hono@\^4\.13/);
   assert.match(read("init-vite", "server/ui.ts"), /http:\/\/localhost:5173/);
   assert.match(read("init-vite", "server/store.ts"), /\.ui-calling\/dev\.db/, "a clean install doesn't wipe the dev database");
   assert.match(read("init-vite", "server/index.ts"), /from "\.\/ui"/);

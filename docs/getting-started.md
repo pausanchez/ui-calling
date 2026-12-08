@@ -12,7 +12,7 @@ It fits when the agent's channel can't, or shouldn't, show the screen a task nee
 
 ## Install and set up
 
-Add the adapter for your agent SDK (`@ui-calling/anthropic`, `@ui-calling/ai-sdk`, `@ui-calling/openai`, `@ui-calling/bedrock`, `@ui-calling/adk` or `@ui-calling/mcp`), and `@ui-calling/postgres` if you run several instances or on serverless. `@ui-calling/otel` sends what happens on the screen to the OpenTelemetry setup your agent already has. `ui-calling` is the CLI: installing it pins the version `npx ui-calling` runs. `init` then prints anything else your framework needs: on Vite, `hono @hono/node-server tsx` for the small API server it writes.
+Add the adapter for your agent SDK (`@ui-calling/anthropic`, `@ui-calling/ai-sdk`, `@ui-calling/openai`, `@ui-calling/bedrock`, `@ui-calling/adk` or `@ui-calling/mcp`), and `@ui-calling/postgres` if you run several instances or on serverless. `@ui-calling/otel` sends what happens on the screen to the OpenTelemetry setup your agent already has. `ui-calling` is the CLI: installing it pins the version `npx ui-calling` runs. `init` then prints anything else your framework needs: on Vite, `hono@^5 @hono/node-server tsx` for the small API server it writes.
 
 ```bash
 npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod

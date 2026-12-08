@@ -1,0 +1,14 @@
+{
+  // @ui-calling/server accepts hono 4 and 5; the lockfile installs 4. This checks the server's source against hono 5's
+  // types (the "hono5" alias). Unmapped subpaths fall back to hono 4, so scripts/test-cli.mjs checks that every hono
+  // import in packages/server/src is listed here.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "hono": ["./node_modules/hono5/dist/index.d.ts"],
+      "hono/cookie": ["./node_modules/hono5/dist/helper/cookie/index.d.ts"],
+      "hono/body-limit": ["./node_modules/hono5/dist/middleware/body-limit/index.d.ts"]
+    }
+  },
+  "include": ["packages/server/src"]
+}
