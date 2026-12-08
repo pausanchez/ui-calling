@@ -2,10 +2,13 @@
 # Its own workflow, separate from ci.yml: it installs browsers and takes longer. No secrets: the demo runs its scripted agent.
 name: E2E
 
+# Docs-only changes skip it: no Markdown file feeds these tests.
 on:
   pull_request:
+    paths-ignore: ["**/*.md"]
   push:
     branches: [main]
+    paths-ignore: ["**/*.md"]
 
 permissions:
   contents: read
