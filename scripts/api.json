@@ -68,7 +68,11 @@
     "aiSdkTools"
   ],
   "@ui-calling/openai": [
+    "openaiChatContent",
+    "openaiChatDropOldImages",
     "openaiChatTools",
+    "openaiResponsesContent",
+    "openaiResponsesDropOldImages",
     "openaiResponsesTools",
     "runChatToolCall",
     "runResponsesFunctionCall"
@@ -78,6 +82,8 @@
   ],
   "@ui-calling/adk": [
     "WOKEN_TURN",
+    "adkContent",
+    "adkDropOldImages",
     "adkToolset"
   ],
   "@ui-calling/otel": [
@@ -85,6 +91,8 @@
     "wokenContext"
   ],
   "@ui-calling/bedrock": [
+    "bedrockContent",
+    "bedrockDropOldImages",
     "bedrockToolResult",
     "bedrockTools"
   ],

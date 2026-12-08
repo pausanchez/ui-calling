@@ -1,5 +1,5 @@
 import { BaseTool, BaseToolset, type Context, type ReadonlyContext, type RunAsyncToolRequest } from "@google/adk";
-import type { SurfaceLink, ToolSpec, UiCalling, Who } from "@ui-calling/core";
+import type { AgentPart, SurfaceLink, ToolSpec, UiCalling, Who } from "@ui-calling/core";
 
 /**
  * Pass as `stateDelta` on a turn a screen event started: `runner.runAsync({ userId, sessionId, newMessage, stateDelta: WOKEN_TURN })`.
@@ -78,4 +78,65 @@ class SurfaceTool extends BaseTool {
     // The model reads this object as the tool output; failures say why instead of throwing.
     return JSON.parse(run.content) as Record<string, unknown>;
   }
+}
+
+/** A `@google/genai` `Part`, as `adkContent` makes it: text, or an image's base64 bytes inline. */
+export type AdkContentPart = { text: string } | { inlineData: { mimeType: string; data: string } };
+
+/**
+ * `ui.agentContent(events)` as the parts of the `newMessage` that runs a woken turn:
+ * `runner.runAsync({ userId, sessionId, newMessage: { role: "user", parts: adkContent(parts) }, stateDelta: WOKEN_TURN })`.
+ * Images become `inlineData` parts. They go in that user message, never in a tool's response: events aren't tool
+ * results. ADK sends the session's whole history on every model call, so add `adkDropOldImages` as the agent's
+ * `beforeModelCallback` to keep earlier photos from being sent again.
+ */
+export function adkContent(parts: AgentPart[]): AdkContentPart[] {
+  return parts.map((p): AdkContentPart => {
+    switch (p.type) {
+      case "text":
+        return { text: p.text };
+      case "image":
+        return { inlineData: { mimeType: p.mediaType, data: p.data } };
+      default:
+        return unknownPart(p);
+    }
+  });
+}
+
+/** A new kind of `AgentPart` must be handled above: this is a type error until it is. */
+function unknownPart(p: never): never {
+  throw new Error(`adkContent: unknown part ${JSON.stringify((p as { type?: unknown }).type)}`);
+}
+
+/** What replaces an image from an earlier turn. Its label, kept just before it, still says which file it was. */
+const IMAGE_SHOWN_EARLIER = "[That image was shown in an earlier turn and is no longer attached.]";
+
+/**
+ * The contents of a model request with the images kept only in the newest user content that has any, and at most the
+ * last `keep` (default 4, as `maxImages`) in it; older image parts (`inlineData` or `fileData`) become a short text note. ADK sends the session's
+ * whole history on every model call, so without this each photo is paid for on every later turn, and requests end up
+ * over the model's limits for good. Returns a new array and leaves the session as it is. Set it before each model call:
+ *
+ *   new LlmAgent({ ..., beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)) });
+ */
+// `parts?: unknown`: genai types a content's role and parts as optional, so `request.contents` passes as it is.
+export function adkDropOldImages<C extends { role?: string; parts?: unknown }>(contents: C[], { keep = 4 }: { keep?: number } = {}): C[] {
+  // Inline bytes, as adkContent makes them, or a file reference you added yourself: both are billed on every call.
+  const isImage = (p: unknown) => {
+    const part = p as { inlineData?: { mimeType?: unknown }; fileData?: { mimeType?: unknown } } | null;
+    const type = (part?.inlineData ?? part?.fileData)?.mimeType;
+    return typeof type === "string" && type.startsWith("image/");
+  };
+  if (!Number.isInteger(keep) || keep < 0) throw new TypeError(`adkDropOldImages: keep must be a whole number, 0 or more (got ${keep})`);
+  const hasImage = (c: C) => c.role === "user" && Array.isArray(c.parts) && c.parts.some(isImage);
+  const newest = contents.findLastIndex(hasImage);
+  // Counted back from the end of the newest image content, so `keep` holds even when one content carries several batches.
+  let left = keep;
+  return contents.map((c, i) => {
+    if (!hasImage(c)) return c;
+    const parts = c.parts as unknown[];
+    const kept = new Set<number>();
+    if (i === newest) for (let j = parts.length - 1; j >= 0 && left > 0; j--) if (isImage(parts[j])) kept.add(j), left--;
+    return { ...c, parts: parts.map((p, j) => (isImage(p) && !kept.has(j) ? { text: IMAGE_SHOWN_EARLIER } : p)) };
+  });
 }

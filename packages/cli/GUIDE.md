@@ -234,7 +234,15 @@ for (let round = 0; round < 6; round++) {
 // send response.output_text from the last round, with each link as a button
 ```
 
-`convo.items` starts as `[{ role: "user", content: text }]`, and woken turns push `formatEventsForAgent(events, { woken: true })` the same way. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
+`convo.items` starts as `[{ role: "user", content: text }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
+
+```ts
+const parts = await ui.agentContent(events, { woken: true });
+convo.items.push({ role: "user", content: openaiResponsesContent(parts) });
+convo.items = openaiResponsesDropOldImages(convo.items);   // only the newest images are resent
+```
+
+With Chat Completions it's `openaiChatContent(parts)` and `openaiChatDropOldImages(messages)`; a `tool` message takes only text, so images always go in a user message. With `store: false`, ask for `include: ["reasoning.encrypted_content"]` so reasoning items can go back in; or keep `previous_response_id` instead of the items. The prompt in "Prompting the agent" works unchanged.
 
 **Amazon Bedrock** (`@ui-calling/bedrock`, Converse API, no SDK dependency): `bedrockTools(ui, filter?, turn?)` for `toolConfig.tools`, and `bedrockToolResult(ui, toolUse, who, filter?)` for each `toolUse` block. It returns `{ result, run }` and never throws. A loop with `@aws-sdk/client-bedrock-runtime`:
 
@@ -259,28 +267,41 @@ for (let round = 0; round < 6; round++) {
 // send the last message's text, with each link as a button
 ```
 
-The result goes back as text, the JSON the other adapters return. A failure says `"status": "error"` inside it, without Converse's own `status` field: only some models (Claude, Nova) accept that field or `json` content, and every model reads text. Woken turns push `{ role: "user", content: [{ text: formatEventsForAgent(events, { woken: true }) }] }`. `woken` is `true` on those and `false` when the user wrote, so `stay_silent` stays listed on every turn and is refused on the user's.
+The result goes back as text, the JSON the other adapters return. A failure says `"status": "error"` inside it, without Converse's own `status` field: only some models (Claude, Nova) accept that field or `json` content, and every model reads text. A woken turn adds the events, with any photos they point at, as user content (never inside a `toolResult`), and trims older photos before the loop. Converse needs roles to alternate: when the history already ends in a user message (the loop stopped on its round limit, or the last request failed), add to that one instead of pushing another:
+
+```ts
+const content = bedrockContent(await ui.agentContent(events, { woken: true }));
+const last = convo.messages.at(-1);
+if (last?.role === "user") last.content = [...(last.content ?? []), ...content];
+else convo.messages.push({ role: "user", content });
+convo.messages = bedrockDropOldImages(convo.messages);   // Converse takes at most 20 images a request
+```
+
+`woken` is `true` on those and `false` when the user wrote, so `stay_silent` stays listed on every turn and is refused on the user's.
 
 **Google ADK for TypeScript** (`@ui-calling/adk`), `@google/adk` 2.5 or later: `adkToolset(ui, opts)` goes in one agent's `tools` and serves every user. Each tool runs for the ADK session it's called in: `conversationId` is the `sessionId` and `subject` the `userId`, so a screen event names the session to wake (pass `who: (ctx) => …` to map them differently). `onLink` and `onSilent` get the tool context too, to know whose turn it is:
 
 ```ts
 import { LlmAgent, Runner, InMemorySessionService } from "@google/adk";
-import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";
+import { STAY_SILENT, type SurfaceLink } from "@ui-calling/core";
+import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset, type AdkContentPart } from "@ui-calling/adk";
 
 const links = new Map<string, SurfaceLink[]>();      // per session, for the turn running now
 const agent = new LlmAgent({
   name: "shop", model: "gemini-3.5-flash-lite", instruction: SYSTEM_PROMPT,
   tools: [adkToolset(ui, { onLink: (l, ctx) => links.get(ctx.sessionId)?.push(l) })],
+  // ADK sends the session's whole history on every model call: send only the newest photos (the session keeps them all).
+  beforeModelCallback: ({ request }) => void (request.contents = adkDropOldImages(request.contents)),
 });
 // The session ID is your chat's conversation ID, so its first message creates it.
 const runner = new Runner({ appName: "shop", agent, sessionService: new InMemorySessionService(), autoCreateSession: true });
 
 // A user message, or `woken` for a turn a screen event started (stay_silent is listed on every turn, and works only then).
-async function runTurn(sessionId: string, userId: string, text: string, woken = false) {
+async function runTurn(sessionId: string, userId: string, parts: AdkContentPart[], woken = false) {
   links.set(sessionId, []);
   let reply = "", silent = false;
   for await (const ev of runner.runAsync({
-    userId, sessionId, newMessage: { role: "user", parts: [{ text }] },
+    userId, sessionId, newMessage: { role: "user", parts },
     stateDelta: woken ? WOKEN_TURN : undefined,
   })) {
     if (ev.content?.parts?.some((p) => p.functionResponse?.name === STAY_SILENT)) silent = true;
@@ -288,9 +309,22 @@ async function runTurn(sessionId: string, userId: string, text: string, woken = 
   }
   if (reply.trim() && !silent) await send(sessionId, reply, links.get(sessionId)!);
 }
+
+// The user wrote.
+export const onUserMessage = (sessionId: string, userId: string, text: string) =>
+  ui.turn(sessionId, () => runTurn(sessionId, userId, [{ text }]));
+
+// A screen woke the agent: the events, with any photos they point at, as the turn's message.
+ui.onEvent((e) => {
+  if (!e.wake) return;
+  ui.turn(e.conversationId, async () => {
+    const parts = await ui.agentContent(await eventsSinceLastTurn(e.conversationId), { woken: true });
+    await runTurn(e.conversationId, e.subject, adkContent(parts), true);
+  }).catch(console.error);
+});
 ```
 
-Woken turns send `formatEventsForAgent(events, { woken: true })` as `text`, inside `ui.turn(e.conversationId, …)` as in "Running the agent on events", with `e.conversationId` and `e.subject` as the session and user. A woken turn sets `WOKEN_TURN` in `stateDelta`: it's a `temp:` key, so it lasts that turn only. `stay_silent` ends the turn with no further model call. Use ADK's persistent session services in production so the agent keeps its history across restarts. Use a plain function tool, not `LongRunningFunctionTool`: when its result arrives, ADK drops the turn in between from the history, including the reply that carried the link.
+`eventsSinceLastTurn` is the cursor from "Running the agent on events": `ui.events(conversationId, { after: lastEventId })`, saving the last ID. The event's `conversationId` and `subject` are the session and user to run the turn with, and `ui.turn` keeps a woken turn and a user's message from running at once. A woken turn sets `WOKEN_TURN` in `stateDelta`: it's a `temp:` key, so it lasts that turn only. `stay_silent` ends the turn with no further model call. Use ADK's persistent session services in production so the agent keeps its history across restarts. Use a plain function tool, not `LongRunningFunctionTool`: when its result arrives, ADK drops the turn in between from the history, including the reply that carried the link.
 
 **Any MCP client** (`@ui-calling/mcp`): `createUiCallingMcpServer(ui, { who: (extra) => … })`, connected to any transport. MCP knows nothing of your end user, so `who` derives the user from the request (e.g. `extra.authInfo`).
 
