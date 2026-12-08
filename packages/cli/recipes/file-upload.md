@@ -45,7 +45,7 @@ import { SurfaceError, implement } from "@ui-calling/core";
 export const receiptPhotoImpl = implement(receiptPhoto, {
   resolve: async ({ id }, ctx) => {
     // ...load the record for ctx.subject, as before
-    return { id, sent: false, uploaded: (await ctx.files()).map((f) => ({ id: f.id, name: f.name })) };
+    return { id, uploaded: (await ctx.files()).map((f) => ({ id: f.id, name: f.name })) };
   },
   summarize: (d) => `Expense ${d.id}: ${d.uploaded.length} photo(s) attached`,
   on: {
@@ -112,7 +112,7 @@ unknown_file: "One of the photos isn't here any more. Add it again.",
 // photos_required: "Añade al menos una foto para enviarlo.",
 // unknown_file: "Una de las fotos ya no está. Vuelve a añadirla.",
 
-const [problem, setProblem] = useState<string | null>(null); // with the other hooks; show it above the button
+const [problem, setProblem] = useState<string | null>(null); // with the other hooks
 
 try {
   setProblem(null);
@@ -122,6 +122,9 @@ try {
   if (reason === "photos_required" || reason === "unknown_file") return setProblem(t[reason]);
   // ...the template's handling of other failures (setFailed), unchanged
 }
+
+// In the JSX, between the PhotoPicker and the send button:
+{problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
 ```
 
 `npx ui-calling new <name> --template steps` does this for every reason the contract declares, and stops compiling until each has a message.
