@@ -333,14 +333,15 @@ try {
   assert.match(run(nn, "new", "payslip"), /server\/ui\.ts and ui-calling\/surface-screen\.tsx still import/);
   assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/payslip\.server\.ts";/);
   nodeEsm.push("init-express-nodenext");
-  // The voice-agent recipe as a newcomer follows it (UIC-41..46): init --deliver sms, new, its two files pasted in.
+  // The voice-agent recipe as a newcomer follows it (UIC-41..46): install, init --deliver sms, new, its files pasted in.
   // The final typecheck covers them; the check runs a whole simulated call, with no API key and no network.
-  const voice = project("voice-agent", { type: "module", dependencies: { express: "5" } });
+  const voice = project("voice-agent", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
   assert.match(run(voice, "init", "--deliver", "sms"), /npx ui-calling guide voice-agent/);
   run(voice, "new", "pick-slot");
   const recipe = readFileSync(join(root, "packages/cli/recipes/voice-agent.md"), "utf8");
-  for (const file of ["server/voice.ts", "server/voice.check.ts"]) {
-    const block = recipe.match(new RegExp("```ts\\n(// " + file.replace(/\./g, "\\.") + ":[^]*?)```"))?.[1];
+  // Each file's block starts with a comment naming it: // in code, <!-- --> in HTML, /* */ in CSS.
+  for (const file of ["server/voice.ts", "server/voice.check.ts", "vite.config.ts", "index.html", "ui-calling/screen.tsx", "ui-calling/screen.css"]) {
+    const block = recipe.match(new RegExp("```\\w+\\n((?://|<!--|/\\*) " + file.replace(/\./g, "\\.") + ":[^]*?)```"))?.[1];
     assert.ok(block, `voice-agent.md has a \`${file}\` block`);
     writeFileSync(join(voice, file), block);
   }

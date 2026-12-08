@@ -237,7 +237,7 @@ export type FakeTwilioApi = {
   /** Every SMS taken, oldest first. */
   messages: { to: string; from?: string | undefined; body: string }[];
   /** Refuse SMS as Twilio does, e.g. `{ status: 400, code: 21408, message: "Permission to send an SMS has not been enabled" }`; `undefined` to accept them again. */
-  fail?: { status: number; code: number; message: string };
+  fail?: { status: number; code: number; message: string } | undefined;
 };
 
 /**
