@@ -119,7 +119,7 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 
 `UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
 
-`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path.
+`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back.
 
 ### End to end, in a browser
 
@@ -129,6 +129,6 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 - Tests live in `e2e/`. Each gets a link from the chat API like the curl flow above (`askForScreen` in `e2e/demo.ts`), opens it, then checks what the server stored and what the agent's timeline shows. `e2e/jpeg.ts` builds photo fixtures in code: no real photos in the repo.
 - One project only: `npx playwright test --project webkit-iphone`; one test: add `-g "lost upload"`.
 - Tap with `.tap()`, not `.click()`: WebKit's touch emulation refuses mouse clicks on the sticky action bar.
-- WebKit doesn't let `page.route` read a file upload's body, so `route.fetch()` sends it empty. To lose an upload's answer after the server stored it, only Chromium works; on WebKit, drop the request instead.
+- WebKit doesn't let `page.route` read a file upload's body, so `route.fetch()` sends it empty. To lose an upload's answer after the server stored it, Chromium can `route.fetch()` then `abort()`; on WebKit, turn on the demo's `uploadAnswerLost` switch.
 - When a test fails, the output names the assertion (expected vs received) and a screenshot under `test-results/<test>-<project>/`, with `error-context.md` (the page's accessibility tree at the failure) and a `trace.zip`: `npx playwright show-trace <path>` replays every step with the network. In CI the same files are the `playwright-report` artifact of the E2E workflow.
 - It's kept out of `npm test`: it needs browsers installed, which `npm test` doesn't, and it takes about 20 s more.

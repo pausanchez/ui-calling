@@ -48,40 +48,65 @@ test("a 4000 px camera photo is stored as a 1568 px JPEG without EXIF, and the a
   expect(step!.description).toMatch(/added 1 photo/);
 });
 
-test("a lost upload response shows Not sent, the retry stores it once, and a lost DELETE leaves the slot usable", async ({ page, request }) => {
+test("a small photo that already fits is still re-encoded, so its GPS EXIF never reaches the server", async ({ page, request }) => {
+  const fixture = await cameraPhoto(page, 1200, 900);
+  expect(readJpeg(fixture)).toEqual({ width: 1200, height: 900, metadata: true, gps: true });
+  const link = await askForScreen(request, "Hi, I'm looking for a job");
+  await skipToDocument(request, link.token);
+  await page.goto(link.path);
+
+  const uploaded = page.waitForResponse((r) => isUpload(r.url(), r.request().method()));
+  await page.getByLabel("Choose from gallery").setInputFiles({ name: "small.jpg", mimeType: "image/jpeg", buffer: fixture });
+  const { file } = (await (await uploaded).json()) as { file: { id: string } };
+  const jpeg = readJpeg(await (await request.get(`/api/ui/sessions/${link.token}/files/${file.id}`)).body());
+  expect(jpeg).toMatchObject({ width: 1200, height: 900, gps: false });
+  // See the first test: Safari's encoder writes its own (location-free) EXIF.
+  if (test.info().project.name.startsWith("chromium")) expect(jpeg.metadata).toBe(false);
+});
+
+test("a lost upload answer shows Not sent, the retry stores it once, and a lost DELETE leaves the slot usable", async ({ page, request }) => {
   const photo = await cameraPhoto(page, 1200, 900);
   const link = await askForScreen(request, "Hi, I'm looking for a job");
   await skipToDocument(request, link.token);
   await page.goto(link.path);
   await expect(page.getByText("Your ID or work permit")).toBeVisible();
 
-  // Offline: every attempt fails (the client tries 3 times itself, with the same key). On Chromium each one reaches the
-  // server and only its answer is lost; WebKit doesn't let a route read a file upload's body, so there it never leaves.
-  const answerLost = test.info().project.name.startsWith("chromium");
-  let offline = true;
+  // Each attempt reaches the server and is stored; only its answer is lost (the client tries 3 times itself, with the same key).
+  // On Chromium the connection drops on the way back. WebKit doesn't let a route read a file upload's body, so there the
+  // demo's uploadAnswerLost switch stores it and answers 500, which the client also treats as "keep the key, try again".
+  const network = test.info().project.name.startsWith("chromium");
+  let lostAnswers = true;
   const lost = new Set<string>();
-  await page.route(
-    (url) => /\/files\/document$/.test(url.pathname),
-    async (route) => {
-      if (!offline || !isUpload(route.request().url(), route.request().method())) return route.continue();
-      if (answerLost) lost.add(((await (await route.fetch()).json()) as { file: { id: string } }).file.id);
-      await route.abort("failed");
-    },
-  );
+  if (network) {
+    await page.route(
+      (url) => /\/files\/document$/.test(url.pathname),
+      async (route) => {
+        if (!lostAnswers || !isUpload(route.request().url(), route.request().method())) return route.continue();
+        lost.add(((await (await route.fetch()).json()) as { file: { id: string } }).file.id);
+        await route.abort("failed");
+      },
+    );
+  } else {
+    expect((await request.post("/api/demo/failures", { data: { uploadAnswerLost: true } })).ok()).toBe(true);
+  }
   await page.getByLabel("Choose from gallery").setInputFiles({ name: "id-front.jpg", mimeType: "image/jpeg", buffer: photo });
   const failed = page.getByRole("group", { name: "Photo 1 not sent" });
   await expect(failed).toBeVisible();
   await expect(failed.getByText("Not sent")).toBeVisible();
-  await expect(page.getByRole("alert")).toHaveText("That photo didn't upload. Check your connection and try again.");
-  expect(await storedPhotos(request, link.token), "the client's own retries didn't store it twice").toEqual([...lost]);
-  if (answerLost) expect(lost.size).toBe(1);
+  await expect(page.getByRole("alert")).toHaveText(
+    network ? "That photo didn't upload. Check your connection and try again." : "That photo didn't upload. Try again.",
+  );
+  const before = await storedPhotos(request, link.token);
+  expect(before, "the server stored it once, whatever the client's own retries did").toHaveLength(1);
+  if (network) expect([...lost]).toEqual(before);
 
-  // Back online, "Try again" sends the same file with the same key: stored once, the copy the server already had if any.
-  offline = false;
+  // The answers get through again: "Try again" sends the same file with the same key, and gets back the copy the server has.
+  lostAnswers = false;
+  if (!network) await request.post("/api/demo/failures", { data: { uploadAnswerLost: false } });
   const retried = page.waitForResponse((r) => isUpload(r.url(), r.request().method()));
   await page.getByRole("button", { name: "Try again: photo 1" }).tap();
   const id = ((await (await retried).json()) as { file: { id: string } }).file.id;
-  if (answerLost) expect(id).toBe([...lost][0]);
+  expect(id, "the retry key got the stored copy back").toBe(before[0]);
   await expect(page.getByRole("img", { name: /id-front/ })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(await storedPhotos(request, link.token), "stored once").toEqual([id]);

@@ -62,6 +62,15 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
+// uploadAnswerLost: the upload is stored, then the screen gets a failure instead of its answer, as when a connection
+// drops on the way back. The screen keeps the file's retry key, so "Try again" must get the same copy back.
+app.post("/api/ui/sessions/:token/files/:slot", async (c, next) => {
+  await next();
+  if (failures.uploadAnswerLost && c.res.ok) {
+    c.res = c.json({ error: "internal", message: "Simulated: the upload was stored, but its answer was lost" }, 500);
+  }
+});
+
 app.route("/api/ui", uiCallingRoutes(ui));
 
 /**
@@ -111,7 +120,7 @@ function seedData() {
   seedReturns();
   seedShifts();
   seedJobs();
-  failures.ordersApi = failures.carrierApi = failures.schedulingApi = failures.serviceWindowClosed = false;
+  failures.ordersApi = failures.carrierApi = failures.schedulingApi = failures.serviceWindowClosed = failures.uploadAnswerLost = false;
 }
 
 app.post("/api/chat/reset", (c) => {
@@ -145,6 +154,7 @@ app.post("/api/demo/failures", async (c) => {
   if (typeof body.carrierApi === "boolean") failures.carrierApi = body.carrierApi;
   if (typeof body.schedulingApi === "boolean") failures.schedulingApi = body.schedulingApi;
   if (typeof body.serviceWindowClosed === "boolean") failures.serviceWindowClosed = body.serviceWindowClosed;
+  if (typeof body.uploadAnswerLost === "boolean") failures.uploadAnswerLost = body.uploadAnswerLost;
   return c.json(failures);
 });
 
