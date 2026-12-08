@@ -1090,8 +1090,9 @@ function cutInto<M extends { text: string; reportAt?: number }>(
     const endsWith = (s: string) => u.text.endsWith(s) && wordStart(u.text.length - s.length);
     if (g && endsWith(g) && !endsWith(both)) return nothingOf(msgs[0]!);
     // The utterance ends inside it, not after a whole copy of it: its report came before its audio ended ("Hola. Te
-    // llamo luego." reported, cut at "Hola.Te llamo lue"), and the next, with no report, hadn't started. Not when the
-    // next begins with that same end ("Hola" of "Hola, ¿me oyes?"): it may be all Twilio played since it was idle.
+    // llamo luego." reported, cut at "Hola.Te llamo lue"), and the next, with no report, hadn't started. Only when that
+    // explains more of the utterance than the next one's start does ("Hola" of "Hola, ¿me oyes?" may be all Twilio
+    // played since it was idle; in "…Perfecto, sí", "sí" is by chance the start of "Sí. Gracias.").
     let from: number | undefined;
     for (let i = 0; g && i < u.text.length; i++) {
       if (!g.startsWith(u.text.slice(i)) || !wordStart(i)) continue;
@@ -1101,7 +1102,10 @@ function cutInto<M extends { text: string; reportAt?: number }>(
       }
       from ??= i;
     }
-    if (from !== undefined && !lettersOf(msgs[0]!.text).text.startsWith(u.text.slice(from))) {
+    const next = lettersOf(msgs[0]!.text).text;
+    let nextFrom = 0;
+    while (nextFrom < u.text.length && !(next.startsWith(u.text.slice(nextFrom)) && wordStart(nextFrom))) nextFrom++;
+    if (from !== undefined && from < nextFrom) {
       return { msg: gone, heard: text.slice(u.at[from]), matched: true };
     }
   }

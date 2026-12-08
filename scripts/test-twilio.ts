@@ -1220,6 +1220,9 @@ await check("interrupt: a cut into the tail of a reply reported whole too early 
   for (const [first, second, utterance, heard] of [
     ["Hola. Te llamo luego. ", "Hola, ¿me oyes? ", "Hola", "Hola —"],
     ["Sí, sí, claro que sí. ", "Sí, te lo confirmo. ", "Sí, sí, claro que sí.Sí", "Sí —"],
+    // The next one had started, its report late: the cut's last letters begin the first only by chance.
+    ["Sí. Gracias. ", "Perfecto, sí, lo apunto. ", "Sí.Gracias.Perfecto, sí", "Perfecto, sí —"],
+    ["Hola. Te llamo luego. ", "Bueno, hasta mañana. ", "Hola.Te llamo luego.Bueno, h", "Bueno, h —"],
   ] as const) {
     const d = fakeCall();
     const q1 = d.relay.reply();
