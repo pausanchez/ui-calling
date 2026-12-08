@@ -1,0 +1,32 @@
+# Runs npm test and the package build on every pull request and every push to main, so a PR shows whether
+# it passes without anyone running the tests by hand, and flaky tests show up in the run history. No secrets:
+# the tests use no API key, Postgres runs on PGlite and the demo smoke test runs in-process on :memory:.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same PR or branch cancels the run it makes obsolete.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      # Consumers install dist/, which npm test never builds.
+      - run: npm run build
