@@ -71,6 +71,8 @@ resolve: async ({ id }, ctx) => {
 
 The `photo-picker` part does the screen side: a camera button and a gallery button, thumbnails with remove, a placeholder while uploading, and the same type, size and count checks as the server, with a message in the user's language when a photo is refused.
 
+Before uploading, it redraws each photo as a JPEG of at most 1568 px on its long edge (85 % quality): a 3–5 MB phone photo goes up as a few hundred KB, a HEIC the browser can decode becomes a JPEG the model reads, and the re-encode drops EXIF, GPS location included. A file the browser can't decode goes up as it is. When an upload doesn't get through, its tile stays with **Try again**, which resends the same file with the same key, so a lost response never stores the photo twice. Pass `report={reportError}` so the agent hears about failures the server never saw.
+
 ```bash
 npx ui-calling add photo-picker
 ```
@@ -78,7 +80,7 @@ npx ui-calling add photo-picker
 ```tsx
 import { PhotoPicker } from "./parts/photo-picker";
 
-const { upload, removeFile, fileUrl, locale } = useSurface(orderReturn);
+const { upload, removeFile, fileUrl, reportError, locale } = useSurface(orderReturn);
 const [photos, setPhotos] = useState(data.uploaded);
 
 <PhotoPicker
@@ -88,6 +90,7 @@ const [photos, setPhotos] = useState(data.uploaded);
   upload={(file) => upload("photos", file)} // the slot name is typed
   remove={removeFile}
   fileUrl={fileUrl}
+  report={reportError} // uploads that never reached the server
   locale={locale}
 />
 
@@ -110,6 +113,6 @@ By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `
 Not in the package; for reading if you have the repo.
 
 - Contract and handler: [`order-return.surface.ts`](../../../apps/demo/src/components/ui-calling/order-return.surface.ts), [`order-return.server.ts`](../../../apps/demo/server/order-return.server.ts)
-- Screen: the photos step in [`order-return.tsx`](../../../apps/demo/src/components/ui-calling/order-return.tsx)
+- Screen: the photos step in [`order-return.tsx`](../../../apps/demo/src/components/ui-calling/order-return.tsx); the `photo-picker` part in the ID step of [`job-application.tsx`](../../../apps/demo/src/components/ui-calling/job-application.tsx)
 - The agent's turns: `userContent` in [`agent.ts`](../../../apps/demo/server/agent.ts)
-- Proof: "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts), the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), and the `agentContent` checks (every fallback) in [`test-adapters.ts`](../../../scripts/test-adapters.ts)
+- Proof: "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts), the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), the `agentContent` checks (every fallback) in [`test-adapters.ts`](../../../scripts/test-adapters.ts), and the downscale sizes in [`test-parts.ts`](../../../scripts/test-parts.ts)
