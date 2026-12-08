@@ -12,10 +12,12 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.hono5.json",
     "test": "npm run typecheck && node scripts/test-cli.mjs && tsx -C ui-calling-source scripts/test-adapters.ts && tsx -C ui-calling-source scripts/test-store.ts && tsx -C ui-calling-source scripts/test-api.ts && tsx -C ui-calling-source scripts/test-runtime.ts && tsx -C ui-calling-source scripts/test-guarantees.ts && tsx -C ui-calling-source scripts/test-otel.ts && tsx -C ui-calling-source scripts/test-twilio.ts && tsx -C ui-calling-source scripts/test-parts.ts && npm run smoke -w @ui-calling/demo",
     "build": "npm run build --workspace=packages --if-present",
-    "docs": "node scripts/build-docs.mjs"
+    "docs": "node scripts/build-docs.mjs",
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.1",
+    "@playwright/test": "^1.65.2",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.1.0",

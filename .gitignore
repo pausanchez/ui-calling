@@ -10,3 +10,7 @@ reports/
 
 # Built docs site (npm run docs)
 docs-site/
+
+# Playwright (npm run test:e2e)
+test-results/
+playwright-report/
