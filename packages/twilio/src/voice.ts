@@ -905,7 +905,10 @@ function advance(m: { text: string; pos: number }, words: string[], endsInMark: 
 export type ScreenEventsTurn = {
   /** The events as the model reads them: `formatEventsForAgent(events, { woken: true, channel: "voice" })`. */
   prompt: string;
-  /** Every event since the last turn it woke (tab switches left out), oldest first. At least one woke the agent. */
+  /**
+   * Every event the agent hasn't read yet (since the last woken turn or `unseen()`), oldest first, leaving and coming
+   * back to the screen included. At least one woke the agent.
+   */
   events: UiEvent[];
   /** Pass it to `runTool` or your adapter: who the screens belong to, and `woken: true` so `stay_silent` works. */
   who: Who & { woken: true };
@@ -948,10 +951,12 @@ export type ScreenEvents = (() => void) & {
   /** Stops listening; call it when the WebSocket closes. The same as calling the object itself. */
   stop: () => void;
   /**
-   * The screen events the agent hasn't read yet, as `formatEventsForAgent(events, { channel: "voice" })`, or `""`.
+   * Every screen event the agent hasn't read yet, as `formatEventsForAgent(events, { channel: "voice" })`, or `""`.
    * Prepend it to the caller's prompt, so their turn knows the screen is open, or what they did on it. It shares
-   * the cursor with the woken turns: what one reads, the other never reads again. Events from before the call stay
-   * out, and so does everything once stopped. If reading the events fails, `onError` gets it and this returns `""`.
+   * the cursor with the woken turns: what one reads, the other never reads again. So an event that would wake the
+   * agent, read here first, wakes no turn of its own: the caller's turn answers it, with no spoken comment and no
+   * `reply.delivered` trace. Events from before the call stay out, and so does everything once stopped. If reading
+   * the events fails, `onError` gets it and this returns `""`.
    */
   unseen: () => Promise<string>;
 };
@@ -992,14 +997,17 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     .then((all) => void (cursor ??= all.filter((e) => Date.parse(e.at) < since).at(-1)?.id))
     .catch(onError);
 
-  // Woken turns and the caller's `unseen()` read from one cursor, one at a time, so no event is read twice. Not
-  // under ui.turn: the caller's turn already holds it when it calls `unseen()`.
+  // Woken turns and the caller's `unseen()` read from one cursor, one at a time, so no event is read twice or lost:
+  // `use` reads what's new and moves the cursor past it only if it returns `{ used: true }` (a woken turn that ran,
+  // or unseen() returning it). A wake whose batch has nothing that wakes, or whose turn throws, leaves it unread.
+  // Not under ui.turn: the caller's turn already holds it when it calls `unseen()`.
   let reading: Promise<unknown> = ready;
-  function readNew(): Promise<UiEvent[]> {
+  function readNew<T>(use: (events: UiEvent[]) => Promise<{ used: boolean; value: T }>): Promise<T> {
     const read = reading.then(async () => {
       const all = await ui.events(conversationId, cursor ? { after: cursor } : {});
-      cursor = all.at(-1)?.id ?? cursor;
-      return all.filter((e) => Date.parse(e.at) >= since);
+      const { used, value } = await use(all.filter((e) => Date.parse(e.at) >= since));
+      if (used) cursor = all.at(-1)?.id ?? cursor;
+      return value;
     });
     reading = read.catch(() => {});
     return read;
@@ -1007,16 +1015,16 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
 
   async function wake(woke: UiEvent) {
     await ready;
-    const ran = await ui.turn(conversationId, async () => {
-      if (stopped) return undefined;
-      const events = (await readNew()).filter((e) => e.type !== "left" && e.type !== "returned");
-      // Another wake's turn, or the caller's turn through unseen(), already read these.
-      if (stopped || !events.some(wakes)) return undefined;
-      const started = Date.now();
-      const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
-      const text = await opts.turn({ prompt, events, who: { conversationId, subject: woke.subject, woken: true } });
-      return { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };
-    });
+    const ran = await ui.turn(conversationId, () =>
+      readNew(async (events) => {
+        // Another wake's turn, or the caller's turn through unseen(), already read what woke it.
+        if (stopped || !events.some(wakes)) return { used: false, value: undefined };
+        const started = Date.now();
+        const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
+        const text = await opts.turn({ prompt, events, who: { conversationId, subject: woke.subject, woken: true } });
+        return { used: true, value: { events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started } };
+      }),
+    );
     if (!ran?.text || stopped) return;
 
     const first = ran.events.find(wakes)!;
@@ -1054,9 +1062,11 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
   const unseen = async () => {
     if (stopped) return "";
     try {
-      const events = await readNew();
-      if (stopped || !events.length) return "";
-      return formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" });
+      return await readNew(async (events) =>
+        stopped || !events.length
+          ? { used: false, value: "" }
+          : { used: true, value: formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, channel: "voice" }) },
+      );
     } catch (err) {
       onError(err);
       return "";

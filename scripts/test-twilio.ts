@@ -1533,3 +1533,65 @@ await check("speakScreenEvents unseen(): leaves out events from before the call;
   assert.deepEqual(c.tokens(), []);
   screen.stop(); // twice is fine
 });
+
+await check("speakScreenEvents unseen(): a wake whose tap the caller's turn read leaves the events after it unread", async () => {
+  const { ui, token, turns, start, hold } = await openCall("CA11", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await tick(5);
+  const release = hold(); // the caller's turn
+  await ui.emit(token, "invoice_attached", {}); // its wake waits for the caller's turn
+  await tick(5);
+  assert.match(await screen.unseen(), /Attached the invoice/, "the caller's turn reads the tap");
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "left");
+  release();
+  await tick(20);
+  assert.equal(turns.length, 0, "the queued wake finds nothing that wakes");
+  const pending = await screen.unseen();
+  assert.match(pending, /Typed a note/, "and doesn't skip past what it found");
+  assert.match(pending, /\] left:/);
+  assert.equal(await screen.unseen(), "");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn reads leaving and coming back too, so unseen() has nothing left over", async () => {
+  const { ui, token, turns, start } = await openCall("CA12", "Ya veo la factura.", false);
+  const screen = start();
+  await ui.emit(token, "opened");
+  await ui.emit(token, "left");
+  await ui.emit(token, "opened"); // recorded as returned
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened", "left", "returned", "invoice_attached"]);
+  assert.equal(await screen.unseen(), "", "nothing skipped, nothing read twice");
+  screen.stop();
+});
+
+await check("speakScreenEvents: a woken turn that throws leaves its events unread", async () => {
+  const { ui, token, c } = await openCall("CA13", "", false);
+  const errors: unknown[] = [];
+  let fail = true;
+  const turns: ScreenEventsTurn[] = [];
+  const screen = speakScreenEvents(ui, c.relay, {
+    conversationId: "CA13",
+    turn: (t) => {
+      turns.push(t);
+      if (fail) throw new Error("model down");
+      return "Ya veo la factura.";
+    },
+    onError: (err) => void errors.push(err),
+  });
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(errors.length, 1);
+  fail = false;
+  await ui.emit(token, "note_typed", {});
+  await ui.emit(token, "invoice_attached", {});
+  await tick(20);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[1]!.events.map((e) => e.type), ["invoice_attached", "note_typed", "invoice_attached"], "the failed batch is read again");
+  assert.equal(await screen.unseen(), "");
+  screen.stop();
+});
