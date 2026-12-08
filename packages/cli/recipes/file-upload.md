@@ -77,7 +77,7 @@ const [photos, setPhotos] = useState(data.uploaded);
 await emit("photos_added", { photos: photos.map((p) => p.id) });
 ```
 
-By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (`file_too_large`, `file_type_not_allowed`, `too_many_files`, `empty_file`); `fileUrl(id)` is the `<img src>`; `removeFile(id)` deletes it. An `<input type="file" capture="environment">` opens the camera on a phone.
+By hand: `upload("photos", file)` returns `{ id, name, type, size }` or throws `SurfaceActionError` with `code: "invalid_file"` and a `reason` (`file_too_large`, `file_type_not_allowed`, `file_type_mismatch`, `too_many_files`, `empty_file`); it retries a lost response with the same key, so the file is stored once; `fileUrl(id)` is the `<img src>`; `removeFile(id)` deletes it. An `<input type="file" capture="environment">` opens the camera on a phone.
 
 ## Watch out
 

@@ -396,7 +396,13 @@ const put = (t: string, file: Blob, name = "photo.png", slot = "photos") => {
   body.append("file", file, name);
   return filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${slot}`, { method: "POST", body }));
 };
-const png = (bytes = 10) => new Blob([new Uint8Array(bytes).fill(7)], { type: "image/png" });
+// Uploads are checked against their first bytes: start each fake image with its real signature.
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const png = (bytes = 10) => {
+  const b = new Uint8Array(bytes).fill(7);
+  b.set(PNG_SIGNATURE);
+  return new Blob([b], { type: "image/png" });
+};
 
 await check("files: uploads are checked by slot, type, size and count, and reported by reason", async () => {
   const t = await claimLink();
@@ -555,17 +561,53 @@ await check("files: the contract names real payload fields, and the runtime need
   );
 });
 
+await check("files: a refused upload is one error for the agent, however often the screen retries its key; key errors are none", async () => {
+  const t = token((await withFiles.call("show_claim", {}, { conversationId: "c-up-key", subject: "user-3" })).url);
+  const send = (key: string) => {
+    const body = new FormData();
+    body.append("file", new Blob(["<html></html>"], { type: "image/png" }), "a.png");
+    body.append("key", key);
+    return filesHttp(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/photos`, { method: "POST", body }));
+  };
+  for (let i = 0; i < 3; i++) assert.equal(((await (await send("up-html-0001")).json()) as { reason: string }).reason, "file_type_mismatch");
+  assert.equal((await send("short")).status, 400, "a bad key");
+  const errors = (await withFiles.events("c-up-key")).filter((e) => e.kind === "error");
+  assert.deepEqual(errors.map((e) => (e.payload as { code: string }).code), ["file_type_mismatch"]);
+});
+
+await check("files: an upload is what its bytes say, not what it's named: a renamed non-image is refused", async () => {
+  const t = await claimLink();
+  const reason = async (r: Response) => [r.status, ((await r.json()) as { reason: string }).reason];
+  const as = (bytes: string | Uint8Array, type: string) => new Blob([bytes as BlobPart], { type });
+  assert.deepEqual(await reason(await put(t, as("<html><script>alert(1)</script></html>", "image/png"))), [400, "file_type_mismatch"], "HTML named .png");
+  assert.deepEqual(await reason(await put(t, as("%PDF-1.7 ...", "image/jpeg"), "a.jpg")), [400, "file_type_mismatch"], "a PDF named .jpg");
+  assert.deepEqual(await reason(await put(t, as("BM some bitmap", "image/bmp"), "a.bmp")), [400, "file_type_mismatch"], "image/* covers images we can check");
+  // A real image under the wrong image type is kept, with the type its bytes show.
+  const webp = new Uint8Array([...new TextEncoder().encode("RIFF"), 0, 0, 0, 0, ...new TextEncoder().encode("WEBPVP8 ")]);
+  const res = await put(t, as(webp, "image/jpeg"), "photo.jpg");
+  assert.equal(res.status, 200);
+  assert.equal(((await res.json()) as { file: { type: string } }).file.type, "image/webp");
+  const heic = new Uint8Array([0, 0, 0, 24, ...new TextEncoder().encode("ftypheic"), 0, 0, 0, 0]);
+  const res2 = await put(t, as(heic, "image/heic"), "IMG_0001.HEIC");
+  assert.equal(((await res2.json()) as { file: { type: string } }).file.type, "image/heic");
+  // Some HEIC files declare major brand "mif1", with "heic" among their compatible brands.
+  const mif1 = new Uint8Array([0, 0, 0, 28, ...new TextEncoder().encode("ftypmif1"), 0, 0, 0, 0, ...new TextEncoder().encode("mif1miafheic")]);
+  assert.equal(((await (await put(await claimLink(), as(mif1, "image/heic"), "IMG_0002.HEIC")).json()) as { file: { type: string } }).file.type, "image/heic");
+  const avif = new Uint8Array([0, 0, 0, 24, ...new TextEncoder().encode("ftypavif"), 0, 0, 0, 0, ...new TextEncoder().encode("mif1")]);
+  assert.equal(((await (await put(await claimLink(), as(avif, "image/avif"), "a.avif")).json()) as { file: { type: string } }).file.type, "image/avif");
+});
+
 await check("files: served only to their user's links, safely, and removable", async () => {
   const a = await claimLink();
   const b = token((await withFiles.call("show_claim", {}, { conversationId: "c12", subject: "user-5" })).url);
-  const { file } = (await (await put(a, png(5))).json()) as { file: { id: string } };
+  const { file } = (await (await put(a, png(12))).json()) as { file: { id: string } };
   const url = (t: string) => `https://ui.example.com/api/ui/sessions/${t}/files/${file.id}`;
   const got = await filesHttp(new Request(url(a)));
   assert.equal(got.status, 200);
   assert.equal(got.headers.get("content-type"), "image/png");
   assert.equal(got.headers.get("x-content-type-options"), "nosniff");
   assert.match(got.headers.get("content-security-policy") ?? "", /sandbox/);
-  assert.equal((await got.arrayBuffer()).byteLength, 5);
+  assert.equal((await got.arrayBuffer()).byteLength, 12);
   assert.equal((await filesHttp(new Request(url(b)))).status, 404, "another user's link can't read it, even with the ID");
   assert.equal((await filesHttp(new Request(url(b), { method: "DELETE" }))).status, 404, "or delete it");
   assert.equal((await filesHttp(new Request(url(a), { method: "DELETE" }))).status, 200);

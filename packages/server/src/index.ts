@@ -129,7 +129,7 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     },
   );
 
-  // Uploads are multipart, with the file in a field named "file". The exact limit is per slot (checked by
+  // Uploads are multipart, with the file in a field named "file" and an optional retry "key". The exact limit is per slot (checked by
   // the runtime); this cap only stops bodies bigger than any slot accepts before they're read.
   app.post(
     "/sessions/:token/files/:slot",
@@ -141,10 +141,13 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
       const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>);
       const file = body.file;
       if (!(file instanceof File)) return c.json({ error: "invalid_file", reason: "no_file", message: "Send the file in a multipart field named \"file\"" }, 400);
+      // The screen's retry key for this file: the same upload sent twice is stored once.
+      if (body.key !== undefined && typeof body.key !== "string") return c.json({ error: "invalid_payload", message: "The upload key must be a string" }, 400);
       const ref = await ui.upload(c.req.param("token"), c.req.param("slot"), {
         name: file.name,
         type: file.type,
         bytes: new Uint8Array(await file.arrayBuffer()),
+        ...(body.key !== undefined ? { key: body.key } : {}),
       });
       return c.json({ file: ref });
     },
