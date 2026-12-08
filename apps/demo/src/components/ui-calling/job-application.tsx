@@ -122,7 +122,7 @@ export function JobApplication({ messages }: { messages?: Partial<JobApplication
 
 /** The steps. Answers live in state until each step is saved with its event, so going back never loses them. */
 function Steps({ data, t }: { data: Data; t: JobApplicationMessages }) {
-  const { emit, locale, upload, removeFile, fileUrl } = useSurface(jobApplication);
+  const { emit, locale, upload, removeFile, fileUrl, reportError } = useSurface(jobApplication);
   const [name, setName] = useState(data.draft.name);
   const [town, setTown] = useState(data.draft.town);
   const [days, setDays] = useState<Day[]>(data.draft.days);
@@ -235,6 +235,7 @@ function Steps({ data, t }: { data: Data; t: JobApplicationMessages }) {
             upload={(f) => upload("document", f)}
             remove={removeFile}
             fileUrl={fileUrl}
+            report={reportError}
             locale={locale}
           />
         </Section>
