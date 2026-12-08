@@ -8,7 +8,7 @@ This guide is for people and coding agents adding surfaces to a product. Print i
 
 **Starting from a task?** The recipes give the whole answer for one job: a form with several steps, a photo upload, picking a slot that can fill up, linking a WhatsApp user, and more. List them with `npx ui-calling guide recipes` and print one with `npx ui-calling guide <recipe>`. This guide holds the rules and the reference they build on.
 
-> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai`, `/bedrock`, `/adk` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono @hono/node-server tsx` for the API server).
+> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai`, `/bedrock`, `/adk` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono@^5 @hono/node-server tsx` for the API server).
 
 ## Mental model: three files per surface
 

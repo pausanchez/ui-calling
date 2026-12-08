@@ -31,6 +31,11 @@ rmSync(tmp, { recursive: true, force: true });
 // npm 11 rewrites a bin path that starts with "./" on publish, with a warning that it "was invalid and removed".
 const cliPkg = JSON.parse(readFileSync(join(root, "packages/cli/package.json"), "utf8"));
 for (const [name, path] of Object.entries(cliPkg.bin)) assert.ok(!path.startsWith("./"), `bin ${name}: write "${path.slice(2)}", not "${path}"`);
+// init asks Vite apps for hono: a major @ui-calling/server doesn't accept installs a second copy, and the generated
+// API server stops typechecking (UIC-21). The CLI's list must follow the server's range.
+const serverHono = JSON.parse(readFileSync(join(root, "packages/server/package.json"), "utf8")).dependencies.hono;
+const cliHono = readFileSync(cli, "utf8").match(/const HONO_MAJORS = \[([^\]]*)\]/)[1];
+assert.deepEqual(cliHono.split(",").map(Number), [...serverHono.matchAll(/\^(\d+)/g)].map((m) => Number(m[1])), `HONO_MAJORS in the CLI must list the majors of @ui-calling/server's hono range (${serverHono})`);
 try {
   // `new` on its own, in three layouts (no ui-calling.json).
   for (const [name, args] of [
@@ -130,6 +135,10 @@ try {
   });
   const viteOut = run(vite, "init");
   assert.match(viteOut, /npm run dev:api/);
+  assert.match(viteOut, /npm install [^\n]*hono@\^5 /, "a hono major @ui-calling/server accepts, not latest");
+  assert.doesNotMatch(viteOut, /isn't one @ui-calling\/server accepts/);
+  const oldHono = project("init-vite-old-hono", { scripts: { dev: "vite" }, dependencies: { hono: "^3.12.0" }, devDependencies: { vite: "7" } }, ["src"]);
+  assert.match(run(oldHono, "init"), /Your hono \(\^3\.12\.0\) isn't one @ui-calling\/server accepts \(4\.x or 5\.x\)[^\n]*npm install hono@\^5/);
   assert.match(read("init-vite", "server/ui.ts"), /http:\/\/localhost:5173/);
   assert.match(read("init-vite", "server/store.ts"), /\.ui-calling\/dev\.db/, "a clean install doesn't wipe the dev database");
   assert.match(read("init-vite", "server/index.ts"), /from "\.\/ui"/);

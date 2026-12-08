@@ -425,6 +425,10 @@ function setUpReactRouter({ runtime, screen, done, todo }) {
 const OWN_SERVER = { "@remix-run/dev": "Remix", "@tanstack/react-start": "TanStack Start", "@sveltejs/kit": "SvelteKit", astro: "Astro", nuxt: "Nuxt", "vike": "Vike" };
 // Node servers: the API mounts with uiCallingNodeHandler, and the screens need a bundle of their own.
 const NODE_SERVER = { express: "Express", fastify: "Fastify", koa: "Koa" };
+// The hono majors @ui-calling/server accepts (its package.json; scripts/test-cli.mjs keeps the two in step). The API
+// server's Hono app must be the same copy as the server package's: a second major installs twice and fails to typecheck.
+const HONO_MAJORS = [4, 5];
+const HONO = `hono@^${Math.max(...HONO_MAJORS)}`;
 
 /** The port in the dev script (`--port 5320`, `-p 3001`), if it names one. */
 function devScriptPort(pkg) {
@@ -591,10 +595,14 @@ function init() {
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
   const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : [];
   const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg", "@types/pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
-  const missing = wanted.filter((d) => !deps[d]);
+  const missing = wanted.filter((d) => !deps[d]).map((d) => (d === "hono" ? HONO : d));
   const steps = [];
   if (missing.length) {
     steps.push(`${pm} ${missing.join(" ")}`);
+  }
+  const honoMajor = Number(deps.hono?.match(/\d+/)?.[0]);
+  if (Number.isInteger(honoMajor) && !HONO_MAJORS.includes(honoMajor)) {
+    steps.push(`Your hono (${deps.hono}) isn't one @ui-calling/server accepts (${HONO_MAJORS.map((m) => `${m}.x`).join(" or ")}), so two copies would be installed and the API server won't typecheck: ${pm} ${HONO}`);
   }
   if (postgres) {
     steps.push(
