@@ -709,7 +709,9 @@ export const useSurfaceName = useSurfaceSession;
  * goes to the previous step instead of closing the screen.
  *
  * - `steps` is the path the user will see now (leave out steps that don't apply). If the current step
- *   drops out of it, the step that took its place is shown.
+ *   drops out of it, the step that took its place is shown. It must not be empty: that throws, and
+ *   `SurfaceProvider`'s error boundary shows the user its generic error screen and sends the agent an
+ *   `error` event with `source: "render"`.
  * - `initial` is where to start, usually the furthest step saved in your draft (`data.draft.step`).
  * - After a reload the step comes back from history. Opened fresh on a later step, the earlier steps are
  *   added behind it, so Back goes to them.
@@ -717,6 +719,8 @@ export const useSurfaceName = useSurfaceSession;
  *   const { step, index, count, go, next, back } = useSurfaceSteps(path, { initial: data.draft.step });
  */
 export function useSurfaceSteps<S extends string>(steps: readonly S[], options: { initial: S; key?: string }) {
+  // A screen with no steps is a bug: say so here rather than render `step` as undefined.
+  if (steps.length === 0) throw new Error("useSurfaceSteps: the path is empty; pass at least one step");
   const key = options.key ?? "uiCallingStep";
   // The step, and where it sat in the path: if the step drops out of the path, its place is shown instead.
   const [pos, setPos] = useState(() => {
@@ -726,8 +730,7 @@ export function useSurfaceSteps<S extends string>(steps: readonly S[], options: 
   });
   const found = steps.indexOf(pos.step);
   const index = found === -1 ? Math.min(pos.index, steps.length - 1) : found;
-  // Typed S, as the built .d.ts says, also when this source is checked with `noUncheckedIndexedAccess`. An empty path
-  // makes it undefined: UIC-48.
+  // Never undefined: the path isn't empty (checked above), and index is within it. `as S` for `noUncheckedIndexedAccess`.
   const step = steps[index] as S;
 
   const path = useRef(steps);

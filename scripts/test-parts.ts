@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { MemoryStore, createUiCalling, defineSurface, event, implement, type FileSlot } from "@ui-calling/core";
-import { SurfaceActionError } from "@ui-calling/react";
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
+import { SurfaceActionError, useSurfaceSteps } from "@ui-calling/react";
 import { PHOTO_MAX_EDGE, discardUpload, type Discarded, fitWithin, jpegHasMetadata, keepOriginal, shouldDownscale } from "../packages/cli/registry/parts/photo-picker";
 
 // photo-picker: the size a photo is drawn at before uploading.
@@ -121,6 +123,17 @@ assert.equal(jpegHasMetadata(new Uint8Array([0x89, 0x50])), true, "not a JPEG");
   assert.equal(await discardUpload(dropped, upload, remove), true);
   assert.equal(await discardUpload(dropped, upload, remove), true, "already deleted: not_found is done");
   assert.ok((await upload(photo())).id, "nothing left behind");
+}
+
+// useSurfaceSteps: `step` is always one of the steps. An empty path throws instead of rendering `undefined` (UIC-48).
+{
+  const Steps = ({ path, initial }: { path: readonly string[]; initial: string }) => {
+    const nav = useSurfaceSteps(path, { initial });
+    return createElement("p", null, `${nav.step} ${nav.index + 1}/${nav.count}`);
+  };
+  assert.match(renderToString(createElement(Steps, { path: ["a", "b", "c"], initial: "b" })), /b 2\/3/);
+  assert.match(renderToString(createElement(Steps, { path: ["a", "c"], initial: "b" })), /a 1\/2/, "a step not in the path starts at the first");
+  assert.throws(() => renderToString(createElement(Steps, { path: [], initial: "a" })), /path is empty/);
 }
 
 console.log("parts: ok");

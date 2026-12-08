@@ -154,7 +154,7 @@ function Steps({ data }: { data: Data }) {
 
 ## Watch out
 
-- **Skip steps that don't apply** (no photos unless an item is damaged): pass only the steps the user will see, so "Step 2 of 4" is right. If a step drops out while the user is on it, `useSurfaceSteps` shows the one that took its place. The agent counts differently: `describe` and `summarize` name steps by their place in the full order ("Step 4 of 5: chose a pickup"), which stays true whichever steps this user skipped, so don't renumber them per user.
+- **Skip steps that don't apply** (no photos unless an item is damaged): pass only the steps the user will see, so "Step 2 of 4" is right. Keep at least one: an empty path makes `useSurfaceSteps` throw, and the user gets the generic error screen. If a step drops out while the user is on it, `useSurfaceSteps` shows the one that took its place. The agent counts differently: `describe` and `summarize` name steps by their place in the full order ("Step 4 of 5: chose a pickup"), which stays true whichever steps this user skipped, so don't renumber them per user.
 - **`abandoned` treats the waking event as the finish line.** A user who saves two steps and goes quiet gets "User stopped partway without finishing. Last step: …". See [follow-up-abandoned](follow-up-abandoned.md).
 - **The furthest step isn't a free pass.** A user can go back and change an answer so a later step is needed again (a reason changed to "damaged" now needs photos). Cap how far they can jump at the first step with a missing answer, as above, and check everything again in the last handler.
 - **A skipped step can be the saved one.** If the draft's step dropped out of the path, `path.indexOf` gives -1; count it by its place in the full order, as `saved` does above.
