@@ -103,7 +103,9 @@ function tsconfigText(file, seen = new Set()) {
   seen.add(file);
   // Without comments: a commented-out option isn't set.
   const t = readFileSync(file, "utf8").replace(/^\s*\/\*[\s\S]*?\*\//gm, "").replace(/^\s*\/\/.*$/gm, "");
-  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first.
+  // `"extends": "x"` or `["a", "b"]`, where b overrides a: so b's text comes first. tsc resolves each entry with its own
+  // bases before laying b over a, so a base both share, reached through b, also overrides a: reading it once, after b,
+  // gives that order (`seen` drops only later copies, which never win). scripts/test-cli.mjs checks it against tsc.
   const value = t.match(/"extends"\s*:\s*("[^"]+"|\[[^\]]*\])/)?.[1];
   const bases = value ? [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1]).reverse() : [];
   const parents = bases.map((base) => {
@@ -144,7 +146,8 @@ function workspaceTsconfig() {
  * How relative imports end, so the generated code compiles and runs where it lands:
  * - "": no extension, for bundlers (Next.js, Vite, React Router, and tsconfigs resolving like one, the project's own or,
  *   for a workspace member without one, the workspace's).
- * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module": "nodenext"`) and code tsc compiles.
+ * - "js": `./store.js`, for tsconfig.json resolving like Node (`"module"` or `"moduleResolution"` nodenext, node16, node18
+ *   or node20) and code tsc compiles.
  * - "ts": the file's own name (`./store.ts`). Node runs .ts files itself (type stripping) and only finds a file by its
  *   real name. Chosen when a Node-resolving tsconfig allows it (`allowImportingTsExtensions`,
  *   `rewriteRelativeImportExtensions`), or when a Node ESM project (`"type": "module"`, or `.mjs` files) has no
@@ -570,6 +573,11 @@ function init() {
     todo.push(`Imports name their .ts files, so Node runs ${serverLib}/ as it is (node server.mjs, with its type stripping). To typecheck, add a tsconfig.json with "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true and "allowImportingTsExtensions": true.`);
   }
   if (importStyle === "js") todo.push(JS_IMPORTS_HINT);
+  // `tsc --init` writes `"types": []`: the server code's `process` then fails to typecheck (TS2591).
+  const types = tsconfig.match(/"types"\s*:\s*\[([^\]]*)\]/)?.[1];
+  if (types !== undefined && !/"node"/.test(types)) {
+    todo.push(`tsconfig.json sets "types": [${types.trim()}] without "node": add "node" to it, or the server code's process.env won't typecheck.`);
+  }
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
@@ -632,6 +640,8 @@ function init() {
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
   const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : [];
   const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg", "@types/pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
+  // A TypeScript project typechecks the server code, which reads process.env: it needs Node's types.
+  if (tsconfig && !deps["@types/node"]) wanted.push("@types/node");
   const missing = wanted.filter((d) => !deps[d]).map((d) => (d === "hono" ? HONO : d));
   const steps = [];
   if (missing.length) {

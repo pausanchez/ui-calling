@@ -345,6 +345,38 @@ try {
   run(member, "new", "receipt-photo", "--server-dir", "server");
   assert.match(read("workspace/apps/web", "server/receipt-photo.server.ts"), /from "\.\.\/[^"]*receipt-photo\.surface";/);
   console.log("generated  node-esm, node-esm-no-tsconfig, node-esm-extends(-array), node-mjs (+2 surfaces each), init-vite-ts-ext, workspace member");
+  // tsconfig `extends`, read as tsc reads it (UIC-23). Two entries sharing a base: tsc resolves each entry with its
+  // bases, then lays them over each other in order, so the shared base reached through the last entry overrides the
+  // first entry (here: bundler, though the first entry says nodenext). tsc --showConfig is the reference.
+  const shared = project("extends-shared-base", { type: "module" }, [], {
+    "tsconfig.json": JSON.stringify({ extends: ["./a.json", "./b.json"], files: [] }),
+    "base.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler" } }),
+    "a.json": JSON.stringify({ extends: "./base.json", compilerOptions: { module: "nodenext", moduleResolution: "nodenext" } }),
+    "b.json": JSON.stringify({ extends: "./base.json", compilerOptions: { strict: true } }),
+  });
+  const shown = JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: shared }).toString());
+  assert.equal(shown.compilerOptions.moduleResolution, "bundler", "tsc's own reading of the fixture");
+  run(shared, "init", "--framework", "other");
+  assert.match(read("extends-shared-base", "server/ui.ts"), /from "\.\/store";/, "bundler: no extension, as tsc resolves it");
+  // Swapped, the first entry's own settings come last and win: nodenext, so .js.
+  writeFileSync(join(shared, "tsconfig.json"), JSON.stringify({ extends: ["./b.json", "./a.json"], files: [] }));
+  assert.equal(JSON.parse(execFileSync(join(root, "node_modules/.bin/tsc"), ["--showConfig"], { cwd: shared }).toString()).compilerOptions.moduleResolution, "nodenext");
+  run(shared, "init", "--framework", "other", "--force");
+  assert.match(read("extends-shared-base", "server/ui.ts"), /from "\.\/store\.js";/);
+  // An `extends` package that isn't installed adds nothing and doesn't throw: the file's own options still count.
+  const missingBase = project("extends-missing-package", { type: "module" }, [], {
+    "tsconfig.json": JSON.stringify({ extends: ["@tsconfig/not-installed", "./missing.json"], compilerOptions: { module: "nodenext", moduleResolution: "nodenext" } }),
+  });
+  run(missingBase, "init", "--framework", "other");
+  assert.match(read("extends-missing-package", "server/ui.ts"), /from "\.\/store\.js";/);
+  // tsc --init writes `"types": []`: init says to add "node" (process.env in the server code), and installs its types.
+  const initTs = project("init-tsc-init", { type: "module" }, [], {
+    "tsconfig.json": '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [],\n    "exactOptionalPropertyTypes": true\n  }\n}\n',
+  });
+  const initTsOut = run(initTs, "init", "--framework", "other");
+  assert.match(initTsOut, /"types": \[\] without "node"/);
+  assert.match(initTsOut, /npm install [^\n]*@types\/node/);
+  console.log("generated  extends-shared-base (both orders, as tsc --showConfig), extends-missing-package, init-tsc-init");
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
@@ -391,6 +423,8 @@ try {
   // .ts imports typecheck only with allowImportingTsExtensions, as in those projects.
   writeFileSync(join(tmp, "tsconfig.node-esm.json"), JSON.stringify({ extends: "../tsconfig.json", compilerOptions: { allowImportingTsExtensions: true }, include: nodeEsm }));
   execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.node-esm.json")], { cwd: root, stdio: "inherit" });
+  // And with the strict options `tsc --init` sets (UIC-22): exactOptionalPropertyTypes, noUncheckedIndexedAccess.
+  for (const p of ["tsconfig.json", "tsconfig.node-esm.json"]) execFileSync("node", [join(root, "scripts/typecheck-strict.mjs"), join(tmp, p)], { cwd: root, stdio: "inherit" });
   console.log("ok         init and new produce code that typechecks in every layout");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
