@@ -162,7 +162,17 @@ How: Twilio can't replace part of a message at a sentence end. A `preemptible` m
 
 `aheadMs` (an option of `conversationRelay`, default 2500) changes how much. Don't go much below 2500: text to speech needs about 2 s from receiving a sentence before it can play all of it. With less, a call played the sentence's first word, then stopped for up to 1.7 s while it made the rest. The estimate is tuned to Twilio's Spanish voice; for a much slower or faster one, `aheadSentences: 2` keeps two sentences at Twilio instead, whatever their length (a comment can then wait for two long ones; 1 clipped sentence starts on a call). Pass one or the other, once per relay. A comment also stops a reply that ended but still has sentences waiting here; a newer reply that hasn't started playing goes before it.
 
-**A turn's first words.** At the start of a turn Twilio has nothing to play, and its text to speech splits at a comma: "Vale, veinte euros de más…" played "Vale," at once, then stopped for 0.35–1.7 s on real calls while it made the rest. `joinOpener: true` (an option of `conversationRelay`, off by default while a blind call test compares it) drops the comma after an opening one or two words in the first sentence of each message, so the clause is made in one go: no gap, but the turn starts later, by about as long as the gap was. It goes by word count and punctuation, not a word list, so it works in any language that spaces its words. `reply.text` keeps the model's comma.
+**A turn's first words.** At the start of a turn Twilio has nothing to play, and its text to speech splits at a
+comma: "Vale, veinte euros de más…" played "Vale," at once, then stopped for 0.35–1.7 s on real calls while it made
+the rest. `joinOpener: true` (an option of `conversationRelay`, off by default while a blind call test compares it)
+drops the comma after an opening one or two words, only in the first sentence sent while nothing of ours is playing
+or queued at Twilio. The clause is made in one go: no gap, but the first audio comes 0.7–2 s later (estimated from
+the recorded call). So it only joins when the clause after the opener has at most 10 words (`{ maxWords }` changes
+it), and never after an opener ending in a number ("12, 13 y 14") or one whose word comes again next ("No, no te…").
+It goes by word count and punctuation, not a word list: it works in languages that use the ASCII comma and leaves
+other scripts alone. `reply.text` keeps the model's comma; keep it in your history when nothing was cut. `onOpener`
+reports each turn that starts with an opener, joined or not (also with the option off), with the clause's length:
+log it next to when the turn's audio started.
 
 A newer `reply()` while the previous one still plays (the follow-up after a tool call) queues behind it, so the agent never cuts its own sentence.
 

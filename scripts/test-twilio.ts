@@ -13,6 +13,7 @@ import {
   heardText,
   speakScreenEvents,
   startCall,
+  type OpenerInfo,
   type RelayPacing,
   type RelayReply,
   type ScreenEventsTurn,
@@ -41,12 +42,13 @@ const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
  * otherwise; the default pacing needs `mock.timers` and a tick between events.
  */
 function fakeCall(
-  opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitMs?: number; greeting?: boolean; gaps?: boolean; pacing?: RelayPacing; joinOpener?: boolean } = {},
+  opts: { quietMs?: number; audioTimeoutMs?: number; answerWaitMs?: number; greeting?: boolean; gaps?: boolean; pacing?: RelayPacing; joinOpener?: boolean | { maxWords?: number } } = {},
 ) {
   const sent: any[] = [];
   const prompts: string[] = [];
   const interrupts: { heard: string; reply?: RelayReply }[] = [];
   const preempted: { heard: string; reply: RelayReply }[] = [];
+  const openers: OpenerInfo[] = [];
   /** Twilio's messages: their text, segments played, and how many it will play once a newer one dropped the rest. */
   const audio: { text: string; closed: boolean; done: number; limit?: number; preemptible?: boolean }[] = [];
   let agentOn = false;
@@ -84,6 +86,7 @@ function fakeCall(
     audioTimeoutMs: opts.audioTimeoutMs,
     answerWaitMs: opts.answerWaitMs ?? 0,
     joinOpener: opts.joinOpener,
+    onOpener: (o) => openers.push(o),
     ...(opts.pacing ?? { aheadSentences: 2 }),
   });
   const twilio = (msg: any) => {
@@ -142,7 +145,7 @@ function fakeCall(
     played("Hola. Esta es la prueba de los comentarios de la pantalla.");
     speaking("agent", false);
   }
-  return { relay, sent, prompts, interrupts, preempted, twilio, speaking, tokens, played, stall, next, playAll, heard, toTwilio };
+  return { relay, sent, prompts, interrupts, preempted, openers, twilio, speaking, tokens, played, stall, next, playAll, heard, toTwilio };
 }
 
 /**
@@ -386,13 +389,14 @@ await check("say preempt: stops the reply, drops what it hadn't sent, and queues
 });
 
 await check("joinOpener: a turn's short opener goes with its sentence, so Twilio says it in one go (UIC-17)", async () => {
-  // Off by default: the comma stays, and Twilio says "Vale," on its own, then makes the rest.
+  // Off by default: the comma stays, and Twilio says "Vale," on its own, then makes the rest. onOpener still says so.
   const off = fakeCall();
   const o = off.relay.reply();
   o.write("Vale, veinte euros de más en tu factura. Lo miro. ");
   o.end();
   off.playAll();
   assert.deepEqual(off.heard.slice(0, 2), ["Vale,", " veinte euros de más en tu factura."]);
+  assert.deepEqual(off.openers, [{ opener: "Vale", clauseWords: 7, joined: false, skipped: "off" }]);
 
   const c = fakeCall({ joinOpener: true });
   const r = c.relay.reply();
@@ -403,31 +407,70 @@ await check("joinOpener: a turn's short opener goes with its sentence, so Twilio
   // Only the turn's first sentence: later ones keep their commas (Twilio has audio to play while it makes them).
   assert.deepEqual(c.tokens(), ["Vale veinte euros de más en tu factura.", "Vale, lo miro, un momento.", "|"]);
   assert.equal(r.text, "Vale, veinte euros de más en tu factura. Vale, lo miro, un momento.", "the model's text keeps its comma");
+  assert.deepEqual(c.openers, [{ opener: "Vale", clauseWords: 7, joined: true }]);
   c.playAll();
   assert.equal(c.heard[0], "Vale veinte euros de más en tu factura.", "one segment: no gap after the opener");
 
-  // Two words, opening punctuation, any language; a say() starts a message too.
+  // Two words, opening punctuation, any language; a woken say() starts a turn too.
   const cases: [string, string][] = [
     ["Muy bien, ya lo tengo.", "Muy bien ya lo tengo."],
     ["¡Perfecto, Laura te llama hoy!", "¡Perfecto Laura te llama hoy!"],
     ["Okay, your refund is on its way.", "Okay your refund is on its way."],
     ["«Entendido», te lo devuelvo.", "«Entendido», te lo devuelvo."],
     ["Sure, «Acme Store» has it.", "Sure «Acme Store» has it."],
+    ["Hola, María, ya lo tengo.", "Hola María, ya lo tengo."],
     // Unchanged: three words, no comma, a decimal comma, a comma with nothing after it, a one-word sentence.
     ["Lo siento mucho, ya lo miro.", "Lo siento mucho, ya lo miro."],
     ["Tu pedido llega hoy, a las cinco.", "Tu pedido llega hoy, a las cinco."],
     ["Son 1,5 kilos.", "Son 1,5 kilos."],
     ["Vale,", "Vale,"],
     ["Vaya.", "Vaya."],
+    // Unchanged, or the meaning changes: the opener's word again ("No no" reads as a double negative), a list of numbers.
+    ["No, no te hemos cobrado dos veces.", "No, no te hemos cobrado dos veces."],
+    ["Sí, sí, claro.", "Sí, sí, claro."],
+    ["12, 13 y 14 de octubre están libres.", "12, 13 y 14 de octubre están libres."],
+    ["1, 2 y 3 son tus opciones.", "1, 2 y 3 son tus opciones."],
+    ["Opción 2, la más barata.", "Opción 2, la más barata."],
   ];
   for (const [said, sent] of cases) {
     const d = fakeCall({ joinOpener: true });
     await d.relay.say(said);
     assert.equal(d.tokens()[0], sent, said);
   }
+
+  // A long clause after the opener would make the caller wait for all of it: past maxWords (default 10), not joined.
+  const LONG = "Vale, he revisado tu factura de octubre y veo que el cobro duplicado ya está anulado.";
+  const g = fakeCall({ joinOpener: true });
+  await g.relay.say(LONG);
+  assert.equal(g.tokens()[0], LONG);
+  assert.deepEqual(g.openers, [{ opener: "Vale", clauseWords: 15, joined: false, skipped: "long" }]);
+  const h = fakeCall({ joinOpener: { maxWords: 20 } });
+  await h.relay.say(LONG);
+  assert.equal(h.tokens()[0], LONG.replace("Vale,", "Vale"));
 });
 
-await check("joinOpener: preempt and cutIn work as without it; heard is what was sent", async () => {
+await check("joinOpener: only at a turn's start; a follow-up or a comment queued behind our audio keeps its comma", async () => {
+  const c = fakeCall({ joinOpener: true });
+  const r = c.relay.reply();
+  r.write("Vale, lo miro ahora mismo. Un momento. ");
+  r.end();
+  c.next(); // the audio starts
+  // The follow-up after a tool call, and a comment: Twilio has audio to play while it makes them.
+  const f = c.relay.reply();
+  f.write("Bueno, ya lo tengo. ");
+  f.end();
+  await c.relay.say("Perfecto, ya veo la foto.");
+  assert.deepEqual(c.tokens(), ["Vale lo miro ahora mismo.", "Un momento.", "|", "Bueno, ya lo tengo.", "|", "Perfecto, ya veo la foto.", "|"]);
+  assert.deepEqual(c.openers.map((o) => o.opener), ["Vale"], "only the turn's start is reported");
+  // Once all of it has played, the next turn starts cold again.
+  c.playAll();
+  const n = c.relay.reply();
+  n.write("Vale, te lo mando. ");
+  n.end();
+  assert.equal(c.tokens().at(-2), "Vale te lo mando.");
+});
+
+await check("joinOpener: preempt, cutIn and interrupts work as without it; heard is what was sent", async () => {
   for (const joinOpener of [false, true]) {
     const c = fakeCall({ joinOpener });
     const r = c.relay.reply();
@@ -439,10 +482,10 @@ await check("joinOpener: preempt and cutIn work as without it; heard is what was
     const first = joinOpener ? "Vale tengo tu caso." : "Vale, tengo tu caso.";
     assert.equal(r.heard, `${first} Laura, la de facturación, te llamará hoy. Mientras tanto, revisa tu correo. —`);
     await p;
-    const comment = joinOpener ? "Perfecto ya veo la factura." : "Perfecto, ya veo la factura.";
-    assert.deepEqual(c.tokens(), [first, "Laura, la de facturación, te llamará hoy.", "Mientras tanto, revisa tu correo.", "|", comment, "|"]);
+    // The comment is queued behind what Twilio has: not a turn's start, so it keeps its comma.
+    assert.deepEqual(c.tokens(), [first, "Laura, la de facturación, te llamará hoy.", "Mientras tanto, revisa tu correo.", "|", "Perfecto, ya veo la factura.", "|"]);
     c.playAll();
-    assert.equal(c.heard.at(-1), joinOpener ? comment : " ya veo la factura.");
+    assert.equal(c.heard.at(-1), " ya veo la factura.");
     assert.ok(!c.heard.some((h) => h.includes("otra cosa")), "nothing held ever plays");
 
     const d = fakeCall({ joinOpener });
@@ -451,13 +494,7 @@ await check("joinOpener: preempt and cutIn work as without it; heard is what was
     d.next();
     assert.equal(await d.relay.say("Espera, corto.", { cutIn: true }), true);
     assert.equal(s.stopped, true);
-    assert.deepEqual(d.tokens(), [
-      joinOpener ? "Vale una frase larga." : "Vale, una frase larga.",
-      "Otra más.",
-      "|",
-      joinOpener ? "Espera corto." : "Espera, corto.",
-      "|",
-    ]);
+    assert.deepEqual(d.tokens(), [joinOpener ? "Vale una frase larga." : "Vale, una frase larga.", "Otra más.", "|", "Espera, corto.", "|"]);
 
     // An interrupt in the joined opener: what the caller heard, matched by letters, though Twilio has no comma.
     const e = fakeCall({ joinOpener });
@@ -916,11 +953,12 @@ await check("default pacing with joinOpener: the joined opener paces, and a pree
     await c.relay.say("Perfecto, ya veo la foto.", { preempt: true });
     assert.equal(r.stopped, true);
     assert.equal(c.preempted[0]!.heard, heardText(had.join(" ")));
-    assert.deepEqual(c.tokens(), [...had, "|", "Perfecto ya veo la foto.", "|"]);
+    // Queued behind what Twilio has: it keeps its comma.
+    assert.deepEqual(c.tokens(), [...had, "|", "Perfecto, ya veo la foto.", "|"]);
     mock.timers.tick(30_000);
     c.playAll();
-    assert.deepEqual(c.tokens(), [...had, "|", "Perfecto ya veo la foto.", "|"], "the pacing timer sends nothing after");
-    assert.equal(c.heard.at(-1), "Perfecto ya veo la foto.");
+    assert.deepEqual(c.tokens(), [...had, "|", "Perfecto, ya veo la foto.", "|"], "the pacing timer sends nothing after");
+    assert.equal(c.heard.at(-1), " ya veo la foto.");
   }),
 );
 
