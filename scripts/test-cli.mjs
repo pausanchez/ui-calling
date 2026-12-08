@@ -248,6 +248,36 @@ try {
   assert.match(read("init-express-nodenext", "server/ui.ts"), /from "\.\/shift-picker\.server\.js";/);
   assert.match(read("init-express-nodenext", "ui-calling/shift-picker.tsx"), /from "\.\/shift-picker\.surface\.js";/);
   assert.match(read("init-express-nodenext", "ui-calling/surface-screen.tsx"), /from "\.\/shift-picker\.js";/);
+  // Node ESM without a bundler: Node runs the server's .ts files itself (type stripping) and finds a module only by its
+  // real file name, so imports name their .ts/.tsx files. With the app's tsconfig, and with none at all.
+  const nodeEsm = [];
+  for (const [name, files] of [
+    ["node-esm", { "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext", moduleResolution: "nodenext", allowImportingTsExtensions: true, noEmit: true } }) }],
+    ["node-esm-no-tsconfig", {}],
+  ]) {
+    const dir = project(name, { type: "module", devDependencies: { vite: "7" } }, [], files);
+    const out = run(dir, "init", "--framework", "other");
+    if (!files["tsconfig.json"]) assert.match(out, /allowImportingTsExtensions/, "says how to typecheck .ts imports");
+    run(dir, "new", "my-case");
+    run(dir, "new", "intake", "--template", "steps");
+    // `export const case` doesn't parse; `Card` would clash with the screen's own import.
+    assert.match(fails(dir, "new", "case"), /reserves/);
+    assert.match(fails(dir, "new", "card"), /clashes with a name/);
+    assert.match(read(name, "server/ui.ts"), /from "\.\/store\.ts";/);
+    assert.match(read(name, "server/ui.ts"), /from "\.\/my-case\.server\.ts";/);
+    assert.match(read(name, "server/intake.server.ts"), /from "\.\.\/ui-calling\/intake\.surface\.ts";/);
+    assert.match(read(name, "ui-calling/surface-screen.tsx"), /from "\.\/intake\.tsx";/);
+    assert.match(read(name, "ui-calling/intake.tsx"), /from "\.\/parts\/step-bar\.tsx";/);
+    // What Node does: every relative import is a file that exists under exactly that name.
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : /\.tsx?$/.test(e.name) ? [join(d, e.name)] : []));
+    for (const f of walk(dir)) {
+      for (const [, p] of readFileSync(f, "utf8").matchAll(/from "(\.\.?\/[^"]+)"/g)) {
+        if (!p.endsWith(".css")) assert.ok(existsSync(join(f, "..", p)) && /\.tsx?$/.test(p), `${f.slice(tmp.length + 1)} imports "${p}", which Node can't load`);
+      }
+    }
+    nodeEsm.push(name);
+  }
+  console.log(`generated  ${nodeEsm.join(", ")} (+2 surfaces each)`);
   const bare = project("init-bare", {});
   assert.match(run(bare, "init"), /using the generic setup/);
   console.log("generated  init-express, init-express-nodenext, init-bare");
@@ -289,8 +319,11 @@ try {
   assert.match(printed, /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\/scripts\/test-guarantees\.ts/);
   console.log(`ok         ${recipes.length} recipes listed, printed, and their links resolve`);
 
-  writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts", "./**/*.tsx"] }));
+  writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts", "./**/*.tsx"], exclude: nodeEsm }));
   execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.json")], { cwd: root, stdio: "inherit" });
+  // .ts imports typecheck only with allowImportingTsExtensions, as in those projects.
+  writeFileSync(join(tmp, "tsconfig.node-esm.json"), JSON.stringify({ extends: "../tsconfig.json", compilerOptions: { allowImportingTsExtensions: true }, include: nodeEsm }));
+  execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.node-esm.json")], { cwd: root, stdio: "inherit" });
   console.log("ok         init and new produce code that typechecks in every layout");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
