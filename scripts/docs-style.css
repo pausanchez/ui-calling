@@ -119,5 +119,10 @@ th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; colo
 .source { margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.85rem; }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 main img { max-width: 100%; height: auto; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; }
-/* The README banner is the home page's h1 and draws its own frame. */
-main h1 picture img { display: block; border: 0; border-radius: 0; }
+/* The README banner (the home page's h1) and the loop diagram draw their own frames. */
+main picture img { border: 0; border-radius: 0; }
+main h1 picture img { display: block; }
+/* README's centred header (links row, badges, the Preview line): GitHub's align="center", kept full width here. */
+main [align="center"], main [align="center"] p { text-align: center; max-width: none; }
+main [align="center"] p { margin: 12px 0; }
+main [align="center"] a img { border: 0; border-radius: 0; vertical-align: middle; }

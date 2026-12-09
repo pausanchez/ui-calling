@@ -17,11 +17,13 @@ mkdirSync(out, { recursive: true });
 const TAGLINE = ["Send a screen from any chat or phone call.", "Your agent hears what happens on it."];
 const SANS = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif`;
 
-// Same values as --brand-* and --signal-* in scripts/docs-style.css.
+// Same values as --brand-* and --signal-* in scripts/docs-style.css (surface: --surface; signalFg: --signal-700 and
+// --signal-400, the amber that's safe for text).
 const THEMES = {
-  light: { bg: "#f3faf7", line: "#cfe6dc", fg: "#10201a", muted: "#4f6159", accent: "#00785f", signal: "#f0a020" },
-  dark: { bg: "#0d1412", line: "#1f3029", fg: "#e6efeb", muted: "#93a49c", accent: "#3fcf9f", signal: "#f5b13d" },
+  light: { bg: "#f3faf7", surface: "#ffffff", line: "#cfe6dc", fg: "#10201a", muted: "#4f6159", accent: "#00785f", signal: "#f0a020", signalFg: "#9a5b00", onSignal: "#10201a" },
+  dark: { bg: "#0d1412", surface: "#141d1a", line: "#1f3029", fg: "#e6efeb", muted: "#93a49c", accent: "#3fcf9f", signal: "#f5b13d", signalFg: "#f5b13d", onSignal: "#0d1412" },
 };
+const MONO = `ui-monospace, 'SF Mono', Menlo, Consolas, monospace`;
 
 // The symbol, on a 64×64 grid: the screen, its button, and two signal arcs leaving it.
 const symbol = (t) => `<g fill="none" stroke-linecap="round" stroke-linejoin="round">
@@ -89,6 +91,64 @@ for (const [name, t] of Object.entries(THEMES)) {
     `ui-calling: ${TAGLINE.join(" ")}`,
   );
 }
+
+// The README's loop diagram: one column of steps down a rail, so it stays legible when GitHub scales it to a
+// phone (560 units shown at ~343 px: main lines ~13 px, details ~12 px, tags ~10 px). Green is what the agent sends, amber
+// what comes back from the screen, as on the docs site. Lines are wrapped here by hand: SVG text doesn't wrap.
+const LOOP = [
+  { by: "agent", tag: "Agent calls a tool", lines: [["mono", "show_order_return({ order_id })"], ["detail", "Gets a link: an opaque token, bound to"], ["detail", "this conversation and this user, that expires"]] },
+  { by: "agent", tag: "Chat", lines: [["main", "“Let's start your return”"]], button: "Start return" },
+  { by: "screen", tag: "User opens the link", lines: [["main", "Data loads on the server"], ["detail", "Only what this user may see"]] },
+  { by: "screen", tag: "Screen events", lines: [["main", "Picks items, gives a reason"], ["detail", "Recorded quietly, step by step"]] },
+  { by: "screen", tag: "15 minutes idle · wakes the agent", wake: true, lines: [["main", "“User stopped partway… Step 2 of 5”"]] },
+  { by: "agent", tag: "Agent writes first", lines: [["main", "“Want to send the photos later?”"]] },
+];
+// README.md uses this as the diagram's alt text, word for word: scripts/test-cli.mjs checks it against loop.svg's title.
+const LOOP_ALT =
+  "The loop: the agent calls show_order_return({ order_id }) and gets a link, an opaque token bound to this conversation and this user, that expires. The chat shows a Start return button. The user opens it and the server loads only what they may see. Picking items and giving a reason are recorded quietly, step by step. After 15 minutes idle, “User stopped partway… Step 2 of 5” wakes the agent, which writes first: “Want to send the photos later?”";
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function loop(t) {
+  const W = 560, X = 76, CW = W - X - 20, GAP = 22, LINE = { mono: 30, main: 30, detail: 27 };
+  let y = 20;
+  const parts = [];
+  LOOP.forEach((s, i) => {
+    const colour = s.by === "agent" ? t.accent : t.signal;
+    const tagColour = s.by === "agent" ? t.accent : t.signalFg;
+    const h = 46 + s.lines.reduce((n, [k]) => n + LINE[k], 0) + (s.button ? 52 : 0) + 10;
+    const cy = y + 30;
+    // The rail down to the next step's dot, ending in an arrowhead.
+    if (i < LOOP.length - 1) {
+      const end = y + h + GAP + 30 - 20;
+      parts.push(
+        `<path d="M40 ${cy + 20}V${end}M33 ${end - 7}l7 7 7-7" fill="none" stroke="${t.line}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    parts.push(
+      `<circle cx="40" cy="${cy}" r="15" fill="${colour}"/>`,
+      `<text x="40" y="${cy + 6}" text-anchor="middle" font-family="${SANS}" font-size="16" font-weight="700" fill="${s.by === "agent" ? t.bg : t.onSignal}">${i + 1}</text>`,
+      `<rect x="${X}" y="${y}" width="${CW}" height="${h}" rx="14" fill="${t.surface}" stroke="${s.wake ? t.signal : t.line}" stroke-width="${s.wake ? 3 : 2}"/>`,
+      `<text x="${X + 20}" y="${y + 36}" font-family="${SANS}" font-size="17" font-weight="700" letter-spacing="0.8" fill="${tagColour}">${esc(s.tag.toUpperCase())}</text>`,
+    );
+    let ly = y + 46;
+    for (const [kind, str] of s.lines) {
+      ly += LINE[kind];
+      const font =
+        kind === "mono" ? `font-family="${MONO}" font-size="19"` : kind === "main" ? `font-family="${SANS}" font-size="21" font-weight="600"` : `font-family="${SANS}" font-size="20"`;
+      parts.push(`<text x="${X + 20}" y="${ly - 6}" ${font} fill="${kind === "detail" ? t.muted : t.fg}">${esc(str)}</text>`);
+    }
+    if (s.button) {
+      ly += 12;
+      parts.push(
+        `<rect x="${X + 20}" y="${ly}" width="170" height="38" rx="19" fill="${t.accent}"/>`,
+        `<text x="${X + 105}" y="${ly + 25}" text-anchor="middle" font-family="${SANS}" font-size="17" font-weight="600" fill="${t.bg}">${esc(s.button)}</text>`,
+      );
+    }
+    y += h + GAP;
+  });
+  const H = y - GAP + 20;
+  return svg(W, H, `<rect width="${W}" height="${H}" rx="20" fill="${t.bg}"/>\n  ${parts.join("\n  ")}`, LOOP_ALT);
+}
+for (const [name, t] of Object.entries(THEMES)) files[`loop${name === "light" ? "" : "-dark"}.svg`] = loop(t);
 
 // Favicon: follows the browser's colour scheme.
 files["favicon.svg"] = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">

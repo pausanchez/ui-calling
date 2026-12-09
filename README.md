@@ -5,11 +5,23 @@
   </picture>
 </h1>
 
+<div align="center">
+
+**[Docs](https://pausanchez.github.io/ui-calling/)** · **[Demo](#try-the-demo)** · **[Recipes](packages/cli/recipes/README.md)** · **[Guide for agents](packages/cli/GUIDE.md)**
+
+[![npm (preview)](https://img.shields.io/npm/v/@ui-calling/core/next?label=npm%20%28preview%29&color=00785f&labelColor=10201a)](https://www.npmjs.com/package/@ui-calling/core) [![CI](https://img.shields.io/github/actions/workflow/status/pausanchez/ui-calling/ci.yml?branch=main&label=CI&labelColor=10201a)](https://github.com/pausanchez/ui-calling/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-00785f?labelColor=10201a)](LICENSE) [![Contract: frozen](https://img.shields.io/badge/contract-frozen-00785f?labelColor=10201a)](#whats-stable)
+
+</div>
+
+<p align="center"><img src="docs/demo.gif" width="100%" alt="The whole loop in the demo: a customer asks to return a cracked blender, the agent sends a link, they get two steps into the return screen and leave; the abandon wakes the agent, which writes first in the chat"></p>
+
+<div align="center">
+
+**Preview** on npm as `0.1.0-preview`, **not ready for production**. The contract is [frozen](#whats-stable), the rest may still change. [What's tested and what isn't](docs/guarantees.md) (restarts, retries, crashes, link security, several instances). MIT licensed and self-hosted.
+
+</div>
+
 Built for the conversations that would otherwise be lost: the user who stops halfway, the payment that fails, the slot that disappears.
-
-> **Preview.** On npm as `0.1.0-preview`, not ready for production. The contract is frozen ([what's stable](#whats-stable)); the rest may still change. [What ui-calling guarantees](docs/guarantees.md) lists what's tested (restarts, retries, crashes, link security, several instances) and what isn't yet. MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
-
-![The whole loop in the demo: a customer asks to return a cracked blender, the agent sends a link, they get two steps into the return screen and leave; the abandon wakes the agent, which writes first in the chat](docs/demo.gif)
 
 Your agent is talking to a customer on WhatsApp. To process a return it needs the items, a reason for each, photos and a pickup slot, and chat is bad at all four. So it calls `show_order_return({ order_id })` like any other tool. The customer gets a link and opens a real screen. They pick the items, give a reason, and stop before the photos. Fifteen minutes later the agent reads:
 
@@ -33,21 +45,12 @@ That's ui-calling: tool calling lets an agent call your functions, ui-calling le
 
 Most events are just recorded for the agent's next turn. The ones that matter (a finished task, an abandon, a failure) **wake** the agent: they start a turn on their own, so it can write first, as in the return above. When a follow-up wouldn't help, the agent calls the built-in `stay_silent` tool instead of writing, and `ui.onSilentWake` counts those turns, so you can see which screens wake it for nothing.
 
-```
-agent ──tool call──▶ show_order_return({ order_id })
-                        │  link: opaque token, bound to this conversation
-                        │  and this user, expires
-                        ▼
-chat  ◀── "Let's start your return 👇" + [Start return] button
-                        │
-user opens link ──▶ data loaded on the server, only what this user may see
-                        │
-user picks items, gives a reason ──▶ recorded quietly, step by step
-                        │
-15 minutes idle ──▶ "User stopped partway… Step 2 of 5"  (wake)
-                        ▼
-agent writes first: "Want to send the photos later?"
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/loop-dark.svg">
+    <img src="docs/brand/loop.svg" width="560" alt="The loop: the agent calls show_order_return({ order_id }) and gets a link, an opaque token bound to this conversation and this user, that expires. The chat shows a Start return button. The user opens it and the server loads only what they may see. Picking items and giving a reason are recorded quietly, step by step. After 15 minutes idle, “User stopped partway… Step 2 of 5” wakes the agent, which writes first: “Want to send the photos later?”">
+  </picture>
+</p>
 
 ## Why ui-calling
 
