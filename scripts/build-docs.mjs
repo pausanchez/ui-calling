@@ -15,6 +15,7 @@ const pages = [
   { src: "README.md", href: "index.html", nav: "Overview" },
   { src: "docs/getting-started.md", href: "getting-started.html", nav: "Getting started" },
   { src: "packages/cli/GUIDE.md", href: "guide.html", nav: "Guide" },
+  { src: "docs/guarantees.md", href: "guarantees.html", nav: "Guarantees" },
   { src: "packages/cli/recipes/README.md", href: "recipes/index.html", nav: "Recipes" },
   ...recipes.map((f) => ({ src: `packages/cli/recipes/${f}`, href: `recipes/${f.replace(/\.md$/, ".html")}` })),
 ];

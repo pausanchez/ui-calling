@@ -4,7 +4,7 @@
 
 Built for the conversations that would otherwise be lost: the user who stops halfway, the payment that fails, the slot that disappears.
 
-> **Preview.** On npm as `0.1.0-preview`, not ready for production. The contract is frozen ([what's stable](#whats-stable)); the rest may still change. MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
+> **Preview.** On npm as `0.1.0-preview`, not ready for production. The contract is frozen ([what's stable](#whats-stable)); the rest may still change. [What ui-calling guarantees](docs/guarantees.md) lists what's tested (restarts, retries, crashes, link security, several instances) and what isn't yet. MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
 
 ![The whole loop in the demo: a customer asks to return a cracked blender, the agent sends a link, they get two steps into the return screen and leave; the abandon wakes the agent, which writes first in the chat](docs/demo.gif)
 
@@ -22,7 +22,9 @@ Your agent is talking to a customer on WhatsApp. To process a return it needs th
 
 It writes back in the chat: "Want to send the photos later? Your progress is saved." The link, or a new one once it expires, opens at the photos. (Abandon is opt-in: nothing wakes the agent until you set `abandonAfterMs`.)
 
-That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK and MCP. Screens are React, copied into your repo, and it's self-hosted.
+That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP. Screens are React, copied into your repo, and it's self-hosted.
+
+**On a phone call too:** with `@ui-calling/twilio`, a voice agent texts the link and hears what the caller does on the screen while they keep talking. [Recipe](packages/cli/recipes/voice-agent.md).
 
 > **Use it when the agent's channel can't, or shouldn't, show the screen the task needs, but can send a link, and the agent has to learn what happened there (progress, errors, an abandon, the outcome) to carry on the conversation.** The screen opens in the browser, outside the chat, and its events come back to the agent, which replies in the channel the user started in.
 
@@ -73,7 +75,7 @@ They combine: a ui-calling event can resume a paused workflow, and a screen is j
 - **Read-only status:** a text reply is enough. A screen earns its place when the user can act on it.
 - **Open-ended support:** the conversation is the interface, and there's no outcome for a screen to report.
 - **A quick yes or no:** reply buttons beat opening a page.
-- **A channel that can't carry a link** (a voice call, a channel without URLs): ui-calling doesn't solve that on its own. Adapt the flow to the channel, or get the screen to the user some other way (an SMS or an email with the link).
+- **A channel that can't carry a link:** ui-calling doesn't solve that on its own. Adapt the flow to the channel, or get the screen to the user some other way (an SMS or an email with the link). On a phone call, `@ui-calling/twilio` sends it by SMS.
 
 ## What you can build
 
@@ -107,6 +109,8 @@ Open http://localhost:5173 and ask "¿Dónde está mi pedido?", "The blender arr
 - **Tool calls** (agent → screen): the tool definitions the model gets, then for each call the params the model passed, what `ui.runTool()` returned, the `tool_result` sent back, and the WhatsApp Cloud API request that would deliver the link.
 - **Agent context** (screen → agent): the events coming back from the screen, with what it showed after each one.
 
+**It's the five-minute proof of concept:** a chat, a screen with several steps, a user who stops halfway and gets a nudge, and a link that reopens where they left off. In your own app, `npx ui-calling new <name> --template steps` writes the same kind of screen.
+
 No API key? A scripted agent runs the same loop. Options, resets and running it on a real WhatsApp number: [Getting started](docs/getting-started.md#running-the-demo).
 
 ## Get started
@@ -135,7 +139,7 @@ Where errors come from and how to throw your own: [GUIDE.md](packages/cli/GUIDE.
 - A failed action can be retried; a store that fails after your handler ran never shows the user a false success.
 - `completed` means the user is done with the screen, not that the business process finished: that's your own event, like `booked`.
 
-What each state means and exactly what's guaranteed: [GUIDE.md](packages/cli/GUIDE.md#retries-and-failures). [scripts/test-guarantees.ts](scripts/test-guarantees.ts) checks it on every store.
+What each state means and exactly what's guaranteed: [GUIDE.md](packages/cli/GUIDE.md#retries-and-failures). [scripts/test-guarantees.ts](scripts/test-guarantees.ts) checks it on every store. Every guarantee, its test and what isn't covered yet: [What ui-calling guarantees](docs/guarantees.md).
 
 ## Security, in short
 
