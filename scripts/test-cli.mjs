@@ -22,10 +22,11 @@ const read = (...p) => readFileSync(join(tmp, ...p), "utf8");
 
 /**
  * Runs the voice recipe's live-call.ts on `port`, taps its screen over HTTP at the printed link, waits for the
- * agent's words, then Ctrl+C. In its own process group, so a failure kills tsx and node too, not only npx.
+ * agent's words, then Ctrl+C. In its own process group, so a failure kills the script's node too, not only tsx.
  */
 async function liveCall(cwd, env, port) {
-  const child = spawn("npx", ["tsx", "-C", "ui-calling-source", "server/live-call.ts"], { cwd, env: { ...env, PORT: String(port) }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  // tsx itself, not npx: Ctrl+C goes to tsx, which passes it on to the script, as in a terminal.
+  const child = spawn(join(root, "node_modules/.bin/tsx"), ["-C", "ui-calling-source", "server/live-call.ts"], { cwd, env: { ...env, PORT: String(port) }, stdio: ["ignore", "pipe", "pipe"], detached: true });
   const kill = (signal) => {
     try {
       process.kill(-child.pid, signal);
@@ -54,7 +55,7 @@ async function liveCall(cwd, env, port) {
       assert.ok(r.ok, `${type}: ${r.status}`);
     }
     await until({ test: (o) => o.split("\n").slice(lines - 1).some((l) => l.startsWith("agent: ")) }, "words about the tap");
-    kill("SIGINT");
+    child.kill("SIGINT");
     const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r("still running after 10 s"), 10_000))]);
     assert.equal(code, 0, `live-call.ts hangs up on Ctrl+C\n${out}`);
   } finally {
