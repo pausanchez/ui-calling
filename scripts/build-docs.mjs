@@ -38,6 +38,9 @@ const bySrc = new Map(pages.map((p) => [p.src, p]));
 // GitHub's slugs: tags and HTML entities (an apostrophe is &#39;) dropped, so "What's stable" is #whats-stable here too.
 const slug = (text) => text.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?\w+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
 const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// Rendered heading HTML back to plain text (marked writes an apostrophe as &#39;), so escape() doesn't double it.
+const text = (html) =>
+  html.replace(/<[^>]+>/g, "").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 /** A link in the Markdown, as the site should have it: another page, or the file on GitHub. */
 function rewrite(href, page) {
@@ -58,7 +61,7 @@ function render(page) {
   renderer.heading = function ({ tokens, depth }) {
     const html = this.parser.parseInline(tokens);
     const id = slug(html);
-    if (depth === 1) title ||= html.replace(/<[^>]+>/g, "");
+    if (depth === 1) title ||= text(html);
     if (depth === 2 || depth === 3) toc.push({ depth, id, html });
     return `<h${depth} id="${id}"><a class="anchor" href="#${id}" aria-hidden="true">#</a>${html}</h${depth}>\n`;
   };
@@ -125,7 +128,7 @@ function layout(page, { title, body, toc }) {
 <link rel="icon" href="${rel("docs/brand/favicon.svg")}" type="image/svg+xml">
 <link rel="icon" href="${rel("docs/brand/favicon-48.png")}" type="image/png" sizes="48x48">
 <link rel="apple-touch-icon" href="${rel("docs/brand/apple-touch-icon.png")}">
-<link rel="preconnect" href="https://fonts.bunny.net">
+<link rel="preconnect" href="https://fonts.bunny.net" crossorigin>
 <link rel="stylesheet" href="https://fonts.bunny.net/css?family=outfit:500,600,700&display=swap">
 <link rel="stylesheet" href="${rel("style.css")}">
 </head>

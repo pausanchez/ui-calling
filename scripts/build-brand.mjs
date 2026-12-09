@@ -6,7 +6,8 @@
 //   node scripts/build-brand.mjs          SVGs only
 //   node scripts/build-brand.mjs --png    also og.png and the PNG icons (needs `npx playwright install chromium`)
 //
-// The outputs are committed, so building the docs never needs a browser.
+// The outputs are committed, so building the docs never needs a browser. The text in og.png is set in the system
+// sans of the machine that renders it: regenerate on macOS to match the committed PNGs (small drift is fine).
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -123,7 +124,10 @@ console.log(`docs/brand/: ${Object.keys(files).length} SVGs`);
 
 if (process.argv.includes("--png")) {
   const { chromium } = await import("@playwright/test");
-  const browser = await chromium.launch();
+  const browser = await chromium.launch().catch((err) => {
+    console.error(`Couldn't start Chromium to render the PNGs (the SVGs are written). Run \`npx playwright install chromium\` and try again.\n${err.message.split("\n")[0]}`);
+    process.exit(1);
+  });
   const page = await browser.newPage();
   const shots = [
     ["og.svg", "og.png", 1200, 630],

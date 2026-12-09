@@ -8,6 +8,7 @@
    dark --bg 9.45:1, on the dark --surface 8.72:1; --signal-700 on white 5.43:1. --brand-500 and --signal-500
    are for fills and marks only, not text. */
 :root {
+  /* Not all of the scale (nor --accent-fg) is used yet: it's for the README header, landing and docs work to come. */
   --brand-50: #edf8f3;
   --brand-100: #d3efe3;
   --brand-200: #a6dfc9;
@@ -23,8 +24,8 @@
   --signal-500: #f0a020;
   --signal-700: #9a5b00;
 
-  /* Headings and the wordmark: Outfit, a geometric sans in the spirit of the mark, served by Bunny Fonts (no
-     cookies, no tracking) and loaded in build-docs.mjs. Body and code stay on system fonts: nothing to download. */
+  /* Headings: Outfit, a geometric sans in the spirit of the mark, loaded in build-docs.mjs from
+     https://fonts.bunny.net (no cookies, no tracking). Body and code stay on system fonts: nothing to download. */
   --font-display: "Outfit", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -60,9 +61,11 @@
 
 * { box-sizing: border-box; }
 html { scroll-padding-top: 72px; }
+/* On narrow screens the nav wraps and the sticky header grows: keep anchored headings below it. */
+@media (max-width: 860px) { html { scroll-padding-top: 152px; } }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 var(--font-body); }
 a { color: var(--accent); text-underline-offset: 2px; }
-a:hover { color: var(--accent-hover); }
+main a:hover:not(.anchor) { color: var(--accent-hover); }
 h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 600; }
 a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 
