@@ -1,7 +1,7 @@
 // Runs the CLI the way a developer (or coding agent) would, in throwaway projects, and typechecks the result.
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,6 +19,38 @@ const fails = (cwd, ...args) => {
   assert.fail(`expected "ui-calling ${args.join(" ")}" to fail`);
 };
 const read = (...p) => readFileSync(join(tmp, ...p), "utf8");
+
+/** Runs the voice recipe's live-call.ts, taps its screen over HTTP, waits for the agent's words, then Ctrl+C. */
+async function liveCall(cwd, env) {
+  const port = 3198;
+  const child = spawn("npx", ["tsx", "-C", "ui-calling-source", "server/live-call.ts"], { cwd, env: { ...env, PORT: String(port) }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve(code ?? signal)));
+  const until = async (re, what) => {
+    for (const start = Date.now(); !re.test(out); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() - start > 30_000) {
+        child.kill("SIGKILL");
+        assert.fail(`live-call.ts: no ${what} after 30 s\n${out}`);
+      }
+    }
+  };
+  try {
+    await until(/Open at 375 px: (\S+)/, "link");
+    const token = new URL(out.match(/Open at 375 px: (\S+)/)[1]).pathname.split("/").pop();
+    const lines = out.split("\n").length;
+    for (const [type, payload] of [["opened"], ["confirmed", { note: "" }]]) {
+      const r = await fetch(`http://localhost:${port}/api/ui/sessions/${token}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
+      assert.ok(r.ok, `${type}: ${r.status}`);
+    }
+    await until({ test: (o) => o.split("\n").slice(lines - 1).some((l) => l.startsWith("agent: ")) }, "words about the tap");
+    child.kill("SIGINT");
+    assert.equal(await exited, 0, `live-call.ts hangs up on Ctrl+C\n${out}`);
+  } finally {
+    child.kill("SIGKILL");
+  }
+}
 
 function project(name, pkg, dirs = [], files = {}) {
   const dir = join(tmp, name);
@@ -340,7 +372,7 @@ try {
   run(voice, "new", "pick-slot");
   const recipe = readFileSync(join(root, "packages/cli/recipes/voice-agent.md"), "utf8");
   // Each file's block starts with a comment naming it: // in code, <!-- --> in HTML, /* */ in CSS.
-  for (const file of ["server/voice.ts", "server/voice.check.ts", "vite.config.ts", "index.html", "ui-calling/screen.tsx", "ui-calling/screen.css"]) {
+  for (const file of ["server/voice.ts", "server/voice.check.ts", "server/live-call.ts", "vite.config.ts", "index.html", "ui-calling/screen.tsx", "ui-calling/screen.css"]) {
     const block = recipe.match(new RegExp("```\\w+\\n((?://|<!--|/\\*) " + file.replace(/\./g, "\\.") + ":[^]*?)```"))?.[1];
     assert.ok(block, `voice-agent.md has a \`${file}\` block`);
     writeFileSync(join(voice, file), block);
@@ -349,6 +381,9 @@ try {
   const checked = execFileSync("npx", ["tsx", "-C", "ui-calling-source", "server/voice.check.ts"], { cwd: voice, stdio: "pipe", env }).toString();
   assert.match(checked, /^ok: /m, checked);
   assert.match(checked, /\[sms to \+34600000001\] Abrir: http:\/\/localhost:\d+\/s\//, "the SMS has the link's label, in the caller's language");
+  // "Try the screen in a browser" (UIC-74): the call stays open, prints the link, says what a tap did, and hangs up
+  // on Ctrl+C. On its own port, as a reader who changed both PORT and baseUrl would.
+  await liveCall(voice, env);
   nodeEsm.push("voice-agent");
   // "Photos" gives a whole woken() and answer() (UIC-71): swapped into the server, they typecheck and the call still
   // passes the same check. Photos themselves are tested in scripts/test-twilio.ts ("speakScreenEvents photo").
@@ -372,7 +407,7 @@ try {
   const photoChecked = execFileSync("npx", ["tsx", "-C", "ui-calling-source", "server/voice.check.ts"], { cwd: photos, stdio: "pipe", env }).toString();
   assert.match(photoChecked, /^ok: /m, photoChecked);
   nodeEsm.push("voice-agent-photos");
-  console.log("ok         voice-agent recipe: its server typechecks and passes its own check, also with the Photos woken() and answer()");
+  console.log("ok         voice-agent recipe: its server typechecks and passes its own check, also with the Photos woken() and answer(), and live-call.ts keeps a call open");
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
   const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {

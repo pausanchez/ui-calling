@@ -481,6 +481,51 @@ What you have, in full (the comments in `node_modules/@ui-calling/twilio/dist/te
 | `fakeTwilioApi({ onMessage })` | `fetch` (pass it as `sendSms(credentials, sms, { fetch })`), `messages` (each `{ to, from, body }`), `fail` (set `{ status, code, message }` to refuse texts, e.g. code 21408) |
 | a woken `turn` (`ScreenEventsTurn`) | `prompt` (the events to say something about), `content()` (the same with the caller's photos; use one or the other), `events` (the `UiEvent`s it read), `who` (pass it to `runTool`, `woken: true` included) |
 
+### Try the screen in a browser
+
+The check taps the screen over HTTP and hangs up. To try the screen yourself, keep a simulated call open and read what the agent says about your taps. `server/live-call.ts`:
+
+```ts
+// server/live-call.ts: a simulated call that stays open while you try the screen in a browser.
+// Run it: npx tsx server/live-call.ts ["what the caller says"], open the link it prints, Ctrl+C to hang up.
+import { once } from "node:events";
+import { simulateCall } from "@ui-calling/twilio/testing";
+
+delete process.env.TWILIO_ACCOUNT_SID; // the SMS goes to the fake Twilio and the console, never to a phone
+delete process.env.PUBLIC_URL; // the call and the links stay on this machine
+process.env.TWILIO_AUTH_TOKEN ||= "live"; // signed and checked as Twilio would
+const { server, texts } = await import("./voice.ts");
+if (!server.listening) await once(server, "listening");
+
+// The port the server listens on, which is also the links' (see "One port, two places").
+const webhook = `http://localhost:${process.env.PORT ?? 3000}/voice`;
+// A real model can think for seconds between a tool call and its next words.
+const call = await simulateCall({ webhook, authToken: process.env.TWILIO_AUTH_TOKEN, quietMs: process.env.ANTHROPIC_API_KEY ? 3000 : 1000 });
+console.log(`agent: ${call.heard.join(" ")}`);
+console.log(`agent: ${await call.say(process.argv[2] ?? "Quiero cambiar la hora de mi visita")}`);
+const sms = texts.messages.at(-1);
+if (sms) console.log(`\nOpen at 375 px: ${sms.body.slice(sms.body.indexOf("http"))}\nWhat the agent says on the call shows up below. Ctrl+C hangs up.\n`);
+else console.log("No link was texted: see the agent's answer above.");
+
+let live = true;
+process.on("SIGINT", async () => {
+  live = false;
+  await call.hangUp();
+  server.close();
+  process.exit(0);
+});
+while (live) {
+  const said = await call.listen({ timeoutMs: 60_000 }); // "" after a minute of silence
+  if (said) console.log(`agent: ${said}`);
+}
+```
+
+```bash
+npx tsx server/live-call.ts
+```
+
+Open the printed link in a browser at 375 px (a phone's width, in the developer tools' device mode). Each tap or photo that wakes the agent prints what it says on the call, and with `wakeOnOpen` so does opening the link. The server uses `PORT` and its links use `baseUrl`, so run it on the port `init` wrote them for, 3000 unless you changed both.
+
 On a real call, log the time from the last `prompt` to the next `agentSpeaking: on`. Under 1.5 s feels like a conversation.
 
 ## When the screen talks back
