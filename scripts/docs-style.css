@@ -140,9 +140,9 @@ main.home { max-width: none; }
 .landing section > p, .loop-head p { color: var(--muted); margin: 0 0 20px; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: 600 0.95rem var(--font-body); padding: 10px 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); text-decoration: none; cursor: pointer; transition: background 0.15s, border-color 0.15s, transform 0.1s; }
-.btn:hover { border-color: var(--accent); color: var(--fg); }
+.landing .btn:hover { border-color: var(--accent); color: var(--fg); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
-.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-fg); }
+.landing .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-fg); }
 .btn.small { font-size: 0.82rem; padding: 6px 12px; border-radius: 8px; }
 .btn.block { display: flex; width: 100%; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -160,7 +160,7 @@ main.home { max-width: none; }
 .install .copy { position: static; margin-left: 8px; }
 .ctas { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px 14px; margin-top: 24px; }
 .gh { color: var(--muted); font-size: 0.92rem; padding: 8px 6px; }
-.gh:hover { color: var(--accent); }
+.landing .gh:hover { color: var(--accent-hover); }
 
 /* The live loop: chat | phone | what the agent reads. */
 .loop { padding: 8px 0 56px; }
@@ -178,7 +178,8 @@ main.home { max-width: none; }
 .dot.signal { background: var(--signal); }
 
 .msgs, .events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; height: 420px; }
-@media (max-width: 960px) { .msgs, .events { height: auto; max-height: 360px; } }
+/* Stacked, each pane grows with its content: an inner scroll would hide the start of the story. */
+@media (max-width: 960px) { .msgs, .events { height: auto; overflow: visible; } }
 .msg { max-width: 88%; padding: 8px 12px 10px; border-radius: 14px; font-size: 0.92rem; line-height: 1.45; animation: rise 0.25s ease-out; }
 .msg p { margin: 0; }
 .msg .who { display: block; font-size: 0.7rem; font-weight: 600; margin-bottom: 2px; opacity: 0.75; }
@@ -193,7 +194,8 @@ main.home { max-width: none; }
 
 .phone-pane { align-items: center; }
 .phone-pane .pane-title { align-self: flex-start; }
-@media (max-width: 960px) { .landing .phone { height: 380px; } }
+@media (max-width: 960px) { .landing .phone { height: 340px; } }
+.phone-pane .leave { margin-top: 12px; }
 .phone { width: 100%; max-width: 270px; height: 420px; border-radius: 34px; padding: 10px; background: var(--phone); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 12px 32px -16px rgba(16, 32, 26, 0.5); }
 .screen { height: 100%; border-radius: 26px; background: #fbfcfb; color: #142019; padding: 18px 14px 14px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; font-size: 0.88rem; }
 .screen h3 { margin: 4px 0 2px; font-size: 1.05rem; line-height: 1.25; color: #142019; }
@@ -214,6 +216,10 @@ main.home { max-width: none; }
 .screen .btn.dashed { border-style: dashed; margin-top: 0; padding: 22px; color: #00785f; }
 .screen .btn.dashed + .btn, .screen .photo + .btn { margin-top: auto; }
 .screen .btn:focus-visible { outline-color: #00785f; }
+/* The phone's screen stays light in dark mode, hover included. */
+.landing .screen .btn:hover { color: #142019; border-color: #00785f; }
+.landing .screen .btn.primary:hover { background: #006350; border-color: #006350; color: #fff; }
+.screen .blank:focus-visible { outline: 2px solid #00785f; outline-offset: 4px; border-radius: 8px; }
 .photo { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; color: #5b6b63; }
 .photo svg { width: 64px; height: 48px; }
 .photo rect { fill: #d3efe3; }
@@ -255,6 +261,7 @@ main.home { max-width: none; }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding: 8px 0 64px; }
 @media (max-width: 960px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .cards { grid-template-columns: minmax(0, 1fr); } }
+.landing .kicker { grid-column: 1 / -1; margin: 0 0 -4px; font: 600 0.72rem var(--font-body); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
 .card svg { width: 36px; height: 36px; padding: 7px; border-radius: 10px; background: var(--accent-soft); fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .card:nth-child(2) svg { background: var(--signal-soft); stroke: var(--signal-text); }

@@ -2,6 +2,7 @@
 
 ui-calling surfaces as tools for the Vercel AI SDK (6 or 7).
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { aiSdkTools } from "@ui-calling/ai-sdk";
 

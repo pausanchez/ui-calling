@@ -564,12 +564,17 @@ try {
     const sdks = [...home.matchAll(/data-sdk="([a-z-]+)"/g)].map((m) => m[1]);
     assert.deepEqual(sdks, ["anthropic", "openai", "ai-sdk", "bedrock", "adk", "mcp"]);
     for (const dir of sdks) {
+      const readmeMd = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
+      assert.match(readmeMd, /^<!-- landing\b.*-->\n```ts\n/m, `packages/${dir}/README.md marks its landing snippet with <!-- landing -->`);
       const panel = home.match(new RegExp(`id="sdk-${dir}"[\\s\\S]*?</code>`))[0].replace(/&quot;/g, '"');
-      const imports = [...panel.matchAll(/import \{([^}]+)\} from "(@ui-calling\/[^"]+)"/g)];
+      const imports = [...panel.matchAll(/import (?:type )?\{([^}]+)\} from "(@ui-calling\/[^"]+)"/g)];
       assert.ok(imports.length, `the ${dir} tab imports from @ui-calling`);
       for (const [, names, pkg] of imports)
-        for (const name of names.split(",").map((n) => n.trim()).filter(Boolean))
-          assert.ok(api[pkg]?.includes(name), `the ${dir} tab (packages/${dir}/README.md) imports ${name} from ${pkg}, which isn't exported`);
+        for (const name of names.split(",").map((n) => n.trim().replace(/^type\s+/, "").replace(/\s+as\s+\w+$/, "")).filter(Boolean)) {
+          // Types aren't in api.json (it pins runtime exports): check them against the package's source instead.
+          const src = readFileSync(join(root, "packages", pkg.split("/")[1], "src/index.ts"), "utf8");
+          assert.ok(api[pkg]?.includes(name) || new RegExp(`\\b${name}\\b`).test(src), `the ${dir} tab (packages/${dir}/README.md) imports ${name} from ${pkg}, which isn't exported`);
+        }
     }
     console.log(`checked    docs landing: the loop, ${sdks.length} SDK tabs against scripts/api.json`);
   }

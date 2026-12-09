@@ -2,6 +2,7 @@
 
 ui-calling surfaces as tools for the Amazon Bedrock Converse API. No SDK dependency.
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
 

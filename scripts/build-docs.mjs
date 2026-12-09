@@ -36,8 +36,8 @@ const pages = [
 ];
 const bySrc = new Map(pages.map((p) => [p.src, p]));
 
-// The home page's landing (scripts/docs-landing.html). Its SDK tabs show each adapter's README snippet, the first ts
-// block of packages/<dir>/README.md, so they change with the README; scripts/test-cli.mjs checks that every name they
+// The home page's landing (scripts/docs-landing.html). Its SDK tabs show each adapter's README snippet, the ts block
+// after its <!-- landing --> comment in packages/<dir>/README.md, so they change with the README; scripts/test-cli.mjs checks that every name they
 // import is in scripts/api.json, the frozen exports.
 const SDKS = [
   { dir: "anthropic", label: "Anthropic" },
@@ -49,8 +49,8 @@ const SDKS = [
 ];
 function sdkSnippet(dir) {
   const md = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
-  const code = md.match(/^```ts\n([\s\S]*?)^```/m)?.[1];
-  if (!code) throw new Error(`packages/${dir}/README.md has no ts block for the docs landing`);
+  const code = md.match(/^<!-- landing\b.*-->\n```ts\n([\s\S]*?)^```/m)?.[1];
+  if (!code) throw new Error(`packages/${dir}/README.md has no <!-- landing --> comment right before a ts block, for the docs landing`);
   return code.trimEnd();
 }
 function sdkTabs() {
@@ -188,6 +188,7 @@ ${
   <main>${body}${source}</main>
 </div>`
 }
+<div id="copy-status" class="sr-only" role="status"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-typescript.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-jsx.min.js"></script>
@@ -198,6 +199,7 @@ for (const b of document.querySelectorAll(".copy")) {
   b.addEventListener("click", async () => {
     const text = b.parentElement.querySelector("code").innerText;
     try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; }
+    document.getElementById("copy-status").textContent = b.textContent === "Copied" ? "Copied to the clipboard" : "Couldn't copy: select the text and copy it";
     setTimeout(() => (b.textContent = "Copy"), 1500);
   });
 }
@@ -219,4 +221,4 @@ writeFileSync(join(out, "landing.js"), readFileSync(join(root, "scripts/docs-lan
 cpSync(join(root, "docs"), join(out, "docs"), { recursive: true, filter: (f) => !f.endsWith(".md") });
 // GitHub Pages runs Jekyll unless told not to; it would skip nothing here, but it's slower and surprising.
 writeFileSync(join(out, ".nojekyll"), "");
-console.log(`docs-site/: ${pages.length} pages`);
+console.log(`${out.startsWith(root) ? out.slice(root.length + 1) : out}/: ${pages.length} pages`);

@@ -2,6 +2,7 @@
 
 ui-calling surfaces as tools on an MCP server, so any MCP client can open screens.
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
 

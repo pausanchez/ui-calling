@@ -48,7 +48,8 @@
     sysTimers = [];
     autoTimers = [];
     clearTimeout(idleTimer);
-    s = { phase: "idle", step: 1, items: new Set(), reason: "", photo: false, steps: [], opened: false };
+    // how: "button" or "idle", the way they last stopped. abandoned: the runtime abandons a session once.
+    s = { phase: "idle", step: 1, items: new Set(), reason: "", photo: false, steps: [], opened: false, how: "", abandoned: false };
     clock = 8 * 3600 + 19 * 60 + 58;
     msgs.innerHTML = "";
     events.innerHTML = "";
@@ -111,9 +112,11 @@
     if (s.phase === "idle") {
       screen.innerHTML = '<div class="blank"><p>No screen open yet.</p><p class="hint">It opens from the link in the chat.</p></div>';
     } else if (s.phase === "left") {
-      screen.innerHTML = '<div class="blank"><p>They left the screen.</p><p class="hint">Their progress is saved. The link opens where they stopped.</p></div>';
+      screen.innerHTML = `<div class="blank" tabindex="-1"><p>${
+        s.how === "idle" ? "No tap for 15 minutes." : "They left the screen."
+      }</p><p class="hint">Their progress is saved. The link opens where they stopped.</p></div>`;
     } else if (s.phase === "done") {
-      screen.innerHTML = `<div class="blank ok"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg><p>Return R-2041 requested</p><p class="hint">Pickup tomorrow, 9:00–13:00.</p></div>`;
+      screen.innerHTML = `<div class="blank ok" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg><p>Return R-2041 submitted</p><p class="hint">Pickup tomorrow, 9:00–13:00.</p></div>`;
     } else if (s.step === 1) {
       screen.innerHTML = `${bar(1)}<h3 tabindex="-1">Which items are you returning?</h3><div class="opts">${ITEMS.map(
         (i) =>
@@ -132,7 +135,7 @@
           : '<button type="button" class="btn block dashed" data-act="photo">Add photo</button>'
       }<button type="button" class="btn primary block" data-act="submit"${s.photo ? "" : " disabled"}>Submit return</button>`;
     }
-    if (byUser && s.phase === "screen") screen.querySelector("h3")?.focus({ preventScroll: false });
+    if (byUser) screen.querySelector(s.phase === "screen" ? "h3" : ".blank")?.focus();
   }
 
   // --- What the screen does ----------------------------------------------------------------------------------------
@@ -147,8 +150,10 @@
       if (s.phase === "screen" || s.phase === "done") return;
       s.phase = "screen";
       clock += s.opened ? 41 : 13;
+      // The runtime's lifecycle events: `opened` the first time, `returned` after that.
+      if (s.opened) log("returned", "User came back to the screen", "", "quiet");
+      else log("opened", "User opened the screen", "", "quiet");
       s.opened = true;
-      log("opened", "User opened the screen", "", "quiet");
       render();
     },
     next() {
@@ -159,7 +164,7 @@
         s.step = 2;
       } else if (s.step === 2 && s.reason) {
         clock += 22;
-        const list = chosen().map((i) => `${i.sku} ${reasonText()}`).join(", ");
+        const list = chosen().map((i) => `${i.sku} ${reasonText()}`).join("; ");
         log("reasons_given", step(`Step 2 of ${STEPS}: gave reasons: ${list}`), "", "quiet");
         s.step = 3;
       }
@@ -168,34 +173,45 @@
     photo() {
       s.photo = true;
       clock += 35;
-      log("photo_added", step(`Step 3 of ${STEPS}: added a photo of ${chosen()[0].sku}`), "", "quiet");
+      log("photos_added", step(`Step 3 of ${STEPS}: attached 1 photo`), "", "quiet");
       render();
     },
     submit() {
       if (!s.photo) return;
       clock += 18;
-      log("return_requested", `Return R-2041 requested: ${chosen().map((i) => `1× ${i.sku}`).join(", ")}, pickup tomorrow`, "", "quiet");
-      log("completed", "User finished on the screen", "", "wake");
+      // Like the demo's order_return: the surface's own event declares wake: true. `completed` is only recorded.
+      log("return_submitted", step(`Step 3 of ${STEPS}: submitted the return`), "", "wake");
+      log("completed", "User finished on the screen", "", "quiet");
       s.phase = "done";
       clearTimeout(idleTimer);
+      for (const b of msgs.querySelectorAll("[data-act=open]")) b.disabled = true;
       render();
       typing(() => say("agent", "All set: return R-2041 is booked. A courier picks up the blender tomorrow between 9:00 and 13:00."));
     },
-    leave() {
+    leave(how = "button") {
       if (s.phase !== "screen") return;
       s.phase = "left";
+      s.how = how;
       clearTimeout(idleTimer);
+      if (how === "button") {
+        clock += 9;
+        log("left", "User left the screen", "", "quiet");
+      }
       render();
+      if (s.abandoned) return; // the runtime abandons a session once: coming back and leaving again is only recorded
+      s.abandoned = true;
       pause("… 15 minutes without a tap (abandonAfterMs)");
       later(() => {
         clock += 15 * 60;
         const last = lastStep();
         log("abandoned", last ? `User stopped partway without finishing. Last step: ${last}` : "User opened the screen but took no action", "", "wake");
-        typing(() =>
-          s.photo || s.step === 3
-            ? say("agent", "Want to send the photos later? Your progress is saved.", "Continue return")
-            : say("agent", "No rush: your return is saved where you left it. Pick it up whenever you're ready.", "Continue return"),
-        );
+        const line =
+          s.step === 3 && !s.photo
+            ? "Want to send the photos later? Your progress is saved."
+            : s.step === 3
+              ? "Your photo is in: tap Submit return whenever you're ready. Your progress is saved."
+              : "No rush: your return is saved where you left it. Pick it up whenever you're ready.";
+        typing(() => say("agent", line, "Continue return"));
       }, 1600);
     },
     replay() {
@@ -222,7 +238,7 @@
 
   function idle() {
     clearTimeout(idleTimer);
-    if (s.phase === "screen") idleTimer = setTimeout(() => act("leave"), IDLE_MS);
+    if (s.phase === "screen" && !s.abandoned) idleTimer = setTimeout(() => actions.leave("idle"), IDLE_MS);
   }
 
   root.addEventListener("click", (e) => {
@@ -246,8 +262,10 @@
     if (byUser) idle();
     byUser = false;
   });
-  // Any real touch, click or key in the loop stops the autoplay, so the visitor drives from where it was.
-  for (const type of ["pointerdown", "keydown"]) root.addEventListener(type, (e) => e.isTrusted && takeOver());
+  // A real click, tap (through click and change above), key or mouse press in the loop stops the autoplay, so the
+  // visitor drives from where it was. Not a finger's pointerdown: that may be a scroll past the loop.
+  root.addEventListener("keydown", (e) => e.isTrusted && takeOver());
+  root.addEventListener("pointerdown", (e) => e.isTrusted && e.pointerType === "mouse" && takeOver());
 
   // --- Autoplay: the abandon path, once ------------------------------------------------------------------------------
 
