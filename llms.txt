@@ -8,6 +8,7 @@ Packages: `@ui-calling/core` (contracts, runtime), `@ui-calling/server` (Hono ro
 
 - [Building surfaces](packages/cli/GUIDE.md): mental model, `ui-calling new`, setup, agent wiring, rules, done checklist
 - [README](README.md): concepts, context model, errors, language, security
+- [What ui-calling guarantees](docs/guarantees.md): restarts, retries, crashes, link security, several instances, stores and runtimes, uploads, mobile, the frozen API; each with its test and what isn't covered yet
 - [AGENTS.md](AGENTS.md): working on this repository
 
 ## Examples
