@@ -225,7 +225,7 @@ A body bigger than any slot accepts is cut off before the runtime with `413 inva
 
 ## Check it
 
-In-process, no server or browser: open a link, upload a JPEG, send the event, and check what the model would get. The bytes only have to start like a JPEG. Put it next to your server code (e.g. `server/receipt-photo.check.ts`) and run it with `npx tsx server/receipt-photo.check.ts`; in the ui-calling repo, `npx tsx -C ui-calling-source …`. The tool is `show_` plus the surface's `name`.
+In-process, no server or browser: open a link, upload a photo, send the event, and check what the model would get. The photo is a real 16×16 PNG (a blue and white checkerboard), so the same check works when you send `content` to a real model. Put it next to your server code (e.g. `server/receipt-photo.check.ts`) and run it with `npx tsx server/receipt-photo.check.ts`; in the ui-calling repo, `npx tsx -C ui-calling-source …`. The tool is `show_` plus the surface's `name`.
 
 ```ts
 import assert from "node:assert/strict";
@@ -242,9 +242,10 @@ const token = link.url.split("/s/")[1];
 const send = (type: string, payload?: unknown) =>
   routes.request(`/sessions/${token}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, payload }) });
 
-const jpeg = new Uint8Array(200).fill(9).fill(0xff, 0, 1).fill(0xd8, 1, 2).fill(0xff, 2, 3);
+// A real image, so the check also works with a real model (a fake one gets a 400 from the API).
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAIklEQVR42mP4hQTkok7AES5xhkGogRhFyOKDUcNoPAwKDQAWDRcfCqOlPwAAAABJRU5ErkJggg==", "base64");
 const body = new FormData();
-body.append("file", new Blob([jpeg], { type: "image/jpeg" }), "receipt.jpg");
+body.append("file", new Blob([png], { type: "image/png" }), "receipt.png");
 const { file } = (await (await routes.request(`/sessions/${token}/files/photos`, { method: "POST", body })).json()) as { file: { id: string } };
 
 assert.equal(((await (await send("photos_added", { photos: ["made-up"] })).json()) as { reason: string }).reason, "unknown_file");
@@ -252,6 +253,12 @@ assert.equal((await send("photos_added", { photos: [file.id] })).status, 200);
 const content = anthropicContent(await ui.agentContent(await ui.events("t"), { woken: true }));
 assert.ok(content.some((b) => b.type === "image"));
 console.log("ok: the model gets the photo");
+```
+
+Over HTTP the upload is `POST <your API mount>/sessions/<token>/files/<slot>` with the file in a multipart field named `file` (the mount `init` writes is `/api/ui`, so `/api/ui/sessions/<token>/files/photos`). It answers `{ file: { id, slot, name, type, size } }`; the screen's `upload(slot, file)` does the same. `DELETE …/files/<id>` removes one.
+
+```bash
+curl -F "file=@receipt.png;type=image/png" http://localhost:3000/api/ui/sessions/<token>/files/photos
 ```
 
 Then on a phone: `npx ui-calling link <surface> id=E-1`, take a photo, and check `npx ui-calling events` lists the file on the event's line.
@@ -265,7 +272,7 @@ Then on a phone: `npx ui-calling link <surface> id=E-1`, take a photo, and check
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - Contract and handler: [`order-return.surface.ts`](../../../apps/demo/src/components/ui-calling/order-return.surface.ts), [`order-return.server.ts`](../../../apps/demo/server/order-return.server.ts)
 - Screen: the photos step in [`order-return.tsx`](../../../apps/demo/src/components/ui-calling/order-return.tsx); the `photo-picker` part in the ID step of [`job-application.tsx`](../../../apps/demo/src/components/ui-calling/job-application.tsx)

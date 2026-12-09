@@ -102,7 +102,7 @@ An outage (the API is down, a timeout) is `upstream_error` (502), and can be `re
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - Switches: [`failures.ts`](../../../apps/demo/server/failures.ts), toggled by `POST /api/demo/failures`
 - Server: [`order-status.server.ts`](../../../apps/demo/server/order-status.server.ts), [`order-return.server.ts`](../../../apps/demo/server/order-return.server.ts) (`resolve` reports the carrier listing no slots with `ctx.reportError`)

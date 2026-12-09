@@ -84,7 +84,7 @@ Nothing to write. `SurfaceProvider` shows its own step, in the user's language (
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - Contract: `verify: true` in [`shift-picker.surface.ts`](../../../apps/demo/src/components/ui-calling/shift-picker.surface.ts)
 - Verifier: `demoVerifier` in [`identity.ts`](../../../apps/demo/server/identity.ts), passed in [`ui.ts`](../../../apps/demo/server/ui.ts)

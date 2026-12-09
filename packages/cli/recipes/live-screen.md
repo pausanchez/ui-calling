@@ -2,7 +2,7 @@
 
 Use it when the agent learns things while the user is looking at the screen, and the screen should show them as they come: on a call, the agent writes down the case (invoice, amount, what the caller wants) and the caller sees it take shape on their phone, then confirms it.
 
-Full example: the "voice agent fills in the case" check in the simulated call ([`test-twilio.ts`](../../../scripts/test-twilio.ts)).
+Full example, in the ui-calling repo: the "voice agent fills in the case" check in the simulated call ([`test-twilio.ts`](../../../scripts/test-twilio.ts)).
 
 ## Contract
 
@@ -110,7 +110,7 @@ Each action's answer carries the revision its data was made with, and the screen
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - `update` and `waitForUpdate` (internal) in [`runtime.ts`](../../../packages/core/src/runtime.ts), `liveInput` in [`surface.ts`](../../../packages/core/src/surface.ts), the route in [`server/index.ts`](../../../packages/server/src/index.ts), the long poll in `SurfaceProvider` ([`react/index.tsx`](../../../packages/react/src/index.tsx))
 - Proof: the live checks in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts) on every store ("concurrent updates", "the user's actions can't be hidden", "an update landing while a handler runs", "a screen that goes away mid-wait"), and "two processes on one file" for SQLite

@@ -470,8 +470,18 @@ try {
   // Sections by heading, or by one word of it.
   assert.match(run(tmp, "guide", "toc"), /testing-without-servers/);
   assert.match(run(tmp, "guide", "testing"), /^## Testing without servers/);
+  // A long recipe by parts (UIC-70): its sections with sizes, one of them by a word, and its contents on top.
+  assert.match(run(tmp, "guide", "voice-agent", "toc"), /check-it-without-a-phone\s+Check it without a phone {2}\(\d+ KB\)/);
+  assert.match(run(tmp, "guide", "voice-agent", "set"), /^## Set up\n/);
+  assert.doesNotMatch(run(tmp, "guide", "voice-agent", "set"), /^## The server/m);
+  assert.match(run(tmp, "guide", "voice-agent"), /^<!-- \d+ KB\. Sections: set-up \(\d+ KB\), .*Print one: npx ui-calling guide voice-agent <section> -->/);
+  assert.match(run(tmp, "guide", "prefill"), /^# /, "a short recipe prints as it is");
+  assert.match(fails(tmp, "guide", "voice-agent", "nope"), /No section "nope" in voice-agent/);
+  assert.match(fails(tmp, "guide", "testing", "nope"), /takes no second word/);
+  assert.match(run(tmp, "guide", "prefill", "repo"), /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\//, "a recipe's section keeps the GitHub links");
   // From the CLI, the guide's repo links go to GitHub, not to paths that only exist in the repo.
   const printed = run(tmp, "guide");
+  assert.match(printed, /^<!-- \d+ KB\. Sections: /);
   assert.doesNotMatch(printed, /\]\(\.\.\//);
   assert.match(printed, /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\/scripts\/test-guarantees\.ts/);
   console.log(`ok         ${recipes.length} recipes listed, printed, and their links resolve`);

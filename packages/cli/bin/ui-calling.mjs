@@ -931,34 +931,67 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
     await devCommand(cmd);
     break;
   case "guide": {
+    // Piped into `head`: stop quietly once the reader has had enough.
+    process.stdout.on("error", (err) => {
+      if (err.code === "EPIPE") process.exit(0);
+      throw err;
+    });
     // `guide` is the whole guide; `guide recipes` lists the recipes; `guide <recipe>` prints one.
+    // `guide toc` / `guide <recipe> toc` list sections; `guide <section>` / `guide <recipe> <section>` print one, so a
+    // coding agent can read what it needs in one go (the guide is ~150 KB, the voice recipe ~50 KB).
     const recipesDir = join(pkgDir, "recipes");
     const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !== "README.md").map((f) => f.slice(0, -3));
-    const [topic] = names;
+    const [topic, sub] = names;
     const guide = repoLinks(readFileSync(join(pkgDir, "GUIDE.md"), "utf8"), "packages/cli");
-    // The guide's sections, by their ## heading: `guide toc` lists them, `guide <section>` prints one. A ### heading
-    // works too (guide vite), printing just that part.
     const slug = (title) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const cut = (level) =>
-      guide.split(new RegExp(`^(?=#{${level}} )`, "m")).flatMap((text) => {
+    // A document's sections by their ## heading; a ### heading works too (guide vite), printing just that part.
+    const cut = (md, level) =>
+      md.split(new RegExp(`^(?=#{${level}} )`, "m")).flatMap((text) => {
         const title = text.match(new RegExp(`^#{${level}} (.*)`))?.[1].replace(/`/g, "");
         return title ? [{ title, slug: slug(title), text: level === 3 ? text.split(/^(?=## )/m)[0] : text }] : [];
       });
-    const sections = cut(2);
-    const parts = [...sections, ...cut(3)];
-    const word = topic?.toLowerCase();
-    const section = topic && (parts.find((x) => x.slug === word) ?? parts.find((x) => x.slug.split("-").includes(word)));
-    if (!topic) process.stdout.write(guide);
+    const find = (parts, word) => parts.find((x) => x.slug === word) ?? parts.find((x) => x.slug.split("-").includes(word));
+    const kb = (text) => `${Math.max(1, Math.round(Buffer.byteLength(text) / 1024))} KB`;
+    const toc = (parts, cmd) => {
+      for (const x of parts) console.log(`  ${x.slug.padEnd(38)} ${x.title}  (${kb(x.text)})`);
+      console.log(`\nPrint one: ${cmd} <section> (one word of it is enough)`);
+    };
+    // A long document starts with its contents, so a reader that gets it cut off knows how to fetch the rest.
+    const withContents = (md, parts, cmd) =>
+      Buffer.byteLength(md) < 24 * 1024
+        ? md
+        : `<!-- ${kb(md)}. Sections: ${parts.map((x) => `${x.slug} (${kb(x.text)})`).join(", ")}. Print one: ${cmd} <section> -->\n\n${md}`;
+    const sections = cut(guide, 2);
+    const parts = [...sections, ...cut(guide, 3)];
+    const fail = (what) => {
+      console.error(what);
+      process.exit(1);
+    };
+    // Only a recipe takes a second word: anything else would be silently ignored, and an agent would read the wrong part.
+    if (sub && !recipes.includes(topic)) fail(`"guide ${topic}" takes no second word ("${sub}"). A section is one word: npx ui-calling guide ${sub}, or see npx ui-calling guide toc.`);
+    if (!topic) process.stdout.write(withContents(guide, sections, "npx ui-calling guide"));
     else if (topic === "toc") {
       console.log("Sections (npx ui-calling guide <section>, or one word of it, e.g. guide agent):\n");
-      for (const x of sections) console.log(`  ${x.slug.padEnd(38)} ${x.title}`);
-      console.log(`\nRecipes (npx ui-calling guide <recipe>): ${recipes.join(", ")}`);
+      for (const x of sections) console.log(`  ${x.slug.padEnd(38)} ${x.title}  (${kb(x.text)})`);
+      console.log(`\nRecipes (npx ui-calling guide <recipe>; guide <recipe> toc lists its sections): ${recipes.join(", ")}`);
     } else if (topic === "recipes") process.stdout.write(repoLinks(readFileSync(join(recipesDir, "README.md"), "utf8")));
-    else if (recipes.includes(topic)) process.stdout.write(repoLinks(readFileSync(join(recipesDir, `${topic}.md`), "utf8")));
-    else if (section) process.stdout.write(section.text);
-    else {
-      console.error(`No section or recipe "${topic}". See npx ui-calling guide toc.`);
-      process.exit(1);
+    else if (recipes.includes(topic)) {
+      const recipe = repoLinks(readFileSync(join(recipesDir, `${topic}.md`), "utf8"));
+      const own = cut(recipe, 2);
+      const cmd = `npx ui-calling guide ${topic}`;
+      if (!sub) process.stdout.write(withContents(recipe, own, cmd));
+      else if (sub === "toc") {
+        console.log(`Sections of ${topic} (${kb(recipe)}):\n`);
+        toc(own, cmd);
+      } else {
+        const one = find([...own, ...cut(recipe, 3)], sub.toLowerCase());
+        if (one) process.stdout.write(one.text);
+        else fail(`No section "${sub}" in ${topic}. See ${cmd} toc.`);
+      }
+    } else {
+      const section = find(parts, topic.toLowerCase());
+      if (section) process.stdout.write(section.text);
+      else fail(`No section or recipe "${topic}". See npx ui-calling guide toc.`);
     }
     break;
   }
@@ -995,7 +1028,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     (--port 3000, --webhook-path /api/whatsapp/webhook, -- your dev command)
   guide             print the guide for building surfaces (for people and coding agents)
   guide toc         list its sections and the recipes; "guide <section>" prints one section
-                    (a word is enough: guide vite, guide testing), "guide <recipe>" one recipe`;
+                    (a word is enough: guide vite, guide testing), "guide <recipe>" one recipe,
+                    "guide <recipe> toc" its sections, "guide <recipe> <section>" one of them`;
     // `init --help`: only that command's lines (a command starts at two spaces of indent; its options at more).
     const lines = help.split("\n");
     const start = cmd && cmd !== "help" ? lines.findIndex((l) => l.startsWith(`  ${cmd} `) || l === `  ${cmd}`) : -1;
