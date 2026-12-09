@@ -26,6 +26,14 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string,
    */
   files?: readonly F[];
   /**
+   * The event hands its files over for good (an invoice photo sent with a claim), not a draft step the user can still
+   * change. Once it's recorded, `ui.deleteFile` refuses every file it lists (`not_found`, as for a sent file), on any
+   * link of that user and surface, even while the link stays open: a stale tab can't take the photo back. Without it,
+   * a listed file can be deleted until one of the user's links of this surface completes. A field also in `redact`
+   * isn't listed, so the event keeps every file of that user and surface uploaded before it. Needs `files`.
+   */
+  keepFiles?: boolean;
+  /**
    * Show the payload as JSON after `describe` in what the agent reads. Default true. Set it to false when
    * `describe` already quotes everything that matters (a long free-text field would otherwise appear twice).
    */
@@ -42,7 +50,8 @@ export function event<P extends z.ZodType, const R extends string = never, const
   payload: P,
   // `files` names payload fields holding file IDs, checked here like `redact`: a typo, or a field that isn't a
   // string or string[], doesn't compile.
-  opts: Omit<EventDef<P, R, F>, "payload"> & { files?: readonly FileIdField<z.infer<P>>[] },
+  // `keepFiles` only with `files`: on an event without files it would keep nothing.
+  opts: Omit<EventDef<P, R, F>, "payload" | "keepFiles"> & { files?: readonly FileIdField<z.infer<P>>[] } & ([F] extends [never] ? { keepFiles?: never } : { keepFiles?: boolean }),
 ): EventDef<P, R, F> {
   return { payload, ...opts };
 }

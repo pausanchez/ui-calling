@@ -33,6 +33,7 @@ defineSurface({
 - **The store must keep files.** `sqliteStore()`, `postgresStore()` and the in-memory store do. `createUiCalling` refuses to start when a surface declares `files` and the store can't keep them, and when an event lists `files` on a surface without slots.
 - **`accept`:** `image/*` means JPEG, PNG, WebP, GIF, HEIC/HEIF and AVIF, never SVG (it can carry scripts). Add `"application/pdf"` for documents: they're stored and shown to the user, but the model is only told it can't see them (see step 4). The server checks each file's first bytes and stores the type they show.
 - **The runtime checks the IDs, so the handler doesn't.** Before the handler runs, every ID in a `files` field must be one this user may use: uploaded through this link, or through their earlier links to the same surface (a saved draft keeps those IDs; this needs a store with `listSessions`, which `MemoryStore`, `sqliteStore` and `postgresStore` have: without it, only this link's own uploads). Anything else (made up, deleted, another user's) gets `400 invalid_payload` with `reason: "unknown_file"` and nothing is recorded. `SurfaceReason` includes `"unknown_file"` for that event: give it a message on the screen (step 3). A repeated ID counts once.
+- **Handed over, not a draft:** when the event itself sends the file for good and the link stays open (an invoice photo on a claim screen during a call), add `keepFiles: true`. From the moment it's recorded no link of that user can delete the files it lists, not even a stale second tab: `removeFile` gets `not_found`. Leave it off for a draft step the user can still change before they finish.
 - **What gets recorded:** the event carries `files` (id, slot, name, type, size; never the bytes), and the agent reads them on the event's line: `files: "lid.jpg" (image/jpeg, 312 KB, id …)`, even with `includePayload: false`. A field also in `redact` (an ID document) is checked the same way, but its files stay out of `UiEvent.files` and the agent never sees them.
 
 ## 2. Server
@@ -271,7 +272,7 @@ Not in the package; for reading if you have the repo.
 - The agent's turns: `userContent` and `runClaude` (`anthropicDropOldImages`) in [`agent.ts`](../../../apps/demo/server/agent.ts)
 - Proof:
   - "photos upload through the link" in [`smoke.ts`](../../../apps/demo/server/smoke.ts): the upload, a refused PDF that doesn't wake the agent, `unknown_file`, and the image in Claude's content;
-  - the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), and retried uploads on every store in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts);
+  - the file checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts), and retried uploads and `keepFiles` on every store in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts);
   - `agentContent`, every converter and fallback, and the `…DropOldImages` helpers in [`test-adapters.ts`](../../../scripts/test-adapters.ts);
   - the downscale sizes in [`test-parts.ts`](../../../scripts/test-parts.ts), and a real camera photo, EXIF and lost answers in WebKit and Chromium in [`photo-picker.spec.ts`](../../../e2e/photo-picker.spec.ts);
   - on a call: "speakScreenEvents photo" in [`test-twilio.ts`](../../../scripts/test-twilio.ts).

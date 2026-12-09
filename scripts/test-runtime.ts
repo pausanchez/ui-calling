@@ -799,6 +799,69 @@ await check("files: a store without listSessions keeps each link to its own uplo
   await ui.deleteFile(a, p.id); // A's own, which no other link could have sent
 });
 
+await check("files: keepFiles only goes with `files`, and the runtime refuses it without them (UIC-59)", async () => {
+  event(z.object({ photo: z.string() }), { describe: () => "x", files: ["photo"], keepFiles: true });
+  // @ts-expect-error an event without `files` has nothing to keep
+  event(z.object({ note: z.string() }), { describe: () => "x", keepFiles: true });
+  const handWritten = defineSurface({
+    name: "hand_written",
+    description: "x",
+    input: z.object({}),
+    data: z.object({}),
+    // Built without event(): the types can't stop it, the runtime does.
+    events: { sent: { payload: z.object({}), describe: () => "Sent", keepFiles: true } },
+    files: { photos: { accept: ["image/*"], maxBytes: 1000 } },
+  });
+  assert.throws(
+    () => createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [implement(handWritten, { resolve: async () => ({}), summarize: () => "" })] }),
+    /hand_written: the sent event sets `keepFiles`, but lists no `files` fields/,
+  );
+});
+
+const handover = defineSurface({
+  name: "handover",
+  description: "Sends an invoice photo with a claim.",
+  input: z.object({}),
+  data: z.object({}),
+  events: {
+    photo_picked: event(z.object({ photo: z.string() }), { describe: () => "Picked a photo", files: ["photo"] }),
+    invoice_sent: event(z.object({ invoice: z.string() }), { describe: () => "Sent the invoice photo", files: ["invoice"], keepFiles: true }),
+  },
+  files: { photos: { accept: ["image/*"], maxBytes: 1000, maxFiles: 4 } },
+});
+
+await check("files: a keepFiles event keeps its file through the HTTP route, from a stale tab of the same open link (UIC-59)", async () => {
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [implement(handover, { resolve: async () => ({}), summarize: () => "" })] });
+  const http = uiCallingHandler(ui);
+  const t = token((await ui.call("show_handover", {}, { conversationId: "c-keep", subject: "user-keep" })).url);
+  const bytes = async () => new Uint8Array(await png().arrayBuffer());
+  const invoice = await ui.upload(t, "photos", { name: "invoice.png", type: "image/png", bytes: await bytes() });
+  await ui.emit(t, "invoice_sent", { invoice: invoice.id }); // tab A
+  const del = await http(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${invoice.id}`, { method: "DELETE" })); // tab B
+  assert.equal(del.status, 404);
+  assert.equal((await http(new Request(`https://ui.example.com/api/ui/sessions/${t}/files/${invoice.id}`))).status, 200, "still there, and shown");
+});
+
+await check("files: on a store without listSessions, a keepFiles event still keeps its link's file; a draft's can go (UIC-59)", async () => {
+  const store = new MemoryStore();
+  (store as { listSessions?: unknown }).listSessions = undefined;
+  let lists = 0;
+  const listEvents = store.listEvents.bind(store);
+  store.listEvents = async (q) => (lists++, listEvents(q));
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(handover, { resolve: async () => ({}), summarize: () => "" })] });
+  const t = token((await ui.call("show_handover", {}, { conversationId: "c-keep-nl", subject: "user-keep-nl" })).url);
+  const bytes = async () => new Uint8Array(await png().arrayBuffer());
+  const draft = await ui.upload(t, "photos", { name: "d.png", type: "image/png", bytes: await bytes() });
+  const invoice = await ui.upload(t, "photos", { name: "i.png", type: "image/png", bytes: await bytes() });
+  await ui.emit(t, "photo_picked", { photo: draft.id });
+  await ui.emit(t, "photo_picked", { photo: invoice.id });
+  await ui.emit(t, "invoice_sent", { invoice: invoice.id });
+  await assert.rejects(ui.deleteFile(t, invoice.id), (err: { code: string }) => err.code === "not_found");
+  lists = 0;
+  await ui.deleteFile(t, draft.id);
+  assert.equal(lists, 1, "one read of the link's own events");
+});
+
 await check("abandon: a screen that's only read can opt out, and one surface can wait longer", async () => {
   const screen = (name: string, abandonAfterMs?: number | false) =>
     defineSurface({ name, description: "x", input: z.object({}), data: z.object({}), events: {}, abandonAfterMs });
