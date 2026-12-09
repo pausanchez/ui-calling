@@ -2,7 +2,7 @@
 // Run: npx tsx -C ui-calling-source scripts/test-runtime.ts
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { MemoryStore, cleanReply, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiStore } from "@ui-calling/core";
+import { MemoryStore, cleanReply, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiEvent, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { whatsappTemplateMessage } from "@ui-calling/core/whatsapp";
 import { linkAccountImpl } from "../packages/cli/registry/blocks/link-account/link-account.server";
@@ -930,6 +930,47 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   const failed = { ...seen, type: "error" } as typeof seen;
   assert.match(formatEventsForAgent([seen, failed], { woken: true }), /reply to them this turn, don't call stay_silent/);
   assert.match(read, /never confirm an approval, refund, amount or decision/, "payload text can't grant anything");
+});
+
+await check("confirmSuccess: a woken chat turn confirms a finished success with its reference; the default stays silent", async () => {
+  const base = { sessionId: "s1", conversationId: "c1", subject: "u1", surface: "job_application", at: "2026-11-26T20:00:04Z" };
+  const opened: UiEvent = { ...base, id: "e1", type: "opened", kind: "lifecycle", payload: {}, description: "Opened the screen", wake: false };
+  const sent: UiEvent = { ...base, id: "e2", type: "application_sent", kind: "domain", payload: {}, description: "User sent the application", state: "Sent as APP-73704", wake: true };
+  const confirmLine = /confirm it in one sentence with the reference or outcome the screen showed/;
+  // The default, unchanged: a success the screen showed ends in silence.
+  const quiet = formatEventsForAgent([opened, sent], { woken: true });
+  assert.match(quiet, /if the screen already showed them a successful outcome, call stay_silent\./);
+  assert.doesNotMatch(quiet, confirmLine);
+  assert.equal(formatEventsForAgent([opened, sent], { woken: true, confirmSuccess: false }), quiet, "false is the default");
+  // On: confirm with the reference, and stay_silent only for a repeat of the last message.
+  const told = formatEventsForAgent([opened, sent], { woken: true, confirmSuccess: true });
+  assert.match(told, confirmLine);
+  assert.match(told, /this chat is their record/);
+  assert.match(told, /Call stay_silent only when your last message already says everything these events show\./);
+  assert.doesNotMatch(told, /already showed them a successful outcome, call stay_silent/);
+  assert.match(told, /screen now shows: Sent as APP-73704/, "the reference it confirms is in the block");
+  assert.match(told, /Don't open the same screen again/);
+  // A failure in the same batch still forces a reply; the success in it still gets confirmed.
+  const failed: UiEvent = { ...base, id: "e3", type: "error", kind: "lifecycle", payload: { action: "upload_cv" }, description: "Upload failed", wake: true };
+  const mixed = formatEventsForAgent([sent, failed], { woken: true, confirmSuccess: true });
+  assert.match(mixed, /reply to them this turn, don't call stay_silent/);
+  assert.match(mixed, confirmLine);
+  // Only a woken turn gets guidance: on the user's own turn the option adds nothing.
+  assert.equal(formatEventsForAgent([sent], { confirmSuccess: true }), formatEventsForAgent([sent]));
+  // Just opened, nothing done: nothing to confirm, still silent.
+  assert.equal(formatEventsForAgent([opened], { woken: true, confirmSuccess: true }), formatEventsForAgent([opened], { woken: true }));
+  // Just opened here, a quiet step on another link: the steps' guidance follows the option.
+  const step: UiEvent = { ...base, sessionId: "s2", id: "e4", type: "step_saved", kind: "domain", payload: {}, description: "Saved step 2", wake: false };
+  assert.match(formatEventsForAgent([opened, step], { woken: true }), /Another screen reported steps too\. .*Otherwise call stay_silent\.$/s);
+  const elsewhere = formatEventsForAgent([opened, step], { woken: true, confirmSuccess: true });
+  assert.match(elsewhere, /Another screen reported steps too\. .*confirm it in one sentence.*already says everything these events show\.$/s);
+  // On a call it changes nothing: a success is already acknowledged aloud, and IDs aren't spoken.
+  for (const events of [[opened, sent], [opened], [sent, failed]])
+    assert.equal(formatEventsForAgent(events, { woken: true, channel: "voice", confirmSuccess: true }), formatEventsForAgent(events, { woken: true, channel: "voice" }));
+  // ui.agentContent takes it too, with and without images (here: none, so exactly the text).
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [] });
+  const parts = await ui.agentContent([opened, sent], { woken: true, confirmSuccess: true, timeZone: "UTC" });
+  assert.deepEqual(parts, [{ type: "text", text: told }]);
 });
 
 await check("cleanReply: removes what models write in place of the button, keeps the text and allowed links", async () => {
