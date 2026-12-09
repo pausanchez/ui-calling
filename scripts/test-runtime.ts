@@ -803,6 +803,7 @@ await check("files: keepFiles only goes with `files`, and the runtime refuses it
   event(z.object({ photo: z.string() }), { describe: () => "x", files: ["photo"], keepFiles: true });
   // @ts-expect-error an event without `files` has nothing to keep
   event(z.object({ note: z.string() }), { describe: () => "x", keepFiles: true });
+  event(z.object({ note: z.string() }), { describe: () => "x", keepFiles: false });
   const handWritten = defineSurface({
     name: "hand_written",
     description: "x",

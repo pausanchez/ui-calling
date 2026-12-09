@@ -51,7 +51,7 @@ export function event<P extends z.ZodType, const R extends string = never, const
   // `files` names payload fields holding file IDs, checked here like `redact`: a typo, or a field that isn't a
   // string or string[], doesn't compile.
   // `keepFiles` only with `files`: on an event without files it would keep nothing.
-  opts: Omit<EventDef<P, R, F>, "payload" | "keepFiles"> & { files?: readonly FileIdField<z.infer<P>>[] } & ([F] extends [never] ? { keepFiles?: never } : { keepFiles?: boolean }),
+  opts: Omit<EventDef<P, R, F>, "payload" | "keepFiles"> & { files?: readonly FileIdField<z.infer<P>>[] } & ([F] extends [never] ? { keepFiles?: false } : { keepFiles?: boolean }),
 ): EventDef<P, R, F> {
   return { payload, ...opts };
 }
