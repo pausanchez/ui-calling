@@ -2,6 +2,7 @@
 
 ui-calling surfaces as a toolset for Google's Agent Development Kit for TypeScript (`@google/adk` 2.5 or later).
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { LlmAgent } from "@google/adk";
 import { WOKEN_TURN, adkToolset } from "@ui-calling/adk";

@@ -1,11 +1,12 @@
 // Builds the docs site from the same Markdown the CLI prints (README, GUIDE, recipes), so the two never drift.
 // Output: docs-site/ (gitignored), ready for GitHub Pages. Run: npm run docs   (then open docs-site/index.html)
+// DOCS_OUT=<dir> builds somewhere else (scripts/test-cli.mjs does, to check the landing).
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { marked } from "marked";
 
 const root = resolve(import.meta.dirname, "..");
-const out = join(root, "docs-site");
+const out = process.env.DOCS_OUT ? resolve(process.env.DOCS_OUT) : join(root, "docs-site");
 const REPO = "https://github.com/pausanchez/ui-calling/blob/main/";
 // Where the site is served: link previews (og:image, og:url) need absolute URLs.
 const SITE = "https://pausanchez.github.io/ui-calling/";
@@ -35,6 +36,46 @@ const pages = [
 ];
 const bySrc = new Map(pages.map((p) => [p.src, p]));
 
+// The home page's landing (scripts/docs-landing.html). Its SDK tabs show each adapter's README snippet, the ts block
+// after its <!-- landing --> comment in packages/<dir>/README.md, so they change with the README; scripts/test-cli.mjs checks that every name they
+// import is in scripts/api.json, the frozen exports.
+const SDKS = [
+  { dir: "anthropic", label: "Anthropic" },
+  { dir: "openai", label: "OpenAI" },
+  { dir: "ai-sdk", label: "AI SDK" },
+  { dir: "bedrock", label: "Bedrock" },
+  { dir: "adk", label: "ADK" },
+  { dir: "mcp", label: "MCP" },
+];
+function sdkSnippet(dir) {
+  const md = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
+  const code = md.match(/^<!-- landing\b.*-->\n```ts\n([\s\S]*?)^```/m)?.[1];
+  if (!code) throw new Error(`packages/${dir}/README.md has no <!-- landing --> comment right before a ts block, for the docs landing`);
+  return code.trimEnd();
+}
+function sdkTabs() {
+  const tabs = SDKS.map(
+    ({ dir, label }, i) =>
+      `<button type="button" role="tab" id="sdk-tab-${dir}" data-sdk="${dir}" aria-controls="sdk-${dir}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${label}</button>`,
+  ).join("");
+  const panels = SDKS.map(
+    ({ dir, label }, i) =>
+      `<div class="sdk-panel" role="tabpanel" id="sdk-${dir}" aria-labelledby="sdk-tab-${dir}" tabindex="0"${i === 0 ? "" : " hidden"}>` +
+      `<div class="code"><button class="copy" type="button">Copy</button><pre><code class="language-typescript">${escape(sdkSnippet(dir))}</code></pre></div>` +
+      `<p class="sdk-foot"><code>npm install @ui-calling/${dir}</code> · <a href="${REPO}packages/${dir}/README.md" target="_blank" rel="noopener">${label} adapter README</a> · the whole loop: <code>npx ui-calling guide agent</code></p></div>`,
+  ).join("");
+  return `<div class="sdk-tabs"><div role="tablist" aria-label="Agent SDK">${tabs}</div>${panels}</div>`;
+}
+const landing = () => readFileSync(join(root, "scripts/docs-landing.html"), "utf8").replace("{{SDK_TABS}}", () => sdkTabs());
+
+// On the home page the landing is the header: README's banner, links row and badges (everything above the demo GIF)
+// stay on GitHub.
+function homeMarkdown(md) {
+  const at = md.indexOf('<p align="center"><img src="docs/demo.gif"');
+  if (at < 0) throw new Error("README.md: the demo GIF moved; update homeMarkdown() in build-docs.mjs");
+  return md.slice(at);
+}
+
 // GitHub's slugs: tags and HTML entities (an apostrophe is &#39;) dropped, so "What's stable" is #whats-stable here too.
 const slug = (text) => text.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?\w+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
 const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -56,7 +97,8 @@ function rewrite(href, page) {
 }
 
 function render(page) {
-  const md = readFileSync(join(root, page.src), "utf8");
+  const raw = readFileSync(join(root, page.src), "utf8");
+  const md = page.href === "index.html" ? homeMarkdown(raw) : raw;
   const toc = [];
   let title = "";
   const renderer = new marked.Renderer();
@@ -105,6 +147,8 @@ function layout(page, { title, body, toc }) {
     ? `<h4>On this page</h4><ul>${toc.map((h) => `<li class="d${h.depth}"><a href="#${h.id}">${h.html}</a></li>`).join("")}</ul>`
     : "";
   const fullTitle = title === "ui-calling" ? title : `${escape(title)} · ui-calling`;
+  const home = page.href === "index.html";
+  const source = `<p class="source">Source: <a href="${REPO + page.src}" target="_blank" rel="noopener">${page.src}</a></p>`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -136,10 +180,15 @@ function layout(page, { title, body, toc }) {
 </head>
 <body>
 <header class="top"><div class="bar"><a class="brand" href="${rel("index.html")}" aria-label="ui-calling home">${logo}</a><nav aria-label="Site">${nav}</nav></div></header>
-<div class="shell">
+${
+  home
+    ? `<main class="home">${landing()}<div class="shell"><aside class="side">${contents}</aside><div class="doc">${body}${source}</div></div></main>`
+    : `<div class="shell">
   <aside class="side">${recipeLinks}${contents}</aside>
-  <main>${body}<p class="source">Source: <a href="${REPO + page.src}" target="_blank" rel="noopener">${page.src}</a></p></main>
-</div>
+  <main>${body}${source}</main>
+</div>`
+}
+<div id="copy-status" class="sr-only" role="status"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-typescript.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-jsx.min.js"></script>
@@ -148,12 +197,13 @@ function layout(page, { title, body, toc }) {
 <script>
 for (const b of document.querySelectorAll(".copy")) {
   b.addEventListener("click", async () => {
-    const text = b.nextElementSibling.innerText;
+    const text = b.parentElement.querySelector("code").innerText;
     try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; }
+    document.getElementById("copy-status").textContent = b.textContent === "Copied" ? "Copied to the clipboard" : "Couldn't copy: select the text and copy it";
     setTimeout(() => (b.textContent = "Copy"), 1500);
   });
 }
-</script>
+</script>${home ? `\n<script src="landing.js"></script>` : ""}
 </body>
 </html>
 `;
@@ -166,8 +216,9 @@ for (const page of pages) {
   writeFileSync(file, layout(page, render(page)));
 }
 writeFileSync(join(out, "style.css"), readFileSync(join(root, "scripts/docs-style.css")));
+writeFileSync(join(out, "landing.js"), readFileSync(join(root, "scripts/docs-landing.js")));
 // Images the README shows (docs/demo.gif, docs/brand/), at the same relative path.
 cpSync(join(root, "docs"), join(out, "docs"), { recursive: true, filter: (f) => !f.endsWith(".md") });
 // GitHub Pages runs Jekyll unless told not to; it would skip nothing here, but it's slower and surprising.
 writeFileSync(join(out, ".nojekyll"), "");
-console.log(`docs-site/: ${pages.length} pages`);
+console.log(`${out.startsWith(root) ? out.slice(root.length + 1) : out}/: ${pages.length} pages`);

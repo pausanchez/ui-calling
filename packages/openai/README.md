@@ -2,6 +2,7 @@
 
 ui-calling surfaces as function tools for OpenAI's Responses or Chat Completions API. No SDK dependency.
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { openaiResponsesTools, runResponsesFunctionCall } from "@ui-calling/openai";
 

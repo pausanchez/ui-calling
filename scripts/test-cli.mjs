@@ -551,6 +551,34 @@ try {
     console.log(`checked    README: ${targets.length} links, the loop diagram's alt`);
   }
 
+  // Docs landing (UIC-77): the site builds, the home page has the landing and its script, and the SDK tabs (each
+  // adapter README's snippet) import only names the package exports, as pinned in scripts/api.json.
+  {
+    const site = join(tmp, "docs-site");
+    execFileSync(process.execPath, [join(root, "scripts/build-docs.mjs")], { env: { ...process.env, DOCS_OUT: site } });
+    const home = readFileSync(join(site, "index.html"), "utf8");
+    assert.ok(home.includes('id="loop"') && existsSync(join(site, "landing.js")), "index.html has the live loop and landing.js");
+    assert.ok(!home.includes("{{"), "every placeholder in docs-landing.html is filled");
+    assert.ok(!home.includes("docs/brand/banner.svg"), "the landing replaces README's banner on the home page");
+    const api = JSON.parse(readFileSync(join(root, "scripts/api.json"), "utf8"));
+    const sdks = [...home.matchAll(/data-sdk="([a-z-]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(sdks, ["anthropic", "openai", "ai-sdk", "bedrock", "adk", "mcp"]);
+    for (const dir of sdks) {
+      const readmeMd = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
+      assert.match(readmeMd, /^<!-- landing\b.*-->\n```ts\n/m, `packages/${dir}/README.md marks its landing snippet with <!-- landing -->`);
+      const panel = home.match(new RegExp(`id="sdk-${dir}"[\\s\\S]*?</code>`))[0].replace(/&quot;/g, '"');
+      const imports = [...panel.matchAll(/import (?:type )?\{([^}]+)\} from "(@ui-calling\/[^"]+)"/g)];
+      assert.ok(imports.length, `the ${dir} tab imports from @ui-calling`);
+      for (const [, names, pkg] of imports)
+        for (const name of names.split(",").map((n) => n.trim().replace(/^type\s+/, "").replace(/\s+as\s+\w+$/, "")).filter(Boolean)) {
+          // Types aren't in api.json (it pins runtime exports): check them against the package's source instead.
+          const src = readFileSync(join(root, "packages", pkg.split("/")[1], "src/index.ts"), "utf8");
+          assert.ok(api[pkg]?.includes(name) || new RegExp(`\\b${name}\\b`).test(src), `the ${dir} tab (packages/${dir}/README.md) imports ${name} from ${pkg}, which isn't exported`);
+        }
+    }
+    console.log(`checked    docs landing: the loop, ${sdks.length} SDK tabs against scripts/api.json`);
+  }
+
   // Recipes: every one is listed and prints, and every link in them still points at a real file.
   const recipesDir = join(root, "packages/cli/recipes");
   const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !== "README.md");

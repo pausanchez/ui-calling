@@ -1,0 +1,75 @@
+<!-- The docs home page's landing, above README.md's content. build-docs.mjs fills the SDK tabs from each adapter's
+     README, and scripts/docs-landing.js runs the live loop. Green is what the agent sends, amber what comes back. -->
+<div class="landing">
+  <section class="hero" aria-labelledby="hero-title">
+    <p class="eyebrow"><span class="pill">Preview</span> Open source · MIT · self-hosted</p>
+    <h1 id="hero-title">Send a screen from any chat or phone call. <span>Your agent hears what happens on it.</span></h1>
+    <p class="lede">Tool calling lets an agent call your functions. ui-calling lets it call a screen: the user gets a link, and every step, stall and failure on it comes back into the conversation.</p>
+    <div class="install"><span class="prompt" aria-hidden="true">$</span><code>npx ui-calling init</code><button class="copy" type="button" aria-label="Copy npx ui-calling init">Copy</button></div>
+    <div class="ctas">
+      <a class="btn primary" href="getting-started.html">Get started</a>
+      <a class="btn" href="#try-the-demo">Try the demo</a>
+      <a class="gh" href="https://github.com/pausanchez/ui-calling" target="_blank" rel="noopener">View on GitHub</a>
+    </div>
+  </section>
+
+  <section class="loop" id="loop" aria-labelledby="loop-title">
+    <div class="loop-head">
+      <div>
+        <h2 id="loop-title">The loop, live</h2>
+        <p>A customer asks to return a cracked blender. Tap the screen, or leave it halfway, and watch what the agent reads.</p>
+      </div>
+      <div class="loop-controls">
+        <span class="driver" aria-live="polite"></span>
+        <button type="button" class="btn small" data-act="replay">Replay</button>
+      </div>
+    </div>
+    <div class="panes">
+      <div class="pane chat" role="group" aria-labelledby="chat-title">
+        <p class="pane-title" id="chat-title"><span class="dot agent" aria-hidden="true"></span>Chat with Acme Store</p>
+        <ol class="msgs" aria-live="off"></ol>
+      </div>
+      <div class="pane phone-pane" role="group" aria-labelledby="phone-title">
+        <p class="pane-title" id="phone-title">The screen, on their phone</p>
+        <div class="phone"><div class="screen"></div></div>
+        <button type="button" class="btn small leave" data-act="leave" disabled>Leave the screen</button>
+      </div>
+      <div class="pane timeline" role="group" aria-labelledby="timeline-title">
+        <p class="pane-title" id="timeline-title"><span class="dot signal" aria-hidden="true"></span>What the agent reads</p>
+        <ol class="events" aria-live="off"></ol>
+        <p class="legend"><span class="tag agent">agent sends</span> <span class="tag quiet">recorded</span> <span class="tag wake">wakes the agent</span></p>
+      </div>
+    </div>
+    <p class="loop-hint">Simulated in this page: the real thing is a <code>show_order_return</code> tool, a React screen and <code>formatEventsForAgent</code>. Abandon is opt-in: it wakes the agent once you set <code>abandonAfterMs</code>. Run it for real with <a href="#try-the-demo">the demo</a>.</p>
+  </section>
+
+  <section class="cards" aria-labelledby="cards-title">
+    <h2 id="cards-title" class="kicker">Why ui-calling</h2>
+    <div class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>
+      <h3>Any channel, a phone call too</h3>
+      <p>A screen is a link: WhatsApp, SMS, email, a web chat. On a call, the voice agent texts it and hears what the caller does.</p>
+    </div>
+    <div class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="M19 2.5l1.5-1M21.5 5H23"/></svg>
+      <h3>Wakes the agent</h3>
+      <p>Most events wait for the next turn. A finished task, a failure or, once you opt in, an abandon starts one, so the agent writes first.</p>
+    </div>
+    <div class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>
+      <h3>React screens in your repo</h3>
+      <p>Copied into your project as source you own, like shadcn/ui. One <code>defineSurface</code> types the tool, the server and the screen.</p>
+    </div>
+    <div class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <h3>Self-hosted, MIT</h3>
+      <p>Your server, your store (SQLite or Postgres), your domain. Links carry only a random token, scoped to one user.</p>
+    </div>
+  </section>
+
+  <section class="sdks" aria-labelledby="sdks-title">
+    <h2 id="sdks-title">The agent you already have</h2>
+    <p>Each adapter turns your screens into tools for its SDK. The snippets are the adapters' own READMEs.</p>
+    {{SDK_TABS}}
+  </section>
+</div>

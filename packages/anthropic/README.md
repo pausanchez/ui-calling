@@ -2,6 +2,7 @@
 
 ui-calling surfaces as tools for the Anthropic SDK, with the tool runner or a manual loop.
 
+<!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->
 ```ts
 import { anthropicRunnableTools } from "@ui-calling/anthropic";
 
