@@ -44,6 +44,8 @@ const text = (html) =>
 
 /** A link in the Markdown, as the site should have it: another page, or the file on GitHub. */
 function rewrite(href, page) {
+  // README's "Docs" link points at this site: on the site, it's the home page.
+  if (href === SITE) return posix.relative(posix.dirname(page.href), "index.html") || "index.html";
   if (/^(https?:|mailto:|#)/.test(href)) return href;
   const [path, hash] = href.split("#");
   const target = posix.normalize(posix.join(posix.dirname(page.src), path));
