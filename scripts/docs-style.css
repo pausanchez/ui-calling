@@ -126,4 +126,3 @@ main h1 picture img { display: block; }
 main [align="center"], main [align="center"] p { text-align: center; max-width: none; }
 main [align="center"] p { margin: 12px 0; }
 main [align="center"] a img { border: 0; border-radius: 0; vertical-align: middle; }
-main [align="center"] sub { color: var(--muted); font-size: 0.85rem; line-height: 1.5; }

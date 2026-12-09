@@ -9,7 +9,7 @@
 
 **[Docs](https://pausanchez.github.io/ui-calling/)** · **[Demo](#try-the-demo)** · **[Recipes](packages/cli/recipes/README.md)** · **[Guide for agents](packages/cli/GUIDE.md)**
 
-[![npm](https://img.shields.io/npm/v/@ui-calling/core/next?label=npm&color=00785f&labelColor=10201a)](https://www.npmjs.com/package/@ui-calling/core) [![CI](https://img.shields.io/github/actions/workflow/status/pausanchez/ui-calling/ci.yml?branch=main&label=CI&labelColor=10201a)](https://github.com/pausanchez/ui-calling/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-00785f?labelColor=10201a)](LICENSE) [![Contract: frozen](https://img.shields.io/badge/contract-frozen-00785f?labelColor=10201a)](#whats-stable)
+[![npm (preview)](https://img.shields.io/npm/v/@ui-calling/core/next?label=npm%20%28preview%29&color=00785f&labelColor=10201a)](https://www.npmjs.com/package/@ui-calling/core) [![CI](https://img.shields.io/github/actions/workflow/status/pausanchez/ui-calling/ci.yml?branch=main&label=CI&labelColor=10201a)](https://github.com/pausanchez/ui-calling/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-00785f?labelColor=10201a)](LICENSE) [![Contract: frozen](https://img.shields.io/badge/contract-frozen-00785f?labelColor=10201a)](#whats-stable)
 
 </div>
 
@@ -17,7 +17,7 @@
 
 <div align="center">
 
-<sub>**Preview** on npm as `0.1.0-preview`, not ready for production. The contract is [frozen](#whats-stable), the rest may still change. MIT licensed and self-hosted. [What's tested and what isn't](docs/guarantees.md).</sub>
+**Preview** on npm as `0.1.0-preview`, **not ready for production**. The contract is [frozen](#whats-stable), the rest may still change. [What's tested and what isn't](docs/guarantees.md) (restarts, retries, crashes, link security, several instances). MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
 
 </div>
 
@@ -48,7 +48,7 @@ Most events are just recorded for the agent's next turn. The ones that matter (a
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/loop-dark.svg">
-    <img src="docs/brand/loop.svg" width="560" alt="The loop: the agent calls show_order_return({ order_id }) and gets a link, an opaque token bound to this conversation and this user, that expires. The chat shows a Start return button. The user opens it and the server loads only what they may see. Picking items and giving a reason are recorded quietly, step by step. After 15 minutes idle, 'User stopped partway… Step 2 of 5' wakes the agent, which writes first: 'Want to send the photos later?'">
+    <img src="docs/brand/loop.svg" width="560" alt="The loop: the agent calls show_order_return({ order_id }) and gets a link, an opaque token bound to this conversation and this user, that expires. The chat shows a Start return button. The user opens it and the server loads only what they may see. Picking items and giving a reason are recorded quietly, step by step. After 15 minutes idle, “User stopped partway… Step 2 of 5” wakes the agent, which writes first: “Want to send the photos later?”">
   </picture>
 </p>
 

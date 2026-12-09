@@ -527,6 +527,30 @@ try {
   assert.match(read("monorepo", "apps/web/ui-calling/ui.ts"), /orderStatusImpl,/);
   console.log("generated  monorepo/apps/web (+1 block)");
 
+  // README (UIC-76): every relative link, image and srcset is a real file, every #anchor a heading (GitHub's slugs,
+  // the same rule as build-docs.mjs), and the loop diagram's alt is the text build-brand.mjs puts in loop.svg.
+  {
+    const readme = readFileSync(join(root, "README.md"), "utf8").replace(/^```[\s\S]*?^```/gm, "").replace(/`[^`\n]*`/g, "");
+    const slug = (t) => t.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?\w+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
+    const anchors = new Set([...readme.matchAll(/^#{1,6} (.+)$/gm)].map(([, h]) => slug(h)));
+    const targets = [
+      ...[...readme.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]),
+      ...[...readme.matchAll(/\b(?:href|src|srcset)="([^"]+)"/g)].map((m) => m[1]),
+    ];
+    assert.ok(targets.includes("docs/brand/loop.svg"), "README shows docs/brand/loop.svg");
+    for (const target of targets) {
+      if (/^(https?:|mailto:)/.test(target)) continue;
+      const [path, hash] = target.split("#");
+      if (path) assert.ok(existsSync(join(root, path)), `README links to ${path}, which doesn't exist`);
+      else assert.ok(anchors.has(hash), `README links to #${hash}, which no heading has`);
+    }
+    const quotes = (s) => s.replace(/[“”‘’"]/g, "'");
+    const alt = readme.match(/<img src="docs\/brand\/loop\.svg"[^>]*\balt="([^"]*)"/)[1];
+    const title = readFileSync(join(root, "docs/brand/loop.svg"), "utf8").match(/<title>([^<]*)<\/title>/)[1];
+    assert.equal(quotes(alt), quotes(title), "README's loop alt matches LOOP_ALT in build-brand.mjs (run npm run brand, then copy it)");
+    console.log(`checked    README: ${targets.length} links, the loop diagram's alt`);
+  }
+
   // Recipes: every one is listed and prints, and every link in them still points at a real file.
   const recipesDir = join(root, "packages/cli/recipes");
   const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !== "README.md");
