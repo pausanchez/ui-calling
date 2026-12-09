@@ -1,6 +1,6 @@
 # ui-calling
 
-**Send a screen from any chat. Your agent hears what happens on it.**
+**Send a screen from any chat or phone call. Your agent hears what happens on it.**
 
 Built for the conversations that would otherwise be lost: the user who stops halfway, the payment that fails, the slot that disappears.
 
@@ -22,7 +22,7 @@ Your agent is talking to a customer on WhatsApp. To process a return it needs th
 
 It writes back in the chat: "Want to send the photos later? Your progress is saved." The link, or a new one once it expires, opens at the photos. (Abandon is opt-in: nothing wakes the agent until you set `abandonAfterMs`.)
 
-That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP. Screens are React, copied into your repo, and it's self-hosted.
+That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat, a phone call), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP. Screens are React, copied into your repo, and it's self-hosted.
 
 **On a phone call too:** with `@ui-calling/twilio`, a voice agent texts the link and hears what the caller does on the screen while they keep talking. [Recipe](packages/cli/recipes/voice-agent.md).
 
