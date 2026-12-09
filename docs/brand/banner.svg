@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="400" viewBox="0 0 1600 400" role="img" aria-label="ui-calling: Send a screen from any chat or phone call. Your agent hears what happens on it.">
+  <title>ui-calling: Send a screen from any chat or phone call. Your agent hears what happens on it.</title>
+  <clipPath id="frame"><rect width="1600" height="400" rx="24"/></clipPath>
+  <rect width="1600" height="400" rx="24" fill="#f3faf7"/>
+  <g clip-path="url(#frame)"><path d="M1450.7 115.7A110 110 0 0 1 1450.7 284.3" stroke="#00785f" stroke-width="6" stroke-linecap="round" fill="none" opacity="0.28"/>
+  <path d="M1477.7 83.6A152 152 0 0 1 1477.7 316.4" stroke="#00785f" stroke-width="6" stroke-linecap="round" fill="none" opacity="0.23"/>
+  <path d="M1504.7 51.4A194 194 0 0 1 1504.7 348.6" stroke="#00785f" stroke-width="6" stroke-linecap="round" fill="none" opacity="0.18"/>
+  <path d="M1531.7 19.2A236 236 0 0 1 1531.7 380.8" stroke="#00785f" stroke-width="6" stroke-linecap="round" fill="none" opacity="0.13"/>
+  <path d="M1558.7 -13.0A278 278 0 0 1 1558.7 413.0" stroke="#00785f" stroke-width="6" stroke-linecap="round" fill="none" opacity="0.08"/></g>
+  <rect x="1" y="1" width="1598" height="398" rx="23" fill="none" stroke="#cfe6dc" stroke-width="2"/>
+  <g transform="translate(459.0 44) scale(2.2)"><g transform="translate(0 2)"><g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="8" y="6" width="30" height="52" rx="8" stroke="#00785f" stroke-width="5"/>
+    <path d="M17 18h12" stroke="#00785f" stroke-width="4" opacity=".45"/>
+    <path d="M44.4 17.6a9 9 0 0 1 0 12.8M50.1 11.9a17 17 0 0 1 0 24.2" stroke="#00785f" stroke-width="5"/>
+    <rect x="15" y="41" width="16" height="9" rx="4.5" fill="#f0a020" stroke="none"/>
+  </g></g>
+  <g transform="translate(82 0)"><g fill="none" stroke="#10201a" color="#10201a" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 26v12a12 12 0 0 0 24 0V26M27 26v24"/>
+    <path d="M38 26v24"/><circle cx="38" cy="16" r="3.3" stroke="none" fill="currentColor"/>
+    <path d="M49 38h11"/>
+    <path d="M90.5 29.5a12 12 0 1 0 0 17"/>
+    <circle cx="111" cy="38" r="12"/><path d="M123 26v24"/>
+    <path d="M134 14v36M144 14v36"/>
+    <path d="M155 26v24"/><circle cx="155" cy="16" r="3.3" stroke="none" fill="currentColor"/>
+    <path d="M166 50V26M166 38a12 12 0 0 1 24 0v12"/>
+    <circle cx="213" cy="38" r="12"/><path d="M225 26v30a10 10 0 0 1-10 10h-8"/>
+  </g></g></g>
+  <text x="800" y="290" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="600" fill="#10201a">Send a screen from any chat or phone call.</text>
+  <text x="800" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="600" fill="#00785f">Your agent hears what happens on it.</text>
+</svg>
