@@ -1,8 +1,9 @@
 // Builds the docs site from the same Markdown the CLI prints (README, GUIDE, recipes), so the two never drift.
-// Output: docs-site/ (gitignored), ready for GitHub Pages. Run: npm run docs   (then open docs-site/index.html)
+// Output: docs-site/ (gitignored), ready for GitHub Pages. Run: npm run docs, then preview with `npx serve docs-site`
+// (opening the files directly works too, search included, but browsers block some of it on file://).
 // DOCS_OUT=<dir> builds somewhere else (scripts/test-cli.mjs does, to check the landing).
-// Next to each page goes its source Markdown, byte for byte (guide.html → guide.md), for "Copy as Markdown" and
-// llms.txt; search.json is the index the ⌘K search reads (scripts/docs-site.js).
+// Next to each page goes its Markdown (guide.html → guide.md: the source with its links made absolute), for "Copy as
+// Markdown" and llms.txt; search.js is the index the ⌘K search loads (scripts/docs-site.js), a script so it loads on file:// too.
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -149,11 +150,13 @@ export function callout(inner) {
   if (alert) {
     const kind = alert[1].toLowerCase();
     const [label, paths] = ALERTS[kind];
-    // "[!NOTE]" alone in its paragraph, or followed by the text on the next line.
+    // "[!NOTE]" alone in its paragraph (blocks follow), or followed by the text on the next line (which may start
+    // with inline HTML: `code`, **bold**).
     const rest = inner.slice(alert[0].length).replace(/^<\/p>\n?/, "");
-    return `<div class="callout callout-${kind}" role="note"><p class="callout-title">${icon(paths)}${label}</p>${rest.startsWith("<") ? rest : `<p>${rest}`}</div>\n`;
+    const block = /^<(p|ul|ol|pre|div|blockquote|table|h\d)\b/.test(rest);
+    return `<div class="callout callout-${kind}" role="note"><p class="callout-title">${icon(paths)}${label}</p>${block ? rest : `<p>${rest}`}</div>\n`;
   }
-  if (/^<p><strong>[^<]{1,24}\.<\/strong>/.test(inner)) return `<div class="callout callout-preview" role="note">${inner}</div>\n`;
+  if (/^<p><strong>Preview\.<\/strong>/.test(inner)) return `<div class="callout callout-preview" role="note">${inner}</div>\n`;
   return `<blockquote>\n${inner}</blockquote>\n`;
 }
 
@@ -162,7 +165,8 @@ export function callout(inner) {
 export function themedPictures(html) {
   return html.replace(
     /<picture>\s*<source media="\(prefers-color-scheme: dark\)" srcset="([^"]+)">\s*<img ([^>]*?)\s*\/?>\s*<\/picture>/g,
-    (_, dark, attrs) => `<img class="theme-light" ${attrs}><img class="theme-dark" ${attrs.replace(/\bsrc="[^"]*"/, `src="${dark}"`)} loading="lazy">`,
+    // Both lazy: the hidden one (display: none) is then never fetched.
+    (_, dark, attrs) => `<img class="theme-light" ${attrs} loading="lazy"><img class="theme-dark" ${attrs.replace(/\bsrc="[^"]*"/, `src="${dark}"`)} loading="lazy">`,
   );
 }
 
@@ -210,6 +214,42 @@ function rewrite(href, page) {
   if (linked) return fromHere(linked.href) + (hash ? `#${hash}` : "");
   return REPO + target + (hash ? `#${hash}` : "");
 }
+
+/** The same link in a page's served Markdown, read by an agent from anywhere: absolute, another page's .md, an image
+ * the site serves (docs/), or the file on GitHub. */
+function rewriteMd(href, page) {
+  if (/^(https?:|mailto:|#|\/)/.test(href)) return href;
+  const [path, hash] = href.split("#");
+  const target = posix.normalize(posix.join(posix.dirname(page.src), path));
+  const linked = bySrc.get(target);
+  if (linked) return SITE + mdHref(linked) + (hash ? `#${hash}` : "");
+  if (target.startsWith("docs/") && !target.endsWith(".md")) return SITE + target;
+  return REPO + target + (hash ? `#${hash}` : "");
+}
+
+/** A page's Markdown as served next to it (and copied by "Copy as Markdown"): the source with its links made
+ * absolute, so they work outside the repo. Code (fenced and inline) is left as written. */
+export function servedMarkdown(page) {
+  const md = readFileSync(join(root, page.src), "utf8");
+  return md
+    .split(/(^[ \t]*```[\s\S]*?^[ \t]*```[ \t]*$)/m)
+    .map((part, i) =>
+      i % 2
+        ? part
+        : part
+            .split(/(`[^`\n]*`)/)
+            .map((s, j) =>
+              j % 2
+                ? s
+                : s
+                    .replace(/\]\(([^)\s]+)((?:\s+"[^"]*")?)\)/g, (_, href, title) => `](${rewriteMd(href, page)}${title})`)
+                    .replace(/\b(href|src|srcset)="([^"]+)"/g, (_, attr, href) => `${attr}="${rewriteMd(href, page)}"`),
+            )
+            .join(""),
+    )
+    .join("");
+}
+export { pages as docsPages, mdHref };
 
 function render(page) {
   const raw = readFileSync(join(root, page.src), "utf8");
@@ -295,14 +335,21 @@ function layout(page, { title, body, toc }) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<script>
-// Before first paint: a theme picked with the header's button (docs-site.js) wins over the OS's.
-try { const t = localStorage.getItem("uic-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
-</script>
 <title>${fullTitle}</title>
 <meta name="description" content="${escape(DESCRIPTION)}">
-<meta name="theme-color" content="#f6f7f6" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0d1412" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f7f6" media="(prefers-color-scheme: light)" data-scheme="light">
+<meta name="theme-color" content="#0d1412" media="(prefers-color-scheme: dark)" data-scheme="dark">
+<script>
+// Before first paint: a theme picked with the header's button (docs-site.js) wins over the OS's, for the page and
+// for the browser's own chrome (theme-color).
+try {
+  const t = localStorage.getItem("uic-theme");
+  if (t === "light" || t === "dark") {
+    document.documentElement.dataset.theme = t;
+    for (const m of document.querySelectorAll('meta[name="theme-color"]')) m.media = m.dataset.scheme === t ? "all" : "not all";
+  }
+} catch {}
+</script>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="ui-calling">
 <meta property="og:title" content="${fullTitle}">
@@ -334,7 +381,7 @@ ${
   <main>${actions}${body}${source}</main>
 </div>`
 }
-<dialog class="search" aria-modal="true" aria-label="Search the docs">
+<dialog class="search" aria-label="Search the docs">
 <div class="search-box">${icon(SEARCH_ICON)}<input type="text" role="combobox" aria-label="Search the docs" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list" placeholder="Search the docs" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go"><button type="button" class="search-close" aria-label="Close search">Esc</button></div>
 <ul id="search-results" role="listbox" aria-label="Results"></ul>
 <p class="search-note" role="status" aria-live="polite"></p>
@@ -381,11 +428,11 @@ function build() {
     mkdirSync(dirname(file), { recursive: true });
     const rendered = render(page);
     writeFileSync(file, layout(page, rendered));
-    // The source as it is in the repo, byte for byte: "Copy as Markdown" copies this.
-    writeFileSync(join(out, mdHref(page)), readFileSync(join(root, page.src)));
+    // The source with absolute links (servedMarkdown): "Copy as Markdown" copies this, llms.txt links it.
+    writeFileSync(join(out, mdHref(page)), servedMarkdown(page));
     index.push(...searchEntries(page, rendered.title, rendered.body));
   }
-  writeFileSync(join(out, "search.json"), JSON.stringify(index));
+  writeFileSync(join(out, "search.js"), `window.__uicSearch = ${JSON.stringify(index)};\n`);
   writeFileSync(join(out, "llms.txt"), llmsTxt());
   writeFileSync(join(out, "style.css"), readFileSync(join(root, "scripts/docs-style.css")));
   writeFileSync(join(out, "site.js"), readFileSync(join(root, "scripts/docs-site.js")));

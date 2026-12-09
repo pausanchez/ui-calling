@@ -17,27 +17,27 @@
   }
 
   // Theme: system (no data-theme: the stylesheet follows the OS), light or dark, kept in localStorage. The inline
-  // script in <head> applies it before first paint; this button cycles it.
-  const THEMES = ["system", "light", "dark"];
+  // script in <head> applies it before first paint (the button's icon follows <html data-theme> in the stylesheet);
+  // this button cycles it. From system the first click goes to the scheme the OS isn't on, so the page visibly changes.
   const themeBtn = document.querySelector(".theme-btn");
   const darkOs = matchMedia("(prefers-color-scheme: dark)");
+  const order = () => (darkOs.matches ? ["system", "light", "dark"] : ["system", "dark", "light"]);
+  const nextOf = (theme) => order()[(order().indexOf(theme) + 1) % 3];
   const themeColors = [...document.querySelectorAll('meta[name="theme-color"]')].map((m) => [m, m.getAttribute("media")]);
   function applyTheme(theme) {
     if (theme === "system") delete html.dataset.theme;
     else html.dataset.theme = theme;
     // The browser's own chrome (theme-color) follows the page too.
-    for (const [meta, media] of themeColors) meta.setAttribute("media", theme === "system" ? media : media.includes(theme) ? "all" : "not all");
-    const next = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+    for (const [meta, media] of themeColors) meta.setAttribute("media", theme === "system" ? media : meta.dataset.scheme === theme ? "all" : "not all");
     const label = theme === "system" ? `system (${darkOs.matches ? "dark" : "light"})` : theme;
-    themeBtn.dataset.theme = theme;
-    themeBtn.setAttribute("aria-label", `Theme: ${label}. Switch to ${next}`);
+    themeBtn.setAttribute("aria-label", `Theme: ${label}. Switch to ${nextOf(theme)}`);
     themeBtn.title = `Theme: ${label}`;
   }
   const saved = () => html.dataset.theme || "system";
   applyTheme(saved());
   darkOs.addEventListener("change", () => applyTheme(saved()));
   themeBtn.addEventListener("click", () => {
-    const next = THEMES[(THEMES.indexOf(saved()) + 1) % THEMES.length];
+    const next = nextOf(saved());
     try { next === "system" ? localStorage.removeItem("uic-theme") : localStorage.setItem("uic-theme", next); } catch {}
     applyTheme(next);
     say(`Theme: ${next}`);
@@ -45,7 +45,7 @@
   // Another tab changed it.
   addEventListener("storage", (e) => e.key === "uic-theme" && applyTheme(e.newValue === "light" || e.newValue === "dark" ? e.newValue : "system"));
 
-  // "Copy as Markdown": the page's source, served next to it (build-docs.mjs). Safari only lets a page write to the
+  // "Copy as Markdown": the page's Markdown, served next to it (servedMarkdown in build-docs.mjs). Safari only lets a page write to the
   // clipboard during the click, so the fetch goes into the ClipboardItem as a promise.
   for (const b of document.querySelectorAll("[data-copy-md]")) {
     const label = b.querySelector("span");
@@ -75,8 +75,8 @@
     });
   }
 
-  // Search: search.json (one entry per heading, built with the site) loads on first open; scoring is a few weights
-  // over words, enough for these pages.
+  // Search: search.js (one entry per heading, built with the site) loads on first open, as a script so it works on
+  // file:// too; scoring is a few weights over words, enough for these pages.
   const dialog = document.querySelector("dialog.search");
   const input = dialog.querySelector("input");
   const list = dialog.querySelector("#search-results");
@@ -84,18 +84,27 @@
   const openBtn = document.querySelector(".search-btn");
   const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   openBtn.querySelector("kbd").textContent = mac ? "⌘K" : "Ctrl K";
-  let index, results = [], active = -1, opener = null;
+  let index, loadFailed = false, loading, results = [], active = -1, opener = null;
 
-  // Lowercase words without accents ("café" is "cafe"); a term matches the start of a word.
-  const words = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").split(/[^a-z0-9_$]+/).filter(Boolean);
-  const startOf = (t) => new RegExp(`(?:^|[^a-z0-9_$])(${t.replace(/\$/g, "\\$")})`, "i");
+  // Lowercase, without accents ("café" is "cafe") or apostrophes ("what's" is "whats", as in the #whats-stable
+  // anchor); a term matches the start of a word.
+  const fold = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/['\u2019]/g, "");
+  const words = (s) => fold(s).split(/[^a-z0-9_$]+/).filter(Boolean);
+  const reEsc = (t) => t.replace(/\$/g, "\\$");
+  const startOf = (t) => new RegExp(`(?:^|[^a-z0-9_$])${reEsc(t)}`);
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-  async function load() {
-    if (index) return index;
-    const entries = await fetch(`${root}search.json`).then((r) => r.json());
-    index = entries.map((e) => ({ ...e, hw: words(e.h), pw: words(e.p), kw: words(e.k || ""), xl: e.x.toLowerCase() }));
-    return index;
+  function load() {
+    loading ||= new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = `${root}search.js`;
+      s.onload = () => (window.__uicSearch ? resolve(window.__uicSearch) : reject(new Error("empty index")));
+      s.onerror = reject;
+      document.head.append(s);
+    }).then((entries) => {
+      index = entries.map((e) => ({ ...e, hw: words(e.h), pw: words(e.p), kw: words(e.k || ""), xl: fold(e.x) }));
+    });
+    return loading;
   }
   const hit = (list, q) => list.some((w) => w === q) ? 2 : list.some((w) => w.startsWith(q)) ? 1 : 0;
   function score(e, terms, phrase) {
@@ -105,24 +114,28 @@
       if (!s) return 0; // every word has to be somewhere
       total += s;
     }
-    if (e.h.toLowerCase().includes(phrase) || (e.k && e.k.includes(phrase.replace(/\s+/g, "-")))) total += 12;
+    if (e.hw.join(" ").includes(phrase) || (e.k && e.k.includes(phrase.replace(/\s+/g, "-")))) total += 12;
     if (e.u.indexOf("#") < 0) total += 2; // a whole page beats one of its sections
     return total;
   }
   function snippet(e, terms) {
+    // Positions in the folded text are close enough to the original's for a window of 150 characters.
     const found = terms.map((t) => e.xl.search(startOf(t))).filter((i) => i >= 0);
     const at = found.length ? Math.max(0, Math.min(...found) - 40) : 0;
     const raw = (at ? "…" : "") + e.x.slice(at, at + 150);
-    // Split on the terms (at word starts) before escaping, so a mark never lands inside an entity.
-    const any = new RegExp(`((?<![a-z0-9_$])(?:${[...terms].sort((a, b) => b.length - a.length).map((t) => t.replace(/\$/g, "\\$")).join("|")}))`, "i");
-    return raw.split(any).map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part))).join("");
+    // Split on the terms at word starts before escaping, so a mark never lands inside an entity. A term matches
+    // with an apostrophe between its letters ("whats" marks "What's"). No lookbehind: Safari before 16.4 lacks it.
+    const alts = [...terms].sort((a, b) => b.length - a.length).map((t) => [...t].map(reEsc).join("['\u2019]?")).join("|");
+    const parts = raw.split(new RegExp(`(^|[^a-zA-Z0-9_$\\u00C0-\\u024F])(${alts})`, "i"));
+    // split() with two groups: text, the character before, the term, text, ...
+    return parts.map((part = "", i) => (i % 3 === 2 ? `<mark>${esc(part)}</mark>` : esc(part))).join("");
   }
   function show(q) {
     const terms = words(q);
     if (!terms.length || !index) {
       results = [];
       list.innerHTML = "";
-      note.textContent = index ? "Type to search pages, sections and recipes." : "Loading…";
+      note.textContent = index ? "Type to search pages, sections and recipes." : loadFailed ? "Couldn't load the search index (search.js)." : "Loading…";
     } else {
       const phrase = terms.join(" ");
       results = index.map((e) => [score(e, terms, phrase), e]).filter(([s]) => s > 0).sort((a, b) => b[0] - a[0]).slice(0, 12).map(([, e]) => e);
@@ -152,7 +165,13 @@
     input.focus();
     input.select();
     show(input.value);
-    try { await load(); show(input.value); } catch { note.textContent = "Couldn't load the search index."; }
+    try {
+      await load();
+    } catch {
+      loadFailed = true;
+      loading = null; // try again next time
+    }
+    show(input.value);
   }
   function close() {
     if (!dialog.open) return;
@@ -192,7 +211,8 @@
     stops[(at + (e.shiftKey ? stops.length - 1 : 1)) % stops.length].focus();
   });
   document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+    // ⌘K on a Mac (Ctrl+K stays kill-line in its text fields), Ctrl+K elsewhere.
+    if ((mac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
       e.preventDefault();
       dialog.open ? close() : open();
     } else if (e.key === "/" && !dialog.open && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && !document.activeElement.isContentEditable) {
