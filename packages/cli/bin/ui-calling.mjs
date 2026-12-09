@@ -950,11 +950,20 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
         const title = text.match(new RegExp(`^#{${level}} (.*)`))?.[1].replace(/`/g, "");
         return title ? [{ title, slug: slug(title), text: level === 3 ? text.split(/^(?=## )/m)[0] : text }] : [];
       });
-    const find = (parts, word) => parts.find((x) => x.slug === word) ?? parts.find((x) => x.slug.split("-").includes(word));
+    // The whole slug, then its start (`what-went`), then words of it in a row anywhere (`went-wrong`, or one word).
+    const find = (parts, word) => {
+      const words = word.split("-").filter(Boolean);
+      const at = (slug) => {
+        const s = slug.split("-");
+        for (let i = 0; i + words.length <= s.length; i++) if (words.every((w, j) => s[i + j] === w)) return i;
+        return -1;
+      };
+      return parts.find((x) => x.slug === word) ?? (words.length ? parts.find((x) => at(x.slug) === 0) ?? parts.find((x) => at(x.slug) > 0) : undefined);
+    };
     const kb = (text) => `${Math.max(1, Math.round(Buffer.byteLength(text) / 1024))} KB`;
     const toc = (parts, cmd) => {
       for (const x of parts) console.log(`  ${x.slug.padEnd(38)} ${x.title}  (${kb(x.text)})`);
-      console.log(`\nPrint one: ${cmd} <section> (one word of it is enough)`);
+      console.log(`\nPrint one: ${cmd} <section> (one word of it, or its start, is enough)`);
     };
     // A long document starts with its contents, so a reader that gets it cut off knows how to fetch the rest.
     const withContents = (md, parts, cmd) =>

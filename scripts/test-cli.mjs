@@ -2,7 +2,7 @@
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -350,7 +350,29 @@ try {
   assert.match(checked, /^ok: /m, checked);
   assert.match(checked, /\[sms to \+34600000001\] Abrir: http:\/\/localhost:\d+\/s\//, "the SMS has the link's label, in the caller's language");
   nodeEsm.push("voice-agent");
-  console.log("ok         voice-agent recipe: its server typechecks and passes its own check");
+  // "Photos" gives a whole woken() and the start of answer() (UIC-71): swapped into the server, it still typechecks
+  // and passes the same check.
+  const photos = project("voice-agent-photos", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
+  run(photos, "init", "--deliver", "sms");
+  run(photos, "new", "pick-slot");
+  for (const file of ["server/voice.check.ts", "vite.config.ts", "index.html", "ui-calling/screen.tsx", "ui-calling/screen.css"]) copyFileSync(join(voice, file), join(photos, file));
+  const photoBlocks = [...recipe.slice(recipe.indexOf("**Photos.**")).matchAll(/```ts\n([^]*?)```/g)].slice(0, 2).map((m) => m[1]);
+  const [photoImport, ...photoWoken] = photoBlocks[0].split("\n\n");
+  let server = readFileSync(join(voice, "server/voice.ts"), "utf8");
+  const swap = (from, to, by) => {
+    const start = server.indexOf(from);
+    const end = server.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `voice.ts has ${from.trim()}`);
+    server = server.slice(0, start) + by + server.slice(end);
+  };
+  swap('import { anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";', "\n", photoImport.trim());
+  swap("  async function woken(", "\n});", photoWoken.join("\n\n").trimEnd());
+  swap("  async function answer(", "\n\n  async function runTools(", photoBlocks[1].trimEnd());
+  writeFileSync(join(photos, "server/voice.ts"), server);
+  const photoChecked = execFileSync("npx", ["tsx", "-C", "ui-calling-source", "server/voice.check.ts"], { cwd: photos, stdio: "pipe", env }).toString();
+  assert.match(photoChecked, /^ok: /m, photoChecked);
+  nodeEsm.push("voice-agent-photos");
+  console.log("ok         voice-agent recipe: its server typechecks and passes its own check, with photos too");
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
   const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
@@ -478,6 +500,10 @@ try {
   assert.match(run(tmp, "guide", "prefill"), /^# /, "a short recipe prints as it is");
   assert.match(fails(tmp, "guide", "voice-agent", "nope"), /No section "nope" in voice-agent/);
   assert.match(fails(tmp, "guide", "testing", "nope"), /takes no second word/);
+  // The start of a slug with its hyphens, as the toc shows it, or words of it in a row (UIC-72).
+  assert.match(run(tmp, "guide", "voice-agent", "what-went"), /^## What went wrong when we built it\n/);
+  assert.match(run(tmp, "guide", "voice-agent", "went-wrong"), /^## What went wrong when we built it\n/);
+  assert.match(run(tmp, "guide", "testing-without"), /^## Testing without servers/);
   assert.match(run(tmp, "guide", "prefill", "repo"), /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\//, "a recipe's section keeps the GitHub links");
   // From the CLI, the guide's repo links go to GitHub, not to paths that only exist in the repo.
   const printed = run(tmp, "guide");

@@ -15,6 +15,14 @@ npx ui-calling init --deliver sms
 npx ui-calling new pick-slot
 ```
 
+To typecheck (`npx tsc`), add the `tsconfig.json` that init's "Next" asks for. `strict` is fine, and so are init's stricter options:
+
+```json
+{ "compilerOptions": { "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true, "allowImportingTsExtensions": true, "strict": true } }
+```
+
+npm may warn that esbuild's install script wasn't approved (`npm warn install-scripts …`): that's npm's script policy, and everything here works without approving it.
+
 `--deliver sms` sets `deliverLinks: "sms"` in `server/ui.ts`: when a tool makes a link, the model reads that it's on its way by text message and never sees the URL, so it can't read one out. Not `"message"`: that one gives the model the URL to write. The server below does init's "Next" steps for the API and the screens' page; the design tokens go in `ui-calling/screen.css`.
 
 **One port, two places.** The server listens on `PORT` (default 3000), and `init` writes the links' address into `server/ui.ts` (`baseUrl`, `http://localhost:3000` unless `PUBLIC_URL` is set) and `ui-calling.json` (`devUrl`, for `npx ui-calling link`). To use another port, change both: set `baseUrl` in `server/ui.ts` and `devUrl` in `ui-calling.json` to `http://localhost:<port>`, then run the server with `PORT=<port>`. (`init --base-url … --force` also works, but rewrites init's other files too.) Change only one and the SMS links to a port nobody listens on. Behind a tunnel, `PUBLIC_URL` is the address Twilio and the caller's phone reach.
@@ -244,7 +252,8 @@ function scripted(messages: Anthropic.MessageParam[], woken: boolean, tools: Ant
   const last = messages.at(-1)?.content;
   const result = (Array.isArray(last) ? last : []).flatMap((b) => (b.type === "tool_result" ? [b] : []))[0];
   if (woken) return [{ type: "text", text: MESSAGES.ack }];
-  if (typeof last === "string" && last.endsWith(MESSAGES.recall)) {
+  const lastText = typeof last === "string" ? last : (last ?? []).flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ");
+  if (lastText.endsWith(MESSAGES.recall)) {
     const said = messages.flatMap((m) => (m.role !== "assistant" ? [] : typeof m.content === "string" ? [m.content] : m.content.flatMap((b) => (b.type === "text" ? [b.text] : []))));
     return [{ type: "text", text: `${MESSAGES.said} ${said.join(" ")}` }];
   }
@@ -486,25 +495,92 @@ It's every event the agent hasn't read yet, as `formatEventsForAgent(events, { c
 
 **Photos.** When the caller photographs an invoice on the screen (an event with `files`, recipe `file-upload`), the woken turn's `content()` gives the events with the image: `ui.agentContent(events, { woken: true, channel: "voice" })`, built when you call it, so a turn that only reads `prompt` loads no file. Send it to a model that takes images, and put it in your history instead of `prompt`, never both. After the image, the guidance asks for one or two sentences on what matters in it ("I can see the 49.90 charge twice"), never reading the document aloud. The caller's own turns get the same with `unseenContent()` instead of `unseen()`, one or the other per turn since they share the cursor. It ends with the same line when it carries an image: their turn often takes the photo first (they tap send while still talking), and then no woken turn runs.
 
-```ts
-import { anthropicContent, anthropicDropOldImages } from "@ui-calling/anthropic";
+In `server/voice.ts`, import the two helpers, add `dropImages()`, and replace `woken()` and `answer()`. These are the whole functions, with the changed lines marked:
 
-// In speakScreenEvents, pass `content` to woken() in place of `prompt`:
-turn: async ({ content }) => {
-  const turn: Anthropic.MessageParam = { role: "user", content: anthropicContent(await content()) };
-  // …the model call and history as in woken(). Once the agent has commented the photo, stop resending it:
-  history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
-  return text;
-},
-// In answer(), in place of unseen():
-const parts = (await screen?.unseenContent()) ?? []; // [] when nothing new
-history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text }] });
-// …and after the model answered: history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
+```ts
+import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
+
+  /** Every request resends the history: once the model has seen a photo, it becomes a short note. */
+  function dropImages() {
+    history.splice(0, Infinity, ...anthropicDropOldImages(history, { keep: 0 }));
+  }
+
+  async function woken(turn: ScreenEventsTurn) {
+    const user: Anthropic.MessageParam = { role: "user", content: anthropicContent(await turn.content()) }; // changed: content(), not prompt
+    let blocks = await model([...history, user], true);
+    history.push(user);
+    dropImages(); // changed
+    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
+    const said: Anthropic.MessageParam[] = [];
+    for (let round = 0; ; round++) {
+      const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use" && b.name !== STAY_SILENT);
+      const text = blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ").trim();
+      const entry: Anthropic.MessageParam = { role: "assistant", content: [...(text ? [{ type: "text" as const, text }] : []), ...calls] };
+      if (!entry.content.length) break;
+      history.push(entry);
+      said.push(entry);
+      if (!calls.length) break;
+      history.push({ role: "user", content: await runTools(calls, true) });
+      if (round === 3) break;
+      blocks = await model(history, true);
+    }
+    entries.set(turn, said);
+    return said.flatMap((m) => (Array.isArray(m.content) ? m.content.flatMap((b) => (b.type === "text" ? [b.text] : [])) : [])).join(" ");
+  }
 ```
+
+```ts
+  async function answer(text: string) {
+    const parts = (await screen?.unseenContent()) ?? []; // changed: unseenContent(), not unseen(); [] when nothing is new
+    history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text }] }); // changed
+    for (let round = 0; ; round++) {
+      const reply = relay.reply();
+      const blocks = await model(history, false, reply);
+      reply.end();
+      dropImages(); // changed
+      const said = (reply.heard ?? reply.text).trim();
+      const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use");
+      const entry: Anthropic.MessageParam = { role: "assistant", content: [...(said ? [{ type: "text" as const, text: said }] : []), ...calls] };
+      if (!entry.content.length) return;
+      history.push(entry);
+      entries.set(reply, [entry]);
+      if (!calls.length) return;
+      history.push({ role: "user", content: await runTools(calls, false) });
+      if (reply.stopped || round === 3) return;
+    }
+  }
+```
+
+`anthropicDropOldImages` makes new user messages only where it swaps an image, so the assistant entries `keepHeard` corrects stay the same objects.
 
 Drop the images once the agent has answered: every request resends the whole history, and with the default `keep` the newest photo goes along with each later turn, about 1–2 s of model time each on a call. With `keep: 0` each becomes a short note, after its label, and the agent's own words about it stay. A batch without files doesn't read the store: `content()` is then `prompt` as one text part. A PDF isn't shown to the model: its event line says the agent can't see it, so prefer `content()` even with a text-only model (`speakScreenEvents(…, { images: false })` describes every file as text; `maxImages` caps them, default 4). An upload the screen refused (wrong type, too large) never wakes the call; the caller's next turn reads it. An image adds about 1–2 s of model time before the comment, which goes out at the end of a sentence like any other. Tested in the ui-calling repo: `scripts/test-twilio.ts`, "speakScreenEvents photo". To check it on the simulated call: during the call, upload the 16×16 PNG from recipe `file-upload`'s "Check it" to `/api/ui/sessions/<token>/files/<slot>` (`tokenOf()` gives the token from the SMS), send your photo event with its `id`, and `call.listen()` for the comment. It's a real image, so it works with a real model too, once `woken()` sends `content()` as above instead of `prompt`.
 
-Opening the link doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` and the first `opened` of each link runs a turn too, with the same rules as a tap (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining. When nothing else happened on the screen yet, the prompt tells the agent the caller just opened it: it says one short line that only acknowledges it ("I see you have it open"), without explaining the screen or asking anything, or calls `stay_silent`. The prompt says that line follows the reply and replaces none of it, so the model doesn't repeat a question it thinks was cut. The line is said only into silence. If the agent is still speaking when it's ready, the caller is speaking or their answer is due, or the agent's last sentence was a question the caller hasn't answered yet ("Which invoice is it?"), it's dropped: it would land in the caller's time to answer. Otherwise it goes once both sides have been quiet for 1.5 s, and is dropped if either starts in the meantime (`dropOpenLineIfBusy: { quietMs }` to change it, `false` to queue it behind the reply as earlier versions did; `SayOptions.dropIfBusy` does this for any `say()`). The trade-off: after an unanswered question the line is never said, and after a statement a caller who takes longer than 1.5 s to start speaking hears it first. If the caller cuts in before it plays, or starts speaking after it was sent and before its audio (Twilio drops it without an `interrupt`), it's dropped too, not said after the answer. Either way your `onInterrupt` gets `""` for it, so take it out of your history, and no `onSpoken` comes. If your `turn` returned nothing while `relay.agentSpeaking` or `relay.callerSpeaking` was true, remove that check, and make sure `speakScreenEvents` gets that `onInterrupt` (not only the relay), or an unheard line stays in your history. If another screen took a step the agent wasn't woken for (a submit past `maxWakesPerMinute`), its usual guidance comes after the "just opened" line. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link. `createUiCalling({ wakeOnOpen: true })` does the same for every channel, this call included (recipe `know-the-screen-is-open`). Tested in the ui-calling repo: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
+**When the caller opens the link.** Opening it doesn't wake the agent by default: in a chat the screen speaks for itself. On a call the caller may wait in silence, or ask "do you see I have it open?". Pass `wakeOnOpen: true` to `speakScreenEvents`, in the server's `onSetup`:
+
+```ts
+      screen = speakScreenEvents(ui, relay, {
+        conversationId: setup.callSid,
+        turn: (turn) => woken(turn),
+        onInterrupt: (heard, turn) => keepHeard(turn, heard),
+        wakeOnOpen: true, // the first `opened` of each link runs a turn too
+      });
+```
+
+The first `opened` of each link then runs `woken()` like a tap, with the same rules (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining. When nothing else happened on the screen yet, the prompt asks for one short line that only acknowledges it ("I see you have it open"), without explaining the screen or asking anything, or for `stay_silent`. Its events are only `opened` ones, so your own code can tell it from a tap, e.g. in a scripted model:
+
+```ts
+const justOpened = turn.events.every((e) => e.type === "opened"); // in woken(turn): the caller only opened the link
+```
+
+The line is said only into silence:
+
+- **Dropped when it would land in the caller's time.** If the agent is still speaking when it's ready, the caller is speaking or their answer is due, or the agent's last sentence was a question the caller hasn't answered yet ("Which invoice is it?"), it's dropped. Otherwise it goes once both sides have been quiet for 1.5 s, and is dropped if either starts in the meantime. `dropOpenLineIfBusy: { quietMs }` changes the wait; `false` queues it behind the reply, as earlier versions did. `SayOptions.dropIfBusy` does the same for any `say()`.
+- **The trade-off.** After an unanswered question the line is never said, and after a statement a caller who takes longer than 1.5 s to start speaking hears it first. The prompt says the line follows the reply and replaces none of it, so the model doesn't repeat a question it thinks was cut.
+- **Cut before it plays.** If the caller cuts in before it plays, or starts speaking after it was sent and before its audio (Twilio drops it without an `interrupt`), it's dropped too, not said after the answer. Either way your `onInterrupt` gets `""` for it, so take it out of your history (the server's `keepHeard` does), and no `onSpoken` comes.
+- **Coming from an earlier version.** If your `turn` returned nothing while `relay.agentSpeaking` or `relay.callerSpeaking` was true, remove that check, and make sure `speakScreenEvents` gets that `onInterrupt` (not only the relay), or an unheard line stays in your history.
+- **Other screens, other events.** If another screen took a step the agent wasn't woken for (a submit past `maxWakesPerMinute`), its usual guidance comes after the "just opened" line. Coming back to the screen (`returned`) or leaving it never wakes it, and a link opens once, so it adds at most one turn per link.
+
+`createUiCalling({ wakeOnOpen: true })` does the same for every channel, this call included (recipe `know-the-screen-is-open`). Tested in the ui-calling repo: `scripts/test-twilio.ts`, "speakScreenEvents wakeOnOpen".
 
 When the comment goes out:
 
