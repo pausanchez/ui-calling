@@ -20,10 +20,17 @@ const fails = (cwd, ...args) => {
 };
 const read = (...p) => readFileSync(join(tmp, ...p), "utf8");
 
-/** Runs the voice recipe's live-call.ts, taps its screen over HTTP, waits for the agent's words, then Ctrl+C. */
-async function liveCall(cwd, env) {
-  const port = 3198;
-  const child = spawn("npx", ["tsx", "-C", "ui-calling-source", "server/live-call.ts"], { cwd, env: { ...env, PORT: String(port) }, stdio: ["ignore", "pipe", "pipe"] });
+/**
+ * Runs the voice recipe's live-call.ts on `port`, taps its screen over HTTP at the printed link, waits for the
+ * agent's words, then Ctrl+C. In its own process group, so a failure kills tsx and node too, not only npx.
+ */
+async function liveCall(cwd, env, port) {
+  const child = spawn("npx", ["tsx", "-C", "ui-calling-source", "server/live-call.ts"], { cwd, env: { ...env, PORT: String(port) }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  const kill = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch {} // already gone
+  };
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
@@ -31,24 +38,27 @@ async function liveCall(cwd, env) {
   const until = async (re, what) => {
     for (const start = Date.now(); !re.test(out); await new Promise((r) => setTimeout(r, 20))) {
       if (Date.now() - start > 30_000) {
-        child.kill("SIGKILL");
         assert.fail(`live-call.ts: no ${what} after 30 s\n${out}`);
       }
     }
   };
   try {
     await until(/Open at 375 px: (\S+)/, "link");
-    const token = new URL(out.match(/Open at 375 px: (\S+)/)[1]).pathname.split("/").pop();
+    // The printed link itself: it reaches the server only when PORT and baseUrl agree.
+    const link = new URL(out.match(/Open at 375 px: (\S+)/)[1]);
+    assert.equal(link.port, String(port), "the link points at the port the server listens on");
+    const token = link.pathname.split("/").pop();
     const lines = out.split("\n").length;
     for (const [type, payload] of [["opened"], ["confirmed", { note: "" }]]) {
-      const r = await fetch(`http://localhost:${port}/api/ui/sessions/${token}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
+      const r = await fetch(`${link.origin}/api/ui/sessions/${token}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
       assert.ok(r.ok, `${type}: ${r.status}`);
     }
     await until({ test: (o) => o.split("\n").slice(lines - 1).some((l) => l.startsWith("agent: ")) }, "words about the tap");
-    child.kill("SIGINT");
-    assert.equal(await exited, 0, `live-call.ts hangs up on Ctrl+C\n${out}`);
+    kill("SIGINT");
+    const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r("still running after 10 s"), 10_000))]);
+    assert.equal(code, 0, `live-call.ts hangs up on Ctrl+C\n${out}`);
   } finally {
-    child.kill("SIGKILL");
+    kill("SIGKILL");
   }
 }
 
@@ -382,8 +392,17 @@ try {
   assert.match(checked, /^ok: /m, checked);
   assert.match(checked, /\[sms to \+34600000001\] Abrir: http:\/\/localhost:\d+\/s\//, "the SMS has the link's label, in the caller's language");
   // "Try the screen in a browser" (UIC-74): the call stays open, prints the link, says what a tap did, and hangs up
-  // on Ctrl+C. On its own port, as a reader who changed both PORT and baseUrl would.
-  await liveCall(voice, env);
+  // on Ctrl+C. On its own port, with baseUrl changed to match, as "One port, two places" says.
+  const livePort = 3198;
+  const uiTs = join(voice, "server/ui.ts");
+  const initUi = readFileSync(uiTs, "utf8");
+  assert.match(initUi, /"http:\/\/localhost:3000"/);
+  writeFileSync(uiTs, initUi.replace('"http://localhost:3000"', `"http://localhost:${livePort}"`));
+  try {
+    await liveCall(voice, env, livePort);
+  } finally {
+    writeFileSync(uiTs, initUi);
+  }
   nodeEsm.push("voice-agent");
   // "Photos" gives a whole woken() and answer() (UIC-71): swapped into the server, they typecheck and the call still
   // passes the same check. Photos themselves are tested in scripts/test-twilio.ts ("speakScreenEvents photo").
