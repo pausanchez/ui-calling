@@ -75,7 +75,7 @@ They combine: a ui-calling event can resume a paused workflow, and a screen is j
 - **Read-only status:** a text reply is enough. A screen earns its place when the user can act on it.
 - **Open-ended support:** the conversation is the interface, and there's no outcome for a screen to report.
 - **A quick yes or no:** reply buttons beat opening a page.
-- **A channel that can't carry a link** (a channel without URLs): ui-calling doesn't solve that on its own. Adapt the flow to the channel, or get the screen to the user some other way (an SMS or an email with the link). On a phone call, `@ui-calling/twilio` sends it by SMS.
+- **A channel that can't carry a link:** ui-calling doesn't solve that on its own. Adapt the flow to the channel, or get the screen to the user some other way (an SMS or an email with the link). On a phone call, `@ui-calling/twilio` sends it by SMS.
 
 ## What you can build
 
