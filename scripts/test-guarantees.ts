@@ -797,7 +797,7 @@ const photoSlot = defineSurface({
 const pngBytes = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 
 function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
-  const behave = { fail: false, hang: undefined as Promise<void> | undefined, hangAfterPut: undefined as Promise<void> | undefined, failFinish: false, puts: 0, send: "ok" as "ok" | "refuse" | "fail", sends: 0, listEvents: 0 };
+  const behave = { fail: false, hang: undefined as Promise<void> | undefined, hangAfterPut: undefined as Promise<void> | undefined, failFinish: false, puts: 0, send: "ok" as "ok" | "refuse" | "fail" | "unchanged", sends: 0, listEvents: 0 };
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       if (prop === "putFile") {
@@ -825,15 +825,19 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
       return typeof v === "function" ? v.bind(target) : v;
     },
   });
-  const on = {
-    photo_sent: async () => {
-      behave.sends++;
-      if (behave.send === "refuse") throw new SurfaceError("blurry", "Too blurry to read");
-      if (behave.send === "fail") throw new Error("claims API down");
-      return {};
-    },
-  };
-  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, { resolve: async () => ({}), summarize: () => "A photo.", on })], ...more });
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, {
+          resolve: async () => ({}),
+          summarize: () => "A photo.",
+          on: {
+            photo_sent: async (_p, ctx) => {
+              behave.sends++;
+              if (behave.send === "unchanged") return ctx.unchanged();
+              if (behave.send === "refuse") throw new SurfaceError("blurry", "Too blurry to read");
+              if (behave.send === "fail") throw new Error("claims API down");
+              return {};
+            },
+          },
+        })], ...more });
   const handler = uiCallingHandler(ui);
   // Through the fetch handler, or through the Node handler on a real socket when `origin` is set.
   const upload = async (t: string, key?: string, origin?: string, slot: "photo" | "receipt" = "photo") => {
@@ -1001,7 +1005,7 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal(await s.deletable(t, id), false);
   });
 
-  await check(`${name}: a keepFiles event that was refused or failed wasn't recorded, so it keeps nothing`, async () => {
+  await check(`${name}: a keepFiles event that was refused, failed or changed nothing lists no files, so it keeps nothing`, async () => {
     const s = bootUploads(await fresh());
     const t = await s.open();
     const [warn, error] = [console.warn, console.error];
@@ -1016,6 +1020,11 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
     } finally {
       [console.warn, console.error] = [warn, error];
     }
+    // A handler that says nothing changed records no event.
+    s.behave.send = "unchanged";
+    const same = await s.photo(t);
+    assert.equal((await s.ui.emit(t, "photo_sent", { photo: same })).event, undefined);
+    assert.equal(await s.deletable(t, same), true, "unchanged: nothing recorded, nothing kept");
     // The failed one's key was freed: once the API is back, the same tap keeps a new photo.
     s.behave.send = "ok";
     const id = await s.photo(t);
