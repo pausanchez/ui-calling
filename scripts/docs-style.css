@@ -1,14 +1,45 @@
 /* The docs site's look, shared with the docs page: green for what the agent sends, amber for what comes back.
-   Plain CSS, no build step. */
+   Plain CSS, no build step.
+
+   Brand tokens live here and only here: the accent scale (--brand-*), the signal scale (--signal-*) and the type
+   stacks. The rules below use the semantic tokens (--accent, --fg, ...), which pick from the scales per colour
+   scheme. scripts/build-brand.mjs uses the same hexes for the logo, README banner, favicon and Open Graph image.
+   Contrast (WCAG 2): --brand-600 on white 5.45:1, on --bg 5.08:1, white text on it 5.45:1; --brand-400 on the
+   dark --bg 9.45:1, on the dark --surface 8.72:1; --signal-700 on white 5.43:1. --brand-500 and --signal-500
+   are for fills and marks only, not text. */
 :root {
+  --brand-50: #edf8f3;
+  --brand-100: #d3efe3;
+  --brand-200: #a6dfc9;
+  --brand-300: #6fd9b4;
+  --brand-400: #3fcf9f;
+  --brand-500: #14a57c;
+  --brand-600: #00785f;
+  --brand-700: #006350;
+  --brand-800: #024f41;
+  --brand-900: #063f35;
+  --brand-950: #04251f;
+  --signal-400: #f5b13d;
+  --signal-500: #f0a020;
+  --signal-700: #9a5b00;
+
+  /* Headings and the wordmark: Outfit, a geometric sans in the spirit of the mark, served by Bunny Fonts (no
+     cookies, no tracking) and loaded in build-docs.mjs. Body and code stay on system fonts: nothing to download. */
+  --font-display: "Outfit", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
   --bg: #f6f7f6;
   --surface: #ffffff;
   --sunk: #edf0ee;
   --fg: #142019;
   --muted: #5b6b63;
   --line: #dbe2de;
-  --accent: #00785f;
+  --accent: var(--brand-600);
+  --accent-hover: var(--brand-700);
+  --accent-fg: #ffffff;
   --accent-soft: #e1f2ec;
+  --signal: var(--signal-500);
   --code-bg: #111a17;
   --code-fg: #dfe8e4;
   --code-muted: #7a8c85;
@@ -16,14 +47,13 @@
   --tok-str: #f2c27a;
   --tok-fn: #9cc3ff;
   --tok-num: #f0a3c8;
-  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1412; --surface: #141d1a; --sunk: #1a2521; --fg: #e3ebe7; --muted: #93a49c; --line: #25332e;
-    --accent: #3fcf9f; --accent-soft: #12302a; --code-bg: #090e0c; --code-muted: #6c7e77;
+    --accent: var(--brand-400); --accent-hover: var(--brand-300); --accent-fg: #0d1412; --accent-soft: #12302a;
+    --signal: var(--signal-400); --code-bg: #090e0c; --code-muted: #6c7e77;
     color-scheme: dark;
   }
 }
@@ -32,13 +62,17 @@
 html { scroll-padding-top: 72px; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 var(--font-body); }
 a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { color: var(--accent-hover); }
+h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 600; }
 a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 
 .top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
 .bar { max-width: 1180px; margin: 0 auto; padding: 12px max(16px, env(safe-area-inset-left)); display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
-.brand { font-weight: 700; font-size: 1.1rem; color: var(--fg); text-decoration: none; }
-.top nav { display: flex; gap: 16px; }
-.top nav a { color: var(--muted); text-decoration: none; font-size: 0.95rem; }
+.brand { display: flex; align-items: center; color: var(--fg); text-decoration: none; }
+.brand svg { display: block; height: 26px; width: auto; }
+.top nav a:hover { color: var(--accent); }
+.top nav { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.top nav a { color: var(--muted); text-decoration: none; font-size: 0.95rem; white-space: nowrap; }
 .top nav a[aria-current="page"] { color: var(--fg); font-weight: 600; }
 
 .shell { max-width: 1180px; margin: 0 auto; padding: 32px max(16px, env(safe-area-inset-left)) 96px; display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 48px; }
@@ -65,7 +99,7 @@ blockquote p { margin: 0; }
 .code { position: relative; margin: 16px 0; border-radius: 8px; background: var(--code-bg); }
 .code pre { margin: 0; padding: 16px; padding-right: 72px; overflow-x: auto; color: var(--code-fg); font: 0.82rem/1.6 var(--font-mono); }
 .copy { position: absolute; top: 8px; right: 8px; font: 500 0.7rem var(--font-body); color: var(--code-muted); background: transparent; border: 1px solid #2a3832; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
-.copy:hover { color: var(--code-fg); }
+.copy:hover { color: var(--code-fg); border-color: var(--brand-500); }
 .token.comment { color: var(--code-muted); font-style: italic; }
 .token.keyword, .token.builtin, .token.boolean { color: var(--tok-key); }
 .token.string, .token.template-string, .token.attr-value { color: var(--tok-str); }
@@ -82,3 +116,5 @@ th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; colo
 .source { margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.85rem; }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 main img { max-width: 100%; height: auto; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; }
+/* The README banner is the home page's h1 and draws its own frame. */
+main h1 picture img { display: block; border: 0; border-radius: 0; }

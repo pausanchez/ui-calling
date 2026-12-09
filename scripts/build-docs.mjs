@@ -1,18 +1,32 @@
 // Builds the docs site from the same Markdown the CLI prints (README, GUIDE, recipes), so the two never drift.
 // Output: docs-site/ (gitignored), ready for GitHub Pages. Run: npm run docs   (then open docs-site/index.html)
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { marked } from "marked";
 
 const root = resolve(import.meta.dirname, "..");
 const out = join(root, "docs-site");
 const REPO = "https://github.com/pausanchez/ui-calling/blob/main/";
+// Where the site is served: link previews (og:image, og:url) need absolute URLs.
+const SITE = "https://pausanchez.github.io/ui-calling/";
+const DESCRIPTION = "Send a screen from any chat or phone call. Your agent hears what happens on it.";
 const recipesDir = join(root, "packages/cli/recipes");
+
+// The header's logo, inline so it follows the site's colour scheme: docs/brand/logo.svg with its colours as tokens.
+const logo = readFileSync(join(root, "docs/brand/logo.svg"), "utf8")
+  .replace(/<title>.*<\/title>\s*/, "")
+  .replace(/ role="img" aria-label="[^"]*"/, ' aria-hidden="true" focusable="false"')
+  .replace(/ width="\d+" height="\d+"/, "")
+  .replace(/stroke="#10201a" color="#10201a"/, 'stroke="currentColor"')
+  .replaceAll('"#00785f"', '"var(--accent)"')
+  .replaceAll('"#f0a020"', '"var(--signal)"')
+  .trim();
 
 // Every page: its source in the repo, where it's served, and its name in the nav.
 const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !== "README.md").sort();
 const pages = [
-  { src: "README.md", href: "index.html", nav: "Overview" },
+  // README's h1 is the banner image, so the home page names its title here.
+  { src: "README.md", href: "index.html", nav: "Overview", title: "ui-calling" },
   { src: "docs/getting-started.md", href: "getting-started.html", nav: "Getting started" },
   { src: "packages/cli/GUIDE.md", href: "guide.html", nav: "Guide" },
   { src: "docs/guarantees.md", href: "guarantees.html", nav: "Guarantees" },
@@ -64,7 +78,7 @@ function render(page) {
     return `<div class="table"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>\n`;
   };
   const body = marked.parse(md, { renderer, gfm: true });
-  return { title: title || page.nav, body, toc };
+  return { title: page.title || title || page.nav, body, toc };
 }
 
 function layout(page, { title, body, toc }) {
@@ -85,16 +99,38 @@ function layout(page, { title, body, toc }) {
   const contents = toc.length
     ? `<h4>On this page</h4><ul>${toc.map((h) => `<li class="d${h.depth}"><a href="#${h.id}">${h.html}</a></li>`).join("")}</ul>`
     : "";
+  const fullTitle = title === "ui-calling" ? title : `${escape(title)} · ui-calling`;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title === "ui-calling" ? title : `${escape(title)} · ui-calling`}</title>
+<title>${fullTitle}</title>
+<meta name="description" content="${escape(DESCRIPTION)}">
+<meta name="theme-color" content="#f6f7f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1412" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ui-calling">
+<meta property="og:title" content="${fullTitle}">
+<meta property="og:description" content="${escape(DESCRIPTION)}">
+<meta property="og:url" content="${SITE}${page.href === "index.html" ? "" : page.href}">
+<meta property="og:image" content="${SITE}docs/brand/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="ui-calling: ${escape(DESCRIPTION)}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${fullTitle}">
+<meta name="twitter:description" content="${escape(DESCRIPTION)}">
+<meta name="twitter:image" content="${SITE}docs/brand/og.png">
+<link rel="icon" href="${rel("docs/brand/favicon.svg")}" type="image/svg+xml">
+<link rel="icon" href="${rel("docs/brand/favicon-48.png")}" type="image/png" sizes="48x48">
+<link rel="apple-touch-icon" href="${rel("docs/brand/apple-touch-icon.png")}">
+<link rel="preconnect" href="https://fonts.bunny.net">
+<link rel="stylesheet" href="https://fonts.bunny.net/css?family=outfit:500,600,700&display=swap">
 <link rel="stylesheet" href="${rel("style.css")}">
 </head>
 <body>
-<header class="top"><div class="bar"><a class="brand" href="${rel("index.html")}">ui-calling</a><nav aria-label="Site">${nav}</nav></div></header>
+<header class="top"><div class="bar"><a class="brand" href="${rel("index.html")}" aria-label="ui-calling home">${logo}</a><nav aria-label="Site">${nav}</nav></div></header>
 <div class="shell">
   <aside class="side">${recipeLinks}${contents}</aside>
   <main>${body}<p class="source">Source: <a href="${REPO + page.src}" target="_blank" rel="noopener">${page.src}</a></p></main>
@@ -125,9 +161,8 @@ for (const page of pages) {
   writeFileSync(file, layout(page, render(page)));
 }
 writeFileSync(join(out, "style.css"), readFileSync(join(root, "scripts/docs-style.css")));
-// Images the README shows (docs/*.png), at the same relative path.
-mkdirSync(join(out, "docs"), { recursive: true });
-for (const f of readdirSync(join(root, "docs")).filter((f) => !f.endsWith(".md"))) writeFileSync(join(out, "docs", f), readFileSync(join(root, "docs", f)));
+// Images the README shows (docs/demo.gif, docs/brand/), at the same relative path.
+cpSync(join(root, "docs"), join(out, "docs"), { recursive: true, filter: (f) => !f.endsWith(".md") });
 // GitHub Pages runs Jekyll unless told not to; it would skip nothing here, but it's slower and surprising.
 writeFileSync(join(out, ".nojekyll"), "");
 console.log(`docs-site/: ${pages.length} pages`);

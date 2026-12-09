@@ -1,6 +1,9 @@
-# ui-calling
-
-**Send a screen from any chat or phone call. Your agent hears what happens on it.**
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/banner-dark.svg">
+    <img src="docs/brand/banner.svg" width="100%" alt="ui-calling: Send a screen from any chat or phone call. Your agent hears what happens on it.">
+  </picture>
+</h1>
 
 Built for the conversations that would otherwise be lost: the user who stops halfway, the payment that fails, the slot that disappears.
 
