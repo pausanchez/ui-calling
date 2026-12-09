@@ -477,6 +477,8 @@ try {
   assert.match(run(tmp, "guide", "voice-agent"), /^<!-- \d+ KB\. Sections: set-up \(\d+ KB\), .*Print one: npx ui-calling guide voice-agent <section> -->/);
   assert.match(run(tmp, "guide", "prefill"), /^# /, "a short recipe prints as it is");
   assert.match(fails(tmp, "guide", "voice-agent", "nope"), /No section "nope" in voice-agent/);
+  assert.match(fails(tmp, "guide", "testing", "nope"), /takes no second word/);
+  assert.match(run(tmp, "guide", "prefill", "repo"), /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\//, "a recipe's section keeps the GitHub links");
   // From the CLI, the guide's repo links go to GitHub, not to paths that only exist in the repo.
   const printed = run(tmp, "guide");
   assert.match(printed, /^<!-- \d+ KB\. Sections: /);

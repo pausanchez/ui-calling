@@ -967,6 +967,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
       console.error(what);
       process.exit(1);
     };
+    // Only a recipe takes a second word: anything else would be silently ignored, and an agent would read the wrong part.
+    if (sub && !recipes.includes(topic)) fail(`"guide ${topic}" takes no second word ("${sub}"). A section is one word: npx ui-calling guide ${sub}, or see npx ui-calling guide toc.`);
     if (!topic) process.stdout.write(withContents(guide, sections, "npx ui-calling guide"));
     else if (topic === "toc") {
       console.log("Sections (npx ui-calling guide <section>, or one word of it, e.g. guide agent):\n");
