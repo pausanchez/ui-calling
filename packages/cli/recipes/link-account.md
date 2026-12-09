@@ -92,7 +92,7 @@ export const linkAccount = defineSurface({
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - The block: [`link-account.surface.ts`](../registry/blocks/link-account/link-account.surface.ts), [`link-account.server.ts`](../registry/blocks/link-account/link-account.server.ts), [`link-account.tsx`](../registry/blocks/link-account/link-account.tsx), [`identity.ts`](../registry/blocks/link-account/identity.ts)
 - The helper and its tests: [`identity.ts`](../../sqlite/src/identity.ts), the `identity:` check in [`test-store.ts`](../../../scripts/test-store.ts)

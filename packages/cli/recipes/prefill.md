@@ -48,7 +48,7 @@ Returnable orders: A-0987, delivered 2026-11-19: BL-200 Countertop blender, GB-3
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - `getReturn` in [`returns.ts`](../../../apps/demo/server/returns.ts), `resolve` in [`order-return.server.ts`](../../../apps/demo/server/order-return.server.ts)
 - The prompt: `describeReturnable` in [`returns.ts`](../../../apps/demo/server/returns.ts), used in `systemPrompt()` in [`agent.ts`](../../../apps/demo/server/agent.ts)

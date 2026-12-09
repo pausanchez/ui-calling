@@ -74,7 +74,7 @@ try {
 
 ## In the ui-calling repo
 
-Not in the package; for reading if you have the repo.
+Not in the package: these are files in the ui-calling repo, for reading. The links work on GitHub, and `npx ui-calling guide <recipe>` prints them as GitHub URLs.
 
 - Contract: [`shift-picker.surface.ts`](../../../apps/demo/src/components/ui-calling/shift-picker.surface.ts)
 - Server: [`shift-picker.server.ts`](../../../apps/demo/server/shift-picker.server.ts)

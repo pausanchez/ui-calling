@@ -2,7 +2,7 @@
 
 Each recipe starts from a task and gives the whole answer: the contract, the server, the screen, what went wrong when we built it, and the demo code that does it in full. The rules and the API reference stay in the guide (`npx ui-calling guide`).
 
-Print one with `npx ui-calling guide <recipe>`. They build on:
+Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide <recipe> toc` and `guide <recipe> <section>`. They build on:
 - `npx ui-calling new <name> --template steps` for screens with several steps;
 - parts you copy and own: `screen-kit`, `step-bar`, `action-bar`, `choice-card`, `quantity-stepper`, `photo-picker` (`npx ui-calling add <part>`, `npx ui-calling list`);
 - `npx ui-calling link <surface> key=value...` to open a screen for a test user while you build, and `npx ui-calling events` to see what the agent reads.
