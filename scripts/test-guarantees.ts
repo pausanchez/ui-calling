@@ -784,14 +784,20 @@ const photoSlot = defineSurface({
   description: "Takes one photo.",
   input: z.object({}),
   data: z.object({}),
-  events: { done: event(z.object({}), { describe: () => "Done" }) },
-  files: { photo: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 1 }, receipt: { accept: ["application/pdf"], maxBytes: 10_000, maxFiles: 1 } },
+  events: {
+    done: event(z.object({}), { describe: () => "Done" }),
+    // A draft step: the user can still take the photo back. And the same photo handed over for good (UIC-59).
+    photo_drafted: event(z.object({ photo: z.string() }), { describe: () => "Picked a photo", files: ["photo"] }),
+    photo_sent: event(z.object({ photo: z.string() }), { describe: () => "Sent the photo", files: ["photo"], keepFiles: true, reasons: ["blurry"] }),
+    id_sent: event(z.object({ id_photo: z.string() }), { describe: () => "Sent their ID", files: ["id_photo"], redact: ["id_photo"], keepFiles: true }),
+  },
+  files: { photo: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 1 }, photos: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 6 }, receipt: { accept: ["application/pdf"], maxBytes: 10_000, maxFiles: 1 } },
 });
 // The smallest real PNG header: uploads are checked against their bytes, not their declared type.
 const pngBytes = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 
 function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
-  const behave = { fail: false, hang: undefined as Promise<void> | undefined, hangAfterPut: undefined as Promise<void> | undefined, failFinish: false, puts: 0 };
+  const behave = { fail: false, hang: undefined as Promise<void> | undefined, hangAfterPut: undefined as Promise<void> | undefined, failFinish: false, puts: 0, send: "ok" as "ok" | "refuse" | "fail" | "unchanged", sends: 0, listEvents: 0 };
   const store = new Proxy(inner, {
     get(target, prop, receiver) {
       if (prop === "putFile") {
@@ -801,6 +807,12 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
           if (behave.fail) throw new Error("connection reset");
           await target.putFile!(...args);
           if (behave.hangAfterPut) await behave.hangAfterPut;
+        };
+      }
+      if (prop === "listEvents") {
+        return async (...args: Parameters<UiStore["listEvents"]>) => {
+          behave.listEvents++;
+          return target.listEvents(...args);
         };
       }
       if (prop === "finishEventKey") {
@@ -813,7 +825,19 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
       return typeof v === "function" ? v.bind(target) : v;
     },
   });
-  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, { resolve: async () => ({}), summarize: () => "A photo." })], ...more });
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [implement(photoSlot, {
+          resolve: async () => ({}),
+          summarize: () => "A photo.",
+          on: {
+            photo_sent: async (_p, ctx) => {
+              behave.sends++;
+              if (behave.send === "unchanged") return ctx.unchanged();
+              if (behave.send === "refuse") throw new SurfaceError("blurry", "Too blurry to read");
+              if (behave.send === "fail") throw new Error("claims API down");
+              return {};
+            },
+          },
+        })], ...more });
   const handler = uiCallingHandler(ui);
   // Through the fetch handler, or through the Node handler on a real socket when `origin` is set.
   const upload = async (t: string, key?: string, origin?: string, slot: "photo" | "receipt" = "photo") => {
@@ -831,7 +855,13 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
     return run.link.url.split("/s/")[1];
   };
   const stored = async () => (await inner.listFiles!((await inner.listSessions!({}))[0].id)).length;
-  return { ui, upload, open, behave, stored };
+  const photo = async (t: string) => (await ui.upload(t, "photos", { name: "p.png", type: "image/png", bytes: pngBytes() })).id;
+  const deletable = (t: string, id: string) =>
+    ui.deleteFile(t, id).then(
+      () => true,
+      (err: { code?: string }) => (err.code === "not_found" ? false : Promise.reject(err)),
+    );
+  return { ui, upload, open, behave, stored, photo, deletable };
 }
 
 async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
@@ -942,6 +972,88 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal(retried.json.file.id, file.id, "the file the first try stored");
     assert.equal(after.behave.puts, 0, "stored once");
     assert.equal(await after.stored(), 1);
+  });
+
+  await check(`${name}: a file a keepFiles event listed can't be deleted from another tab or link; a draft event's still can`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    // A draft step: the photo can be taken back, as before.
+    const draft = await s.photo(t);
+    await s.ui.emit(t, "photo_drafted", { photo: draft });
+    assert.equal(await s.deletable(t, draft), true, "a draft's photo can be taken back");
+    // The same photo first in a draft step, then handed over: the link stays open.
+    const sent = await s.photo(t);
+    await s.ui.emit(t, "photo_drafted", { photo: sent });
+    await s.ui.emit(t, "photo_sent", { photo: sent });
+    assert.equal(await s.deletable(t, sent), false, "a stale tab of the same link can't delete it");
+    assert.equal(await s.deletable(await s.open(), sent), false, "nor a later link of the same user");
+    assert.equal((await s.ui.file(t, sent)).file.id, sent, "still there, and shown");
+    // An upload after the handover isn't kept by it.
+    const later = await s.photo(t);
+    assert.equal(await s.deletable(t, later), true);
+  });
+
+  await check(`${name}: a retried keepFiles event (same key) runs once and keeps the file`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const id = await s.photo(t);
+    const first = await s.ui.emit(t, "photo_sent", { photo: id }, { key: "keep-key-001" });
+    const again = await s.ui.emit(t, "photo_sent", { photo: id }, { key: "keep-key-001" });
+    assert.equal(again.repeat, true);
+    assert.equal(again.event?.id, first.event?.id);
+    assert.equal(s.behave.sends, 1);
+    assert.equal(await s.deletable(t, id), false);
+  });
+
+  await check(`${name}: a keepFiles event that was refused, failed or changed nothing lists no files, so it keeps nothing`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const [warn, error] = [console.warn, console.error];
+    console.warn = console.error = () => {}; // the runtime logs the refusal and the failure: expected here
+    try {
+      for (const outcome of ["refuse", "fail"] as const) {
+        const id = await s.photo(t);
+        s.behave.send = outcome;
+        await assert.rejects(s.ui.emit(t, "photo_sent", { photo: id }, { key: `keep-${outcome}-01` }));
+        assert.equal(await s.deletable(t, id), true, `${outcome}: the user can still take the photo back`);
+      }
+    } finally {
+      [console.warn, console.error] = [warn, error];
+    }
+    // A handler that says nothing changed records no event.
+    s.behave.send = "unchanged";
+    const same = await s.photo(t);
+    assert.equal((await s.ui.emit(t, "photo_sent", { photo: same })).event, undefined);
+    assert.equal(await s.deletable(t, same), true, "unchanged: nothing recorded, nothing kept");
+    // The failed one's key was freed: once the API is back, the same tap keeps a new photo.
+    s.behave.send = "ok";
+    const id = await s.photo(t);
+    await s.ui.emit(t, "photo_sent", { photo: id }, { key: "keep-fail-01" });
+    assert.equal(await s.deletable(t, id), false);
+  });
+
+  await check(`${name}: a keepFiles event with a redacted file field keeps every earlier upload of that user and surface`, async () => {
+    const s = bootUploads(await fresh());
+    const t = await s.open();
+    const before = await s.photo(t);
+    const idPhoto = await s.photo(t);
+    const sent = await s.ui.emit(t, "id_sent", { id_photo: idPhoto });
+    assert.equal(sent.event?.files, undefined, "a redacted field's files aren't listed");
+    assert.equal(await s.deletable(t, idPhoto), false, "the ID photo is kept");
+    assert.equal(await s.deletable(await s.open(), before), false, "and so is anything uploaded before it: the safe side");
+    await sleep(5); // in the same millisecond it would count: the safe side
+    const after = await s.photo(t);
+    assert.equal(await s.deletable(t, after), true, "an upload after it is the user's to take back");
+  });
+
+  await check(`${name}: deleteFile reads each link's events once, as before keepFiles`, async () => {
+    const s = bootUploads(await fresh());
+    const [a, b] = [await s.open(), await s.open()];
+    const id = await s.photo(a);
+    await s.ui.emit(b, "photo_drafted", { photo: id });
+    s.behave.listEvents = 0;
+    assert.equal(await s.deletable(a, id), true);
+    assert.equal(s.behave.listEvents, 2, "one listEvents per link of this user and surface");
   });
 
   await check(`${name}: the Node handler takes the key too`, async () => {

@@ -462,6 +462,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (def.files?.length && !Object.keys(i.surface.files ?? {}).length) {
         throw new Error(`${i.surface.name}: the ${type} event lists \`files\`, but the surface declares no file slots: add \`files: { … }\` to its contract`);
       }
+      if (def.keepFiles && !def.files?.length) {
+        throw new Error(`${i.surface.name}: the ${type} event sets \`keepFiles\`, but lists no \`files\` fields: it would keep nothing`);
+      }
     }
   }
   if (slots.length && !(store.putFile && store.getFile && store.listFiles && store.deleteFile)) {
@@ -631,26 +634,41 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   /**
-   * Whether a file is part of what the user sent: its link completed, or a link of the same user and surface listed it
-   * in an event (any link: the step, not only the submit, as a resumed draft keeps photos from earlier steps) before
-   * one of their links completed. Worked out from the recorded events, which are only ever appended, so two links using
-   * the file at once can't lose a use. An event that holds files in a `redact`ed field doesn't list them: one recorded
-   * after the upload and before a completion protects every file of that user and surface. Needs `listSessions`;
-   * without it, `usableFile` lets no link use another's files, so a link only ever deletes its own, never sent ones.
+   * Whether a file is part of what the user sent, so it can't be deleted any more:
+   * - an event of the same user and surface whose contract sets `keepFiles` listed it (any link, open or not);
+   * - its link completed, or a link of the same user and surface listed it in an event (any link: the step, not only
+   *   the submit, as a resumed draft keeps photos from earlier steps) before one of their links completed.
+   * Worked out from the recorded events, which are only ever appended, so two links using the file at once can't lose
+   * a use. An event that holds files in a `redact`ed field doesn't list them: one recorded after the upload (and, for a
+   * draft event, before a completion) protects every file of that user and surface. Without `listSessions`,
+   * `usableFile` lets no link use another's files, so a link only ever deletes its own, and only its own events count.
    */
   async function sentFile(file: UiFile, deleting: UiSession) {
     const owner = file.sessionId === deleting.id ? deleting : await store.getSession(file.sessionId);
     if (!owner) return false;
     if (owner.id !== deleting.id && owner.status === "completed") return true;
-    if (!store.listSessions) return false;
-    const defs = impls.get(deleting.surface)?.surface.events ?? {};
+    type FileOpts = { files?: readonly string[]; redact?: readonly string[]; keepFiles?: boolean };
+    const defs = (impls.get(deleting.surface)?.surface.events ?? {}) as Record<string, FileOpts>;
+    const defOf = (type: string) => (Object.hasOwn(defs, type) ? defs[type] : undefined);
     const hidesFiles = (type: string) => {
-      const def = Object.hasOwn(defs, type) ? (defs[type] as { files?: readonly string[]; redact?: readonly string[] }) : undefined;
+      const def = defOf(type);
       return Boolean(def?.files?.some((f) => def.redact?.includes(f)));
     };
+    const keeps = (type: string) => defOf(type)?.keepFiles === true;
+    const lists = (e: UiEvent) => Boolean(e.files?.some((f) => f.id === file.id));
+    // A domain event only: an error event (a refused or failed action) never keeps or sends anything.
+    const protects = (e: UiEvent) => e.kind === "domain" && (lists(e) || (e.at >= file.at && hidesFiles(e.type)));
+    if (!store.listSessions) {
+      // No reuse across links here (see usableFile), so the file is this link's own: only its events can keep it.
+      if (!Object.values(defs).some((d) => d.keepFiles)) return false;
+      return (await store.listEvents({ sessionId: owner.id })).some((e) => keeps(e.type) && protects(e));
+    }
     const links = (await store.listSessions({ subject: deleting.subject })).filter((s) => s.subject === deleting.subject && s.surface === deleting.surface);
     const events = new Map<string, UiEvent[]>();
     for (const s of links) events.set(s.id, await store.listEvents({ sessionId: s.id }));
+    // Kept for good, whether or not anything completed. No `file.at` check on an explicit listing: another instance's
+    // clock may be behind.
+    for (const own of events.values()) if (own.some((e) => keeps(e.type) && protects(e))) return true;
     // When the last of the user's links of this surface completed: its `completed` event. A completed link without one
     // (the status was set, then recording the event failed) could have completed any time: every listing counts.
     let submitted: string | undefined;
@@ -664,8 +682,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       for (const e of own) {
         // Same millisecond counts as before: protecting is the safe side.
         if (e.at > submitted) continue;
-        // No `file.at` check on an explicit listing: another instance's clock may be behind.
-        if (e.files?.some((f) => f.id === file.id)) return true;
+        if (lists(e)) return true;
         if (e.kind === "domain" && e.at >= file.at && hidesFiles(e.type)) return true;
       }
     }
@@ -1518,7 +1535,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     /**
      * Remove a file, e.g. when the user takes a photo back: one uploaded through this link, or a resumed draft's
      * photo, uploaded through an earlier link of the same user to the same surface. A file the user sent (its link
-     * completed, or a later link that used it in an event did) can still be shown, never deleted. Another user's or
+     * completed, or a later link that used it in an event did, or an event whose contract sets `keepFiles` listed it)
+     * can still be shown, never deleted. Another user's or
      * another surface's is `not_found`.
      */
     async deleteFile(token: string, id: string) {
@@ -1526,7 +1544,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       const { file } = await sessionFile(session, id);
       // Accepted race: a link completing between this check and the delete. Only the same user, with two links of
       // the same screen open at once, could hit it, and only for a photo they're taking back on the other one. Clock
-      // skew between instances is the same family: event times from different clocks only order roughly.
+      // skew between instances is the same family: event times from different clocks only order roughly. So is a
+      // `keepFiles` event whose handler is running while another tab deletes one of its files: the event's own check
+      // ran before, so it's recorded listing a file that's gone.
       if (await sentFile(file, session)) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
       await store.deleteFile!(file.id);
     },
