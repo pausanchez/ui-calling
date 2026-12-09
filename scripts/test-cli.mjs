@@ -579,6 +579,99 @@ try {
     console.log(`checked    docs landing: the loop, ${sdks.length} SDK tabs against scripts/api.json`);
   }
 
+  // Docs site (UIC-78), on the site built above: every page has the theme, search, "Copy as Markdown" and "For
+  // agents" controls; the Markdown next to each page is its source with absolute links, which resolve; llms.txt lists every page and its
+  // links resolve; the search index has every recipe; the recipes page shows the README table as cards; callouts.
+  {
+    const site = join(tmp, "docs-site");
+    const docs = await import(new URL("./build-docs.mjs", import.meta.url));
+    const htmlPages = [];
+    const walk = (dir) => {
+      for (const f of readdirSync(join(site, dir), { withFileTypes: true })) {
+        if (f.isDirectory() && f.name !== "docs") walk(join(dir, f.name));
+        else if (f.name.endsWith(".html")) htmlPages.push(join(dir, f.name));
+      }
+    };
+    walk("");
+    assert.equal(htmlPages.length, 18, "the site has its 18 pages");
+    const llms = readFileSync(join(site, "llms.txt"), "utf8");
+    const llmsLinks = [...llms.matchAll(/^- \[[^\]]+\]\(([^)]+)\): \S/gm)].map((m) => m[1]);
+    let mdLinks = 0;
+    for (const page of htmlPages) {
+      const html = readFileSync(join(site, page), "utf8");
+      const md = page.replace(/\.html$/, ".md");
+      for (const needle of ['class="theme-btn"', 'class="search-btn"', '<dialog class="search"', `data-copy-md="${md.split("/").pop()}"`, 'class="agents"', "llms.txt", 'localStorage.getItem("uic-theme")'])
+        assert.ok(html.includes(needle), `${page} has ${needle}`);
+      // The inline theme script runs before the stylesheet, so the page never paints in the wrong scheme.
+      assert.ok(html.indexOf('localStorage.getItem("uic-theme")') < html.indexOf('rel="stylesheet"'), `${page}: the theme is set before the stylesheet`);
+      assert.ok(!html.includes("<picture>"), `${page}: <picture>s are rendered per theme (themedPictures)`);
+      const src = html.match(/<p class="source">Source: <a href="https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\/([^"]+)"/)[1];
+      // The served Markdown is the source with only its link targets changed.
+      const served = readFileSync(join(site, md), "utf8");
+      const page_ = docs.docsPages.find((p) => p.src === src);
+      assert.equal(served, docs.servedMarkdown(page_), `${md} is servedMarkdown(${src})`);
+      const targetsOut = (s) => s.replace(/\]\([^)\s]+/g, "](L").replace(/\b(href|src|srcset)="[^"]+"/g, '$1="L"');
+      assert.equal(targetsOut(served), targetsOut(readFileSync(join(root, src), "utf8")), `${md} differs from ${src} only in link targets`);
+      // Every link an agent can follow resolves: no relative ones left, the site's to a built file and heading.
+      const prose = served.replace(/^[ \t]*```[\s\S]*?^[ \t]*```[ \t]*$/gm, "").replace(/`[^`\n]*`/g, "");
+      for (const link of [...prose.matchAll(/\]\(([^)\s]+)/g), ...prose.matchAll(/\b(?:href|src|srcset)="([^"]+)"/g)].map((m) => m[1])) {
+        if (/^(mailto:|\/)/.test(link) || (/^https?:/.test(link) && !link.startsWith(docs.SITE))) continue;
+        assert.ok(link.startsWith("#") || link.startsWith(docs.SITE), `${md} links to ${link}: relative, so it breaks outside the repo`);
+        const [path, hash] = link.startsWith("#") ? [md, link.slice(1)] : link.slice(docs.SITE.length).split("#");
+        const file = path || "index.html";
+        assert.ok(existsSync(join(site, file)), `${md} links to ${link}, which the site doesn't have`);
+        if (hash) assert.ok(readFileSync(join(site, file.replace(/\.md$/, ".html")), "utf8").includes(`id="${hash}"`), `${md} links to ${link}, which no heading has`);
+        mdLinks++;
+      }
+      assert.ok(llmsLinks.includes(`${docs.SITE}${md}`), `llms.txt lists ${md}`);
+      const recipe = page.match(/^recipes\/(?!index)(.+)\.html$/)?.[1];
+      if (recipe) assert.ok(html.includes(`<code>npx ui-calling guide ${recipe}</code>`), `${page} shows npx ui-calling guide ${recipe}`);
+    }
+    for (const link of llmsLinks) assert.ok(link.startsWith(docs.SITE) && existsSync(join(site, link.slice(docs.SITE.length))), `llms.txt links to ${link}, which the site doesn't have`);
+    assert.equal(llmsLinks.length, htmlPages.length, "llms.txt lists each page once");
+
+    const searchJs = readFileSync(join(site, "search.js"), "utf8");
+    assert.match(searchJs, /^window\.__uicSearch = \[/, "search.js sets window.__uicSearch (a script, so it loads on file://)");
+    const index = JSON.parse(searchJs.replace(/^window\.__uicSearch = /, "").replace(/;\n$/, ""));
+    const recipesPage = readFileSync(join(site, "recipes/index.html"), "utf8");
+    const rows = docs.recipeIndex();
+    assert.equal(rows.length, readdirSync(join(root, "packages/cli/recipes")).filter((f) => f.endsWith(".md") && f !== "README.md").length, "recipes/README.md's table has a row for every recipe");
+    for (const { name } of rows) {
+      const title = readFileSync(join(root, "packages/cli/recipes", `${name}.md`), "utf8").match(/^# (.+)$/m)[1];
+      assert.ok(index.some((e) => e.u === `recipes/${name}.html` && e.h === title && e.k?.includes(name)), `search.json has the recipe ${name} ("${title}")`);
+      assert.match(recipesPage, new RegExp(`<a class="recipe-card" href="${name}\\.html" data-recipe="${name}"><svg [^>]*>`), `recipes/index.html has a card with an icon for ${name}`);
+    }
+    for (const e of index) assert.ok(existsSync(join(site, e.u.split("#")[0])), `search.json points at ${e.u}`);
+    assert.ok(!recipesPage.includes("<table>"), "the recipes table is cards on the site");
+
+    assert.match(docs.callout("<p>[!WARNING]\nMind the gap.</p>\n"), /^<div class="callout callout-warning" role="note"><p class="callout-title"><svg[^>]*>.*<\/svg>Warning<\/p><p>Mind the gap\.<\/p>/);
+    assert.match(docs.callout("<p>[!NOTE]</p>\n<p>On its own line.</p>\n"), /callout-note.*Note<\/p><p>On its own line\.<\/p>/s);
+    // As marked renders a quote's inside: the alert's text may start with inline HTML.
+    const { marked } = await import("marked");
+    assert.match(docs.callout(marked.parse("[!NOTE]\n`x` is a value.")), /Note<\/p><p><code>x<\/code> is a value\.<\/p>\n?<\/div>/);
+    assert.match(docs.callout(marked.parse("[!TIP]\n**Bold** start.")), /Tip<\/p><p><strong>Bold<\/strong> start\.<\/p>\n?<\/div>/);
+    assert.match(docs.callout(marked.parse("[!CAUTION]\n\n- one\n- two")), /Caution<\/p><ul>/);
+    assert.match(docs.callout("<p><strong>Preview.</strong> Not stable yet.</p>\n"), /^<div class="callout callout-preview"/);
+    assert.match(docs.callout("<p><strong>Use it when.</strong> A short bold start is still a quote.</p>\n"), /^<blockquote>/);
+    assert.match(docs.callout("<p>Just a quote.</p>\n"), /^<blockquote>/);
+    // The stylesheet's dark rules come in pairs (the OS is dark and no theme was picked / dark was picked): each pair
+    // must say the same.
+    const css = readFileSync(join(root, "scripts/docs-style.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const decls = (body) => body.split(";").map((d) => d.trim()).filter(Boolean).sort().join(";");
+    const rules = (src) => [...src.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, sel, body]) => [sel.trim(), decls(body)]);
+    const darkMedia = [...css.matchAll(/@media \(prefers-color-scheme: dark\) \{((?:[^{}]*\{[^{}]*\})+)\s*\}/g)].flatMap((m) => rules(m[1]));
+    const forced = new Map(rules(css.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})+\s*\}/g, "")));
+    assert.ok(darkMedia.length >= 4, "docs-style.css has its dark-scheme rules");
+    for (const [sel, body] of darkMedia) {
+      assert.ok(sel.startsWith(':root:not([data-theme="light"])'), `docs-style.css: "${sel}" under prefers-color-scheme: dark also applies when light was picked`);
+      const twin = sel.replace(':root:not([data-theme="light"])', ':root[data-theme="dark"]');
+      assert.equal(forced.get(twin), body, `docs-style.css: "${twin}" says the same as its prefers-color-scheme: dark twin`);
+    }
+    assert.ok(readFileSync(join(site, "guide.html"), "utf8").includes('<div class="callout callout-preview" role="note"><p><strong>Preview.</strong>'), "GUIDE's Preview note is a callout");
+    for (const page of htmlPages) assert.ok(!/\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/.test(readFileSync(join(site, page), "utf8")), `${page} has no raw [!ALERT]`);
+    console.log(`checked    docs site: ${htmlPages.length} pages with their controls and Markdown (${mdLinks} site links resolve), llms.txt, ${index.length} search entries, ${rows.length} recipe cards, callouts, ${darkMedia.length} dark rule pairs`);
+  }
+
   // Recipes: every one is listed and prints, and every link in them still points at a real file.
   const recipesDir = join(root, "packages/cli/recipes");
   const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !== "README.md");
