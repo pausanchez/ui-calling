@@ -53,13 +53,29 @@
   --tok-num: #f0a3c8;
   color-scheme: light;
 }
+/* Dark: the OS's scheme unless the header's theme button picked one (<html data-theme>, set before first paint).
+   The two blocks must stay the same: CSS has no way to share one between a media query and a selector. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #0d1412; --surface: #141d1a; --sunk: #1a2521; --fg: #e3ebe7; --muted: #93a49c; --line: #25332e;
     --accent: var(--brand-400); --accent-hover: var(--brand-300); --accent-fg: #0d1412; --accent-soft: #12302a;
     --signal: var(--signal-400); --signal-text: var(--signal-400); --signal-soft: #2e2412; --phone: #34463f; --code-bg: #090e0c; --code-muted: #6c7e77;
     color-scheme: dark;
   }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1412; --surface: #141d1a; --sunk: #1a2521; --fg: #e3ebe7; --muted: #93a49c; --line: #25332e;
+  --accent: var(--brand-400); --accent-hover: var(--brand-300); --accent-fg: #0d1412; --accent-soft: #12302a;
+  --signal: var(--signal-400); --signal-text: var(--signal-400); --signal-soft: #2e2412; --phone: #34463f; --code-bg: #090e0c; --code-muted: #6c7e77;
+  color-scheme: dark;
+}
+/* Images with a dark version (README's <picture>s, see themedPictures() in build-docs.mjs): one per scheme. */
+.theme-dark { display: none !important; }
+:root[data-theme="dark"] .theme-light { display: none !important; }
+:root[data-theme="dark"] .theme-dark { display: inline !important; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .theme-light { display: none !important; }
+  :root:not([data-theme="light"]) .theme-dark { display: inline !important; }
 }
 
 * { box-sizing: border-box; }
@@ -78,6 +94,73 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
 .brand svg { display: block; height: 26px; width: auto; }
 .top nav a:hover { color: var(--accent); }
 .top nav { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+
+/* Search and theme, at the right of the header; on a phone they share the logo's row and the nav takes the next. */
+.tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.tools svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.search-btn, .theme-btn { display: inline-flex; align-items: center; gap: 8px; height: 36px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 8px; cursor: pointer; font: 0.88rem var(--font-body); }
+.search-btn { padding: 0 8px 0 10px; min-width: 200px; }
+.search-btn .label { flex: 1; text-align: left; }
+.search-btn kbd { font: 500 0.72rem var(--font-body); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; background: var(--sunk); }
+.theme-btn { width: 36px; justify-content: center; padding: 0; }
+.search-btn:hover, .theme-btn:hover { color: var(--fg); border-color: var(--accent); }
+.theme-btn svg { display: none; }
+.theme-btn:not([data-theme]) .i-system, .theme-btn[data-theme="system"] .i-system, .theme-btn[data-theme="light"] .i-light, .theme-btn[data-theme="dark"] .i-dark { display: block; }
+@media (max-width: 860px) {
+  .bar { gap: 8px 16px; }
+  .top nav { order: 3; flex-basis: 100%; }
+  .search-btn { min-width: 0; width: 36px; padding: 0; justify-content: center; }
+  .search-btn .label, .search-btn kbd { display: none; }
+}
+
+/* The search dialog (docs-site.js). */
+dialog.search { width: min(640px, calc(100vw - 24px)); max-height: min(560px, calc(100dvh - 48px)); margin: 10vh auto auto; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg); box-shadow: 0 24px 64px -24px rgba(0, 0, 0, 0.45); overflow: hidden; }
+dialog.search[open] { display: flex; flex-direction: column; }
+dialog.search::backdrop { background: rgba(8, 14, 12, 0.5); backdrop-filter: blur(2px); }
+@media (max-width: 560px) { dialog.search { margin-top: 12px; max-height: calc(100dvh - 24px); } }
+.search-box { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.search-box svg { width: 20px; height: 20px; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; flex: none; }
+.search-box input { flex: 1; min-width: 0; border: 0; background: none; color: var(--fg); font: 1.05rem var(--font-body); outline: none; padding: 4px 0; }
+/* 16px at least on phones, or iOS zooms in on focus. */
+@media (max-width: 560px) { .search-box input { font-size: 16px; } }
+.search-close { font: 500 0.72rem var(--font-body); color: var(--muted); background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; cursor: pointer; }
+#search-results { list-style: none; margin: 0; padding: 6px; overflow-y: auto; }
+#search-results:empty { display: none; }
+#search-results a { display: grid; gap: 1px; padding: 9px 12px; border-radius: 8px; color: var(--fg); text-decoration: none; }
+#search-results a[aria-selected="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+#search-results a:hover { background: var(--sunk); }
+#search-results a[aria-selected="true"]:hover { background: var(--accent-soft); }
+.sr-h { font-weight: 600; }
+.sr-p { font-size: 0.75rem; color: var(--accent); }
+.sr-x { font-size: 0.82rem; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.sr-x mark { background: var(--signal-soft); color: var(--fg); border-radius: 2px; padding: 0 1px; }
+.search-note { margin: 0; padding: 8px 16px; font-size: 0.78rem; color: var(--muted); border-top: 1px solid var(--line); }
+.search-note:empty { display: none; }
+
+/* "Copy as Markdown" and "For agents", above every page. */
+.page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 0 0 8px; position: relative; }
+.page-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--muted); font: 500 0.8rem var(--font-body); cursor: pointer; list-style: none; }
+.page-btn::-webkit-details-marker { display: none; }
+.page-btn:hover, details[open] > .page-btn { color: var(--fg); border-color: var(--accent); }
+.page-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+summary.page-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.agents { position: relative; }
+.agents-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 5; width: min(360px, calc(100vw - 32px)); padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); box-shadow: 0 16px 40px -20px rgba(0, 0, 0, 0.35); font-size: 0.88rem; }
+.agents-pop p { margin: 0 0 8px; }
+.agents-pop .install { display: flex; justify-content: space-between; font-size: 0.82rem; width: 100%; }
+.agents-pop .install code { overflow-wrap: anywhere; }
+
+/* Recipe cards (recipes/index.html), from the table in packages/cli/recipes/README.md. */
+.recipe-cards { list-style: none; margin: 20px 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.recipe-cards li { max-width: none; }
+.recipe-card { height: 100%; display: flex; gap: 14px; align-items: flex-start; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--fg); text-decoration: none; transition: border-color 0.15s, transform 0.1s; }
+main a.recipe-card:hover { border-color: var(--accent); color: var(--fg); }
+.recipe-card svg { flex: none; width: 38px; height: 38px; padding: 8px; border-radius: 10px; background: var(--accent-soft); fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.rc-body { display: grid; gap: 4px; min-width: 0; }
+.rc-title { font: 600 1rem/1.3 var(--font-display); }
+.rc-body > code { justify-self: start; font-size: 0.75rem !important; color: var(--muted); }
+.rc-line { font-size: 0.86rem; color: var(--muted); line-height: 1.45; }
+@media (prefers-reduced-motion: no-preference) { .recipe-card:active { transform: scale(0.99); } }
 .top nav a { color: var(--muted); text-decoration: none; font-size: 0.95rem; white-space: nowrap; }
 .top nav a[aria-current="page"] { color: var(--fg); font-weight: 600; }
 
@@ -102,6 +185,26 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor { opacity: 1; }
 blockquote { margin: 16px 0; padding: 10px 16px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 6px 6px 0; }
 blockquote p { margin: 0; }
 
+/* Callouts: GitHub's alerts (> [!NOTE] ...) and "> **Preview.** ..." notes, from callout() in build-docs.mjs. Each
+   kind sets --c (its colour: border, icon, title) and --c-soft (its background). */
+.callout { --c: var(--accent); --c-soft: var(--accent-soft); margin: 20px 0; padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--c) 35%, transparent); border-left: 4px solid var(--c); background: var(--c-soft); border-radius: 8px; }
+.callout p { margin: 0; }
+.callout p + p { margin-top: 8px; }
+.callout-title { display: flex; align-items: center; gap: 8px; font: 600 0.9rem var(--font-display); color: var(--c); margin-bottom: 4px !important; }
+.callout-title svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.callout-tip { --c: var(--brand-500); }
+.callout-important { --c: #7a5cc7; --c-soft: color-mix(in srgb, #7a5cc7 10%, var(--surface)); }
+.callout-warning, .callout-preview { --c: var(--signal-text); --c-soft: var(--signal-soft); }
+.callout-preview { border-left-color: var(--signal); }
+.callout-preview > p:first-child > strong:first-child { color: var(--signal-text); }
+.callout-caution { --c: #c2413a; --c-soft: color-mix(in srgb, #c2413a 9%, var(--surface)); }
+:root[data-theme="dark"] .callout-important { --c: #b49cf0; }
+:root[data-theme="dark"] .callout-caution { --c: #f08a80; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .callout-important { --c: #b49cf0; }
+  :root:not([data-theme="light"]) .callout-caution { --c: #f08a80; }
+}
+
 .code { position: relative; margin: 16px 0; border-radius: 8px; background: var(--code-bg); }
 .code pre { margin: 0; padding: 16px; padding-right: 72px; overflow-x: auto; color: var(--code-fg); font: 0.82rem/1.6 var(--font-mono); }
 .copy { position: absolute; top: 8px; right: 8px; font: 500 0.7rem var(--font-body); color: var(--code-muted); background: transparent; border: 1px solid #2a3832; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
@@ -123,7 +226,7 @@ th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; colo
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 main img { max-width: 100%; height: auto; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; }
 /* The README banner (the home page's h1) and the loop diagram draw their own frames. */
-main picture img { border: 0; border-radius: 0; }
+main picture img, main img.theme-light, main img.theme-dark { border: 0; border-radius: 0; }
 main h1 picture img { display: block; }
 /* README's centred header (links row, badges, the Preview line): GitHub's align="center", kept full width here. */
 main [align="center"], main [align="center"] p { text-align: center; max-width: none; }
