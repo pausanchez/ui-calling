@@ -15,7 +15,7 @@ npx ui-calling init --deliver sms
 npx ui-calling new pick-slot
 ```
 
-To typecheck (`npx tsc`), add the `tsconfig.json` that init's "Next" asks for. `strict` is fine, and so are init's stricter options:
+To typecheck (`npx tsc`), add the `tsconfig.json` that init's "Next" asks for. `strict` is fine, and so are `tsc --init`'s stricter options (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`):
 
 ```json
 { "compilerOptions": { "module": "nodenext", "jsx": "react-jsx", "types": ["node"], "noEmit": true, "allowImportingTsExtensions": true, "strict": true } }
@@ -509,8 +509,7 @@ import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropi
     const user: Anthropic.MessageParam = { role: "user", content: anthropicContent(await turn.content()) }; // changed: content(), not prompt
     let blocks = await model([...history, user], true);
     history.push(user);
-    dropImages(); // changed
-    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
+    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return dropImages(); // changed
     const said: Anthropic.MessageParam[] = [];
     for (let round = 0; ; round++) {
       const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use" && b.name !== STAY_SILENT);
@@ -525,6 +524,7 @@ import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropi
       blocks = await model(history, true);
     }
     entries.set(turn, said);
+    dropImages(); // changed: after the last round, so a round that only called a tool still saw the photo
     return said.flatMap((m) => (Array.isArray(m.content) ? m.content.flatMap((b) => (b.type === "text" ? [b.text] : [])) : [])).join(" ");
   }
 ```
@@ -537,17 +537,17 @@ import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropi
       const reply = relay.reply();
       const blocks = await model(history, false, reply);
       reply.end();
-      dropImages(); // changed
       const said = (reply.heard ?? reply.text).trim();
       const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use");
       const entry: Anthropic.MessageParam = { role: "assistant", content: [...(said ? [{ type: "text" as const, text: said }] : []), ...calls] };
-      if (!entry.content.length) return;
+      if (!entry.content.length) break; // changed: break, not return, in this loop
       history.push(entry);
       entries.set(reply, [entry]);
-      if (!calls.length) return;
+      if (!calls.length) break; // changed
       history.push({ role: "user", content: await runTools(calls, false) });
-      if (reply.stopped || round === 3) return;
+      if (reply.stopped || round === 3) break; // changed
     }
+    dropImages(); // changed: once the turn is over; a model call that throws keeps the photo for the next try
   }
 ```
 
@@ -566,10 +566,10 @@ Drop the images once the agent has answered: every request resends the whole his
       });
 ```
 
-The first `opened` of each link then runs `woken()` like a tap, with the same rules (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining. When nothing else happened on the screen yet, the prompt asks for one short line that only acknowledges it ("I see you have it open"), without explaining the screen or asking anything, or for `stay_silent`. Its events are only `opened` ones, so your own code can tell it from a tap, e.g. in a scripted model:
+The first `opened` of each link then runs `woken()` like a tap, with the same rules (it waits for the caller, one turn at a time), except that it never preempts: the caller usually opens the link while the agent is still explaining. When nothing else happened on the screen yet, the prompt asks for one short line that only acknowledges it ("I see you have it open"), without explaining the screen or asking anything, or for `stay_silent`. Nothing in that turn woke the agent but `opened`, so your own code can tell it from a tap, e.g. in a scripted model. Test what woke it, not every event: `turn.events` also carries what didn't wake the agent since it last looked (leaving a screen, coming back, a step without `wake`):
 
 ```ts
-const justOpened = turn.events.every((e) => e.type === "opened"); // in woken(turn): the caller only opened the link
+const justOpened = !turn.events.some((e) => e.wake && e.type !== "opened"); // in woken(turn): only the open woke it
 ```
 
 The line is said only into silence:

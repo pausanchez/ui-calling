@@ -350,8 +350,8 @@ try {
   assert.match(checked, /^ok: /m, checked);
   assert.match(checked, /\[sms to \+34600000001\] Abrir: http:\/\/localhost:\d+\/s\//, "the SMS has the link's label, in the caller's language");
   nodeEsm.push("voice-agent");
-  // "Photos" gives a whole woken() and the start of answer() (UIC-71): swapped into the server, it still typechecks
-  // and passes the same check.
+  // "Photos" gives a whole woken() and answer() (UIC-71): swapped into the server, they typecheck and the call still
+  // passes the same check. Photos themselves are tested in scripts/test-twilio.ts ("speakScreenEvents photo").
   const photos = project("voice-agent-photos", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
   run(photos, "init", "--deliver", "sms");
   run(photos, "new", "pick-slot");
@@ -372,7 +372,7 @@ try {
   const photoChecked = execFileSync("npx", ["tsx", "-C", "ui-calling-source", "server/voice.check.ts"], { cwd: photos, stdio: "pipe", env }).toString();
   assert.match(photoChecked, /^ok: /m, photoChecked);
   nodeEsm.push("voice-agent-photos");
-  console.log("ok         voice-agent recipe: its server typechecks and passes its own check, with photos too");
+  console.log("ok         voice-agent recipe: its server typechecks and passes its own check, also with the Photos woken() and answer()");
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
   const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
