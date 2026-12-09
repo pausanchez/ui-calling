@@ -17,7 +17,7 @@
 
 <div align="center">
 
-**Preview** on npm as `0.1.0-preview`, **not ready for production**. The contract is [frozen](#whats-stable), the rest may still change. [What's tested and what isn't](docs/guarantees.md) (restarts, retries, crashes, link security, several instances). MIT licensed and self-hosted: it runs in your app, not on someone else's platform.
+**Preview** on npm as `0.1.0-preview`, **not ready for production**. The contract is [frozen](#whats-stable), the rest may still change. [What's tested and what isn't](docs/guarantees.md) (restarts, retries, crashes, link security, several instances). MIT licensed and self-hosted.
 
 </div>
 
