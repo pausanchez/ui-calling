@@ -939,6 +939,14 @@ await check("confirmSuccess: a woken chat turn confirms a finished success with 
   const confirmLine = /confirm it in one sentence with the reference or outcome the screen showed/;
   // The default, unchanged: a success the screen showed ends in silence.
   const quiet = formatEventsForAgent([opened, sent], { woken: true });
+  // Pinned whole, so an edit can't change the default and the option's text together unnoticed.
+  assert.equal(
+    quiet.slice(quiet.indexOf("</ui_events>\n\n") + 14),
+    "The user hasn't written anything new; the screens reported the events above. " +
+      "Reply in one or two sentences when an action failed, when they reported a problem (even if the screen confirmed the report), " +
+      "when they stopped before finishing, or when your last message is now out of date (you said something failed and it has since worked). " +
+      "Otherwise, if the screen already showed them a successful outcome, call stay_silent. Don't open the same screen again: they already have it.",
+  );
   assert.match(quiet, /if the screen already showed them a successful outcome, call stay_silent\./);
   assert.doesNotMatch(quiet, confirmLine);
   assert.equal(formatEventsForAgent([opened, sent], { woken: true, confirmSuccess: false }), quiet, "false is the default");
@@ -946,7 +954,8 @@ await check("confirmSuccess: a woken chat turn confirms a finished success with 
   const told = formatEventsForAgent([opened, sent], { woken: true, confirmSuccess: true });
   assert.match(told, confirmLine);
   assert.match(told, /this chat is their record/);
-  assert.match(told, /Call stay_silent only when your last message already says everything these events show\./);
+  assert.match(told, /so that isn't a repeat\./, "answers the stay_silent tool's own 'would just repeat it'");
+  assert.match(told, /When these events only show a step in a flow they're still in, or what your last message already said, call stay_silent\./);
   assert.doesNotMatch(told, /already showed them a successful outcome, call stay_silent/);
   assert.match(told, /screen now shows: Sent as APP-73704/, "the reference it confirms is in the block");
   assert.match(told, /Don't open the same screen again/);
@@ -955,6 +964,7 @@ await check("confirmSuccess: a woken chat turn confirms a finished success with 
   const mixed = formatEventsForAgent([sent, failed], { woken: true, confirmSuccess: true });
   assert.match(mixed, /reply to them this turn, don't call stay_silent/);
   assert.match(mixed, confirmLine);
+  assert.doesNotMatch(mixed, /, call stay_silent\./, "no stay_silent sentence against the forced reply");
   // Only a woken turn gets guidance: on the user's own turn the option adds nothing.
   assert.equal(formatEventsForAgent([sent], { confirmSuccess: true }), formatEventsForAgent([sent]));
   // Just opened, nothing done: nothing to confirm, still silent.
@@ -963,7 +973,7 @@ await check("confirmSuccess: a woken chat turn confirms a finished success with 
   const step: UiEvent = { ...base, sessionId: "s2", id: "e4", type: "step_saved", kind: "domain", payload: {}, description: "Saved step 2", wake: false };
   assert.match(formatEventsForAgent([opened, step], { woken: true }), /Another screen reported steps too\. .*Otherwise call stay_silent\.$/s);
   const elsewhere = formatEventsForAgent([opened, step], { woken: true, confirmSuccess: true });
-  assert.match(elsewhere, /Another screen reported steps too\. .*confirm it in one sentence.*already says everything these events show\.$/s);
+  assert.match(elsewhere, /Another screen reported steps too\. .*confirm it in one sentence.*a step in a flow they're still in, or what your last message already said, call stay_silent\.$/s);
   // On a call it changes nothing: a success is already acknowledged aloud, and IDs aren't spoken.
   for (const events of [[opened, sent], [opened], [sent, failed]])
     assert.equal(formatEventsForAgent(events, { woken: true, channel: "voice", confirmSuccess: true }), formatEventsForAgent(events, { woken: true, channel: "voice" }));

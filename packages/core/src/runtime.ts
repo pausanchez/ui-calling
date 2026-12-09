@@ -1870,12 +1870,13 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
     "when they stopped before finishing, or when your last message is now out of date (you said something failed and it has since worked). ";
   // Evals on the demo's job application over WhatsApp: with the default, the agent stayed silent after every send,
   // and the user who closed the screen had nothing in the chat to show it went through (1 of 8 scenes passed; 7 of 8
-  // with this). "Finished" keeps it from confirming each step of a flow they're still in.
-  const success = opts.confirmSuccess
-    ? "When an action they finished succeeded, confirm it in one sentence with the reference or outcome the screen showed " +
-      "(a booking or application number, a new date): they may have closed the screen, and this chat is their record of it. " +
-      `Call ${STAY_SILENT} only when your last message already says everything these events show. `
-    : `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. `;
+  // with this). "Finished" keeps it from confirming each step of a flow they're still in, and those steps keep their
+  // silence. "Isn't a repeat" answers the stay_silent tool's own description, which is the same on every turn.
+  const confirm =
+    "When an action they finished succeeded, confirm it in one sentence with the reference or outcome the screen showed " +
+    "(a booking or application number, a new date): they may have closed the screen, and this chat is their record of it, so that isn't a repeat. ";
+  const confirmOrSilent =
+    confirm + `When these events only show a step in a flow they're still in, or what your last message already said, call ${STAY_SILENT}. `;
   // In a chat a message only to say "I see you opened it" is noise: the open is for the agent to know, so it stops
   // asking them to open the link and its next reply fits what they're looking at.
   if (justOpened && elsewhere) {
@@ -1883,7 +1884,7 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
       "The user hasn't written anything new; the screens reported the events above. " +
       "They just opened a screen and haven't done anything on it yet: remember they have it open, don't ask them to open it again or send it again. " +
       `Another screen reported steps too. ${reply}` +
-      (opts.confirmSuccess ? success.trimEnd() : `Otherwise call ${STAY_SILENT}.`)
+      (opts.confirmSuccess ? confirmOrSilent.trimEnd() : `Otherwise call ${STAY_SILENT}.`)
     );
   }
   if (justOpened) {
@@ -1897,7 +1898,8 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
     "The user hasn't written anything new; the screens reported the events above. " +
     must +
     reply +
-    success +
+    // A reply is already required when `must` is set: no stay_silent sentence to contradict it.
+    (opts.confirmSuccess ? (must ? confirm : confirmOrSilent) : `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. `) +
     "Don't open the same screen again: they already have it."
   );
 }
