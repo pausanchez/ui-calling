@@ -352,7 +352,8 @@ export type UiCallingOptions = {
   maxVerifyAttempts?: number;
   /**
    * How long the `verifier` may take to check a PIN or code. After it the screen is told to try again and the attempt
-   * isn't counted. Default 30000.
+   * isn't counted. Default 30000; 0 for no limit. On a platform that cuts requests sooner, set it below that: a check
+   * cut off by the platform can't give its attempt back.
    */
   verifyTimeoutMs?: number;
 };
@@ -538,6 +539,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     return write;
   }
 
+  /**
+   * Change a session. A store without mergeLive or addToSession may also read and write in two steps here, which would
+   * put back an older count or an older `live`: wait for this session's turn with them.
+   */
+  const updateSession = (id: string, patch: Partial<UiSession>) =>
+    store.mergeLive && store.addToSession ? store.updateSession(id, patch) : oneAtATime(id, () => store.updateSession(id, patch));
+
   let warnedNoCount = false;
   /** Add to a session's counter, unless that goes over `max` (undefined, and nothing changes). */
   async function count(session: UiSession, counter: SessionCounter, by: number, max?: number): Promise<number | undefined> {
@@ -563,7 +571,11 @@ export function createUiCalling(opts: UiCallingOptions) {
 
   // A whole number a database column takes, whatever "no limit" was written as (Infinity, MAX_SAFE_INTEGER).
   const maxVerifyAttempts = Math.min(Math.ceil(opts.maxVerifyAttempts ?? 5), 2 ** 31 - 1);
-  const verifyTimeoutMs = opts.verifyTimeoutMs ?? 30_000;
+  // No limit is 0, as anything a timer can't hold: setTimeout fires at once for those.
+  const timeoutMs = opts.verifyTimeoutMs ?? 30_000;
+  const verifyTimeoutMs = timeoutMs > 0 && timeoutMs < 2 ** 31 ? timeoutMs : 0;
+  // When an attempt without an answer is lost: past any check's limit, and past the difference between two servers' clocks.
+  const lostAfterMs = verifyTimeoutMs ? Math.max(2 * verifyTimeoutMs, 60_000) : Infinity;
   const needsVerify = (session: UiSession) => Boolean(impls.get(session.surface)?.surface.verify && !session.verifiedAt);
   /** A session the user may act on: verified, when its surface asks for it. */
   async function verifiedSession(token: string) {
@@ -581,9 +593,17 @@ export function createUiCalling(opts: UiCallingOptions) {
    */
   async function takeAttempt(session: UiSession): Promise<boolean> {
     if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
-    if ((session.verifyChecks ?? 0) < maxVerifyAttempts) {
+    let taken = session.verifyChecks ?? 0;
+    // A version before `verifyChecks` took the ones already answered: count them in. `max` is what they come to, so of
+    // two requests at once only one does.
+    const uncounted = (session.verifyFailures ?? 0) - taken;
+    if (uncounted > 0) {
+      await count(session, "verifyChecks", uncounted, taken + uncounted);
+      taken += uncounted;
+    }
+    if (taken < maxVerifyAttempts) {
       // Before taking it: whoever finds none free must see that one was just taken.
-      await store.updateSession(session.id, { verifyTriedAt: new Date().toISOString() });
+      await updateSession(session.id, { verifyTriedAt: new Date().toISOString() });
       if ((await count(session, "verifyChecks", 1, maxVerifyAttempts)) !== undefined) return true;
     }
     const now = await store.getSession(session.id);
@@ -591,7 +611,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (!needsVerify(now)) return false;
     // Nothing has been checked for longer than a check can take, so the ones not answered died with their instance.
     // They count as wrong: otherwise the link would neither open nor lock.
-    if ((now.verifyChecks ?? 0) >= maxVerifyAttempts && Date.now() - Date.parse(now.verifyTriedAt ?? now.createdAt) > 2 * verifyTimeoutMs) {
+    if ((now.verifyChecks ?? 0) >= maxVerifyAttempts && Date.now() - Date.parse(now.verifyTriedAt ?? now.createdAt) > lostAfterMs) {
       while (!(await wrongAttempt(now)));
       throw tooManyAttempts(session);
     }
@@ -618,6 +638,7 @@ export function createUiCalling(opts: UiCallingOptions) {
 
   /** The verifier's answer, or an error after `verifyTimeoutMs`: one that hangs must not keep the user's attempts. */
   async function checkTyped(session: UiSession, typed: string): Promise<boolean> {
+    if (!verifyTimeoutMs) return opts.verifier!.check(session, typed);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, fail) => {
       timer = setTimeout(() => fail(atSession(new UiCallingError("upstream_error", "The PIN or code couldn't be checked in time", 502, true, "verifier_timeout"), session)), verifyTimeoutMs);
@@ -832,7 +853,7 @@ export function createUiCalling(opts: UiCallingOptions) {
   async function moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>) {
     if (store.updateSessionIf) return store.updateSessionIf(id, from, patch);
     if ((await store.getSession(id))?.status !== from) return false;
-    await store.updateSession(id, patch);
+    await updateSession(id, patch);
     return true;
   }
 
@@ -1155,7 +1176,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
-      if (t === "completed") await store.updateSession(session.id, { status: "completed" });
+      if (t === "completed") await updateSession(session.id, { status: "completed" });
       try {
         session = (await store.getSession(session.id))!;
         // On first open, capture what the user is looking at: data may have changed since the link was sent.
@@ -1682,7 +1703,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       try {
         // What the user typed goes to the verifier only: bounded, never stored or shown to the agent.
         ok = typed.length > 0 && typed.length <= 64 && (await checkTyped(session, typed.trim()));
-        if (ok) await store.updateSession(session.id, { verifiedAt: new Date().toISOString() });
+        if (ok) await updateSession(session.id, { verifiedAt: new Date().toISOString() });
       } catch (err) {
         // The verifier couldn't tell, or the right answer couldn't be stored: not the user's mistake, so the attempt
         // is theirs again.
@@ -1711,7 +1732,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (!session.deviceHash) {
         const secret = randomId(24);
         claims.set(session.id, { secret, until: Date.now() + (opts.deviceClaimGraceMs ?? 5_000) });
-        await store.updateSession(session.id, { deviceHash: await sha256(secret) });
+        await updateSession(session.id, { deviceHash: await sha256(secret) });
         return { issue: secret };
       }
       throw atSession(new UiCallingError("other_device", "This link was already opened on another device"), session);

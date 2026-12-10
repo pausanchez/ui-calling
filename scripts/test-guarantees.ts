@@ -16,13 +16,16 @@ import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
-import { burst, slow, without } from "./latency";
+import { burst, readThenWrite, slow, without } from "./latency";
 import { pgServer, testDatabaseUrl } from "./pg-server";
 
 // The other process of "sqlite: two processes on one file": update one screen's agent fields n times, then exit.
 if (process.argv[2] === "--live-writer") {
   const [, , , path, sessionId, count] = process.argv;
   const store = sqliteStore(path);
+  await store.getSession(sessionId!); // open the file before the start signal, so both write at the same time
+  process.send!("ready");
+  await new Promise((r) => process.once("message", r));
   for (let i = 0; i < Number(count); i++) {
     await store.mergeLive!(sessionId!, { request: `r${i}` }, new Date().toISOString());
     await store.addToSession!(sessionId!, "verifySends", 1);
@@ -519,7 +522,7 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     },
     /** Wait until `n` checks have reached the verifier. */
     checking: async (n: number) => {
-      while (seen.checks < n) await sleep(1);
+      for (const until = Date.now() + 10_000; seen.checks < n; await sleep(1)) assert.ok(Date.now() < until, `${seen.checks} checks reached the verifier, not ${n}`);
     },
     left: async (t: string) => (await ui.open(t)).verify?.attemptsLeft,
   };
@@ -536,6 +539,8 @@ async function verifyScenarios(name: string, fresh: Fresh) {
     ["two instances", async () => { const { store, another } = await fresh(); return [slow(store), slow(another())]; }],
     // A custom store without the atomic count: the runtime counts one request at a time, within one instance.
     ["one instance, store without addToSession", async () => [slow(without((await fresh()).store, "addToSession"))]],
+    // And one whose updates aren't atomic either: the runtime has to keep its own writes to a session apart.
+    ["one instance, store that reads then writes", async () => [slow(without(readThenWrite((await fresh()).store), "addToSession", "mergeLive"))]],
   ] as const;
   const warn = console.warn;
   console.warn = () => {}; // 50 wrong codes are 50 lines
@@ -555,6 +560,15 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         assert.equal(await s.type(t, RIGHT), "verification_locked", "even the right one, once locked");
         assert.equal(s.seen.checks, 5);
         assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 0);
+      });
+
+      await check(`${name}: codes typed and asked for over a while, mixed, get 5 checks and 3 sends (${how})`, async () => {
+        const s = bootVerify(await stores());
+        const t = await s.link();
+        s.behave.check = async () => (await sleep(20), false);
+        await burst(90, (i) => (i % 3 === 0 ? s.send(t, i) : s.type(t, "000000", i)), 2);
+        assert.deepEqual([s.seen.checks, s.seen.sends], [5, 3]);
+        assert.deepEqual(s.seen.wakes, ["verification_locked"]);
       });
 
       await check(`${name}: 50 requests for a code at once send 3 (${how})`, async () => {
@@ -640,9 +654,12 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         await dead.checking(5);
         const s = bootVerify(made);
         assert.equal(await s.type(t, RIGHT), "in_progress", "they could still be running");
-        // A minute and a bit later (twice the verifier's limit), without waiting for it.
+        // Later, without waiting for it: within a minute they could be running (twice the verifier's limit), then no.
         const [session] = await made[0]!.listSessions!({ conversationId: who.conversationId });
-        await made[0]!.updateSession(session!.id, { verifyTriedAt: new Date(Date.now() - 61_000).toISOString() });
+        const triedAgo = (ms: number) => made[0]!.updateSession(session!.id, { verifyTriedAt: new Date(Date.now() - ms).toISOString() });
+        await triedAgo(45_000);
+        assert.equal(await s.type(t, RIGHT), "in_progress");
+        await triedAgo(61_000);
         const ended = await burst(5, (i) => s.type(t, RIGHT, i));
         assert.equal(s.seen.checks, 0, "no more checks for it");
         assert.deepEqual(ended, { verification_locked: 5 });
@@ -695,6 +712,53 @@ async function verifyOddities() {
         if (left) assert.equal(await s.type(t, RIGHT), "ok");
       }
     }
+  });
+
+  await check("verify: verifyTimeoutMs takes no limit, and a short one doesn't write off attempts other instances just took", async () => {
+    for (const verifyTimeoutMs of [0, Infinity, 2 ** 31]) {
+      const s = bootVerify([new MemoryStore()], { verifyTimeoutMs });
+      assert.equal(await s.type(await s.link(), RIGHT), "ok", String(verifyTimeoutMs));
+    }
+    const store = new MemoryStore();
+    const s = bootVerify([store], { verifyTimeoutMs: 2000 });
+    const t = await s.link();
+    const answered = gate();
+    s.behave.check = async (typed) => (await answered.opened, typed === RIGHT);
+    const taken = Array.from({ length: 5 }, () => s.type(t, RIGHT));
+    await s.checking(5);
+    // Taken just now by an instance whose clock is 10 s behind.
+    await store.updateSession((await store.listSessions({ conversationId: who.conversationId }))[0]!.id, { verifyTriedAt: new Date(Date.now() - 10_000).toISOString() });
+    assert.equal(await s.type(t, RIGHT), "in_progress");
+    answered.open();
+    assert.deepEqual(await Promise.all(taken), Array(5).fill("ok"));
+  });
+
+  await check("verify: an attempt is dated before it's taken, so whoever finds none free sees it may be running", async () => {
+    const ops: string[] = [];
+    const store = new Proxy(new MemoryStore(), {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== "function") return v;
+        return (...args: unknown[]) => {
+          if (prop === "updateSession") ops.push(...Object.keys(args[1] as object));
+          if (prop === "addToSession") ops.push(String(args[1]));
+          return v.apply(target, args);
+        };
+      },
+    });
+    const s = bootVerify([store]);
+    await s.type(await s.link(), "000000");
+    assert.deepEqual(ops, ["verifyTriedAt", "verifyChecks", "verifyFailures"]);
+  });
+
+  await check("verify: a link with wrong answers from a version that didn't count attempts taken gets only what's left", async () => {
+    const store = new MemoryStore();
+    const s = bootVerify([slow(store)]);
+    const t = await s.link();
+    await store.updateSession((await store.listSessions({ conversationId: who.conversationId }))[0]!.id, { verifyFailures: 3 });
+    await burst(20, () => s.type(t, "000000"));
+    assert.equal(s.seen.checks, 2);
+    assert.deepEqual(s.seen.wakes, ["verification_locked"]);
   });
 
   await check("verify: a store without addToSession says once that its limits hold only in this process", async () => {
@@ -855,6 +919,8 @@ async function sqliteAcrossProcesses(path: string) {
     const n = 150;
     const child = fork(fileURLToPath(import.meta.url), ["--live-writer", path, sessionId, String(n)], { execArgv: process.execArgv });
     const exited = new Promise<number | null>((r) => child.on("exit", r));
+    await Promise.race([new Promise((r) => child.once("message", r)), exited.then((code) => assert.fail(`the other process ended with ${code}`))]);
+    child.send("go");
     // Meanwhile, here: the session's other writes (verify bookkeeping), each a read and a write.
     for (let i = 0; i < n; i++) {
       await store.updateSession(sessionId, { verifyFailures: i });

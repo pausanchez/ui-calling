@@ -1237,7 +1237,7 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `maxWakesPerMinute` | `6` | `wake: true` events one link may send per minute before they're recorded quietly, so a script holding a link can't run up agent turns |
 | `verifier` | none | `{ kind: "pin" \| "code", send?(who, locale), check(who, typed) }`: checks who opens screens with `verify: true`. Required if one sets it. `sqliteIdentity` has `pinVerifier()` and `codeVerifier({ deliver })` |
 | `maxVerifyAttempts` | `5` | Wrong PINs or codes one link takes before it locks and the agent is woken |
-| `verifyTimeoutMs` | `30000` | How long the `verifier` may take to check a PIN or code. After it the screen says to try again, and the attempt isn't counted |
+| `verifyTimeoutMs` | `30000` | How long the `verifier` may take to check a PIN or code. After it the screen says to try again, and the attempt isn't counted. `0` for no limit. Where the platform cuts requests sooner, set it below that |
 | `deviceClaimGraceMs` | `5000` | For `bindToDevice`: how long after the first open a request without the cookie still gets it (pages often load twice at once) |
 
 ### The runtime

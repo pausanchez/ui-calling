@@ -34,9 +34,32 @@ export function without<S extends UiStore>(inner: S, ...ops: (keyof UiStore)[]):
   });
 }
 
-/** Send `n` requests at once and count how they ended, by whatever `outcome` calls each: `{ ok: 1, locked: 49 }`. */
-export async function burst(n: number, outcome: (i: number) => Promise<string>): Promise<Record<string, number>> {
+/** A store whose `updateSession` reads the session and writes it back whole, as one on a key-value store would: two at once lose one's changes. */
+export function readThenWrite<S extends UiStore>(inner: S, ms = 3): S {
+  return new Proxy(inner, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (prop !== "updateSession") return typeof v === "function" ? v.bind(target) : v;
+      return async (id: string, patch: object) => {
+        const current = await target.getSession(id);
+        await wait(ms);
+        if (current) await target.updateSession(id, { ...current, ...patch });
+      };
+    },
+  });
+}
+
+/**
+ * Send `n` requests and count how they ended, by whatever `outcome` calls each: `{ ok: 1, locked: 49 }`. All at once,
+ * or one every `everyMs`: requests in lockstep also do their reads together and their writes together, which hides
+ * some races.
+ */
+export async function burst(n: number, outcome: (i: number) => Promise<string>, everyMs = 0): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
-  for (const o of await Promise.all(Array.from({ length: n }, (_, i) => outcome(i)))) counts[o] = (counts[o] ?? 0) + 1;
+  const one = async (i: number) => {
+    if (everyMs) await wait(i * everyMs);
+    return outcome(i);
+  };
+  for (const o of await Promise.all(Array.from({ length: n }, (_, i) => one(i)))) counts[o] = (counts[o] ?? 0) + 1;
   return counts;
 }
