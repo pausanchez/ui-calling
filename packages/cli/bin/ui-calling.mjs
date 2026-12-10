@@ -744,7 +744,9 @@ function devKey() {
     }
     // Never replaced here: another run may be using it, or writing it.
     if (!valid(key)) stop(`The dev key in ${file} is damaged. Delete that file and run this again.`);
-    if (process.platform !== "win32" && statSync(file).mode & 0o077) chmodSync(file, 0o600);
+    try {
+      if (process.platform !== "win32" && statSync(file).mode & 0o077) chmodSync(file, 0o600);
+    } catch {} // not ours to change (a mount, another owner): the key still works
     return key;
   };
   try {
@@ -762,9 +764,9 @@ function devKey() {
     } finally {
       rmSync(draft, { force: true });
     }
-    return saved() ?? stop(`This machine's dev key disappeared from ${file} while saving it. Run this again.`);
+    return saved() ?? stop(`This machine's dev key isn't in ${file} after saving it. Delete that file if it's a broken link.`);
   } catch (err) {
-    stop(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Make that folder writable.`);
+    stop(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Check that folder and its permissions.`);
   }
 }
 

@@ -20,8 +20,10 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
   const handler = uiCallingHandler(ui, opts);
   return async (req: IncomingMessage & { originalUrl?: string }, res: ServerResponse) => {
     // A live screen's request waits for the next change: stop waiting when the browser goes away.
+    // Our own flag: HTTP/2 responses say they finished when the browser cancels them.
     const gone = new AbortController();
-    res.on("close", () => !res.writableFinished && gone.abort());
+    let answered = false;
+    res.on("close", () => !answered && gone.abort());
     let request: Request;
     try {
       request = toRequest(req, gone.signal);
@@ -31,27 +33,31 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
     try {
       const response = await handler(request);
       // The browser left meanwhile, as it does when a tab with a live screen closes.
-      if (res.destroyed) return void (await response.body?.cancel());
+      if (gone.signal.aborted) return void (await response.body?.cancel());
       res.statusCode = response.status;
       response.headers.forEach((v, k) => {
         if (k !== "set-cookie") res.setHeader(k, v);
       });
       const cookies = response.headers.getSetCookie();
       if (cookies.length) res.setHeader("set-cookie", cookies);
-      if (!response.body) return void res.end();
+      if (!response.body) {
+        answered = true;
+        return void res.end();
+      }
       // Unlike pipe(), it also stops reading the body when the browser leaves, and cuts the answer if the body fails.
-      await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), res);
+      await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), res, { signal: gone.signal });
+      answered = true;
     } catch (err) {
       if (LEFT.has((err as NodeJS.ErrnoException)?.code ?? "")) return; // nobody to answer, nothing went wrong here
       console.error("[ui-calling] request failed", err);
       if (res.headersSent) res.destroy();
-      else if (!res.destroyed) answer(res, 500, { error: "internal" });
+      else if (!gone.signal.aborted) answer(res, 500, { error: "internal" });
     }
   };
 }
 
 /** What a write fails with when the browser closed the connection. */
-const LEFT = new Set(["ERR_STREAM_PREMATURE_CLOSE", "ERR_STREAM_UNABLE_TO_PIPE", "ECONNRESET", "EPIPE"]);
+const LEFT = new Set(["ERR_STREAM_PREMATURE_CLOSE", "ERR_STREAM_UNABLE_TO_PIPE", "ABORT_ERR", "ECONNRESET", "EPIPE"]);
 
 /** Throws when the request can't be one: a Host that isn't a host, a method fetch's Request refuses (TRACE). */
 function toRequest(req: IncomingMessage & { originalUrl?: string }, signal: AbortSignal): Request {

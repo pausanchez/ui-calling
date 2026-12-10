@@ -1081,4 +1081,42 @@ await check("server: uiCallingNodeHandler serves HTTP/2, where the host is :auth
   }
 });
 
+await check("server: uiCallingNodeHandler stops a live screen's wait when the browser leaves, on HTTP/1 and HTTP/2", async () => {
+  let waiting = 0;
+  let stopped = 0;
+  let answered = 0;
+  const waitForUpdate = (_t: string, _after: number, { signal }: { signal: AbortSignal }) =>
+    new Promise((ok) => (waiting++, signal.addEventListener("abort", () => (stopped++, ok({ revision: 0 })))));
+  const live = { ...ui, device: async () => ({}), [Symbol.for("ui-calling.internal")]: { waitForUpdate } } as unknown as typeof ui;
+  const handler = uiCallingNodeHandler(live);
+  const until = async (done: () => boolean, what: string) => {
+    for (const start = Date.now(); !done(); await new Promise((r) => setTimeout(r, 5))) assert.ok(Date.now() - start < 5_000, what);
+  };
+  const listen = async (server: ReturnType<typeof createServer>) => {
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    return (server.address() as AddressInfo).port;
+  };
+  const serve = (req: never, res: never) => void handler(req, res).then(() => answered++);
+  const http1 = createServer(serve as never);
+  const http2 = createHttp2Server(serve as never);
+  const path = "/api/ui/sessions/t/live?after=0";
+  const port = await listen(http1);
+  const client = connectHttp2(`http://127.0.0.1:${await listen(http2 as never)}`);
+  try {
+    const socket = connect(port, "127.0.0.1", () => socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`));
+    await until(() => waiting === 1, "HTTP/1 waits");
+    socket.destroy();
+    await until(() => stopped === 1 && answered === 1, "HTTP/1 stops and the handler ends");
+    const req = client.request({ ":path": path });
+    req.on("error", () => {});
+    await until(() => waiting === 2, "HTTP/2 waits");
+    req.close(8); // CANCEL: what a browser sends for a closed tab
+    await until(() => stopped === 2 && answered === 2, "HTTP/2 stops and the handler ends");
+  } finally {
+    client.destroy();
+    http1.close();
+    http2.close();
+  }
+});
+
 console.log(`\n${passed} checks passed`);
