@@ -17,7 +17,7 @@ import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
-import { burst, readThenWrite, slow, without } from "./latency";
+import { burst, readThenWrite, slow, uneven, without } from "./latency";
 import { pgServer, testDatabaseUrl } from "./pg-server";
 
 // The other process of "sqlite: two processes on one file": update one screen's agent fields n times, then exit.
@@ -816,6 +816,33 @@ async function verifyOddities() {
     assert.ok(said.length && said.every((m) => m.includes("replace addToSession too")), said[0]);
   });
 
+  await check("limits: values that aren't a limit mean the default, and a code that isn't text still reaches the agent", async () => {
+    const s = bootLimits([new MemoryStore()], { maxEventsPerSession: NaN, maxWakesPerMinute: NaN, describeError: () => ({ code: 503 as unknown as string, message: "Down", retryable: true }) });
+    const { t } = await s.link();
+    await burst(8, () => s.emit(t, "sent"));
+    assert.equal(s.seen.wakes, 6);
+    s.behave.run = async () => Promise.reject(new Error("down"));
+    await s.emit(t, "step");
+    assert.equal(s.seen.wakes, 7);
+  });
+
+  await check("limits: a store without addToSession gets no new field or write on its sessions", async () => {
+    const writes: unknown[] = [];
+    const inner = new MemoryStore();
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        if (prop === "addToSession") return undefined;
+        const v = Reflect.get(target, prop, target);
+        if (prop === "updateSession") return (id: string, patch: never) => (writes.push(patch), target.updateSession(id, patch));
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const s = bootLimits([store], { maxEventsPerSession: 3 });
+    const { t } = await s.link();
+    assert.deepEqual(await burst(6, () => s.emit(t, "step")), { ok: 3, too_many_events: 3 });
+    assert.deepEqual(writes, []);
+  });
+
   await check("verify: a link that already used up its events still tells the agent it locked", async () => {
     const s = bootVerify([new MemoryStore()], { maxEventsPerSession: 2 });
     const t = await s.link();
@@ -1503,6 +1530,159 @@ async function limitScenarios(name: string, fresh: Fresh) {
   }
 }
 
+/** The same limits with a store that answers at its own pace, and when an instance dies or the store fails halfway (UIC-96). */
+async function limitsWhenUneven(name: string, fresh: Fresh) {
+  const down = () => Promise.reject(new SurfaceError("api_down", "The API is down"));
+
+  const ways = [
+    ["two instances", (a: UiStore, b: UiStore, seed: number) => [uneven(a, seed), uneven(b, seed + 100)]],
+    ["one instance, store without atomic operations", (a: UiStore, _b: UiStore, seed: number) => [uneven(without(a, "addToSession", "claimEventKey", "finishEventKey", "releaseEventKey"), seed)]],
+  ] as const;
+  for (const [how, boot] of ways) await check(`${name}: whatever order the store answers in, one code wakes the agent once, and the limits hold (${how})`, async () => {
+    const { store, another } = await fresh();
+    const run = async (seed: number) => {
+      const s = bootLimits(boot(store, another(), seed), { maxEventsPerSession: 12 });
+      const { t, id } = await s.link();
+      s.behave.run = down;
+      await burst(2 + (seed % 4), (i) => s.emit(t, "step", i));
+      assert.equal(s.seen.wakes, 1, `seed ${seed}: the agent hears about the outage, once`);
+      await burst(20, (i) => s.emit(t, "sent", i));
+      assert.ok(s.seen.wakes <= 7, `seed ${seed}: ${s.seen.wakes} wakes`);
+      assert.equal((await store.listEvents({ sessionId: id })).length, 12, `seed ${seed}`);
+      assert.deepEqual(await burst(8, (i) => s.upload(t, i)), { ok: 3, too_many_files: 5 }, `seed ${seed}`);
+    };
+    await Promise.all(Array.from({ length: 25 }, (_, i) => run(i + 1)));
+  });
+
+  await check(`${name}: files stored before they had a place still fill their slot`, async () => {
+    const { store, another } = await fresh();
+    // Saving takes a while, so every upload has looked before the first is stored.
+    const saving = (inner: UiStore) =>
+      new Proxy(inner, {
+        get(target, prop) {
+          const v = Reflect.get(target, prop, target);
+          if (prop === "putFile") return async (file: never, bytes: never) => (await sleep(60), target.putFile!(file, bytes));
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    const s = bootLimits([saving(store), saving(another())]);
+    const { t, id } = await s.link();
+    for (const n of [1, 2]) await store.putFile!({ id: `old-${n}-${id}`, sessionId: id, slot: "photos", name: "p.png", type: "image/png", size: 16, at: new Date().toISOString() }, pngBytes());
+    assert.deepEqual(await burst(6, (i) => s.upload(t, i)), { ok: 1, too_many_files: 5 });
+  });
+
+  await check(`${name}: an outage is heard about even when the failure that would have said so isn't stored and another is`, async () => {
+    const { store } = await fresh();
+    let first = true;
+    const stored = gate();
+    const failing = new Proxy(store, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop !== "appendEvent") return typeof v === "function" ? v.bind(target) : v;
+        return async (e: never) => {
+          if (first) {
+            first = false;
+            await stored.opened;
+            throw new Error("connection reset");
+          }
+          await target.appendEvent(e);
+          stored.open();
+        };
+      },
+    });
+    const s = bootLimits([failing]);
+    const { t } = await s.link();
+    s.behave.run = down;
+    assert.deepEqual(await burst(2, (i) => s.emit(t, "step", i), 10), { "connection reset": 1, api_down: 1 });
+    await s.emit(t, "step");
+    await s.emit(t, "step");
+    assert.equal(s.seen.wakes, 1);
+  });
+
+  await check(`${name}: uploads into a slot with room don't wait for each other, and one the store never answers takes one place`, async () => {
+    const { store } = await fresh();
+    let puts = 0;
+    const three = gate();
+    const hanging = new Proxy(store, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop !== "putFile") return typeof v === "function" ? v.bind(target) : v;
+        return async (file: never, bytes: never) => {
+          const n = ++puts;
+          if (n === 3) three.open();
+          await three.opened; // all three are being stored at the same time
+          if (n === 1) await new Promise(() => {});
+          await target.putFile!(file, bytes);
+        };
+      },
+    });
+    const s = bootLimits([hanging]);
+    const { t, id } = await s.link();
+    const uploads = [0, 1, 2].map((i) => s.upload(t, i));
+    assert.deepEqual(await Promise.all(uploads.slice(1)), ["ok", "ok"]);
+    const files = await store.listFiles!(id);
+    assert.equal(files.length, 2);
+    await s.ui.deleteFile(t, files[0]!.id);
+    assert.equal(await s.upload(t), "ok", "the place given back");
+  });
+
+  await check(`${name}: an upload that waited for a place isn't stored on a link that finished or was forgotten meanwhile`, async () => {
+    for (const end of ["completed", "forgotten"]) {
+      const { store } = await fresh();
+      const begun = gate();
+      const fail = gate();
+      let puts = 0;
+      const busy = new Proxy(store, {
+        get(target, prop) {
+          const v = Reflect.get(target, prop, target);
+          if (prop !== "putFile") return typeof v === "function" ? v.bind(target) : v;
+          return async (file: never, bytes: never) => {
+            if (++puts > 3) return target.putFile!(file, bytes);
+            if (puts === 3) begun.open();
+            await fail.opened;
+            throw new Error("connection reset");
+          };
+        },
+      });
+      const s = bootLimits([busy]);
+      const { t, id } = await s.link();
+      const uploads = [0, 1, 2].map(() => s.upload(t));
+      await begun.opened;
+      const waiting = s.upload(t);
+      await sleep(40);
+      if (end === "completed") await s.ui.emit(t, "completed");
+      else await s.ui.forget({ subject: who.subject });
+      fail.open();
+      await Promise.all(uploads);
+      assert.equal(await waiting, end === "completed" ? "completed" : "not_found");
+      assert.equal((await store.listFiles!(id)).length, 0);
+    }
+  });
+
+  await check(`${name}: a store that can't claim a key for a moment doesn't lose an action that ran, nor an outage`, async () => {
+    const { store } = await fresh();
+    const failing = new Proxy(store, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop === "claimEventKey") return async () => Promise.reject(new Error("connection reset"));
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const error = console.error;
+    console.error = () => {};
+    try {
+      const s = bootLimits([failing]);
+      const { t, id } = await s.link();
+      assert.equal(await s.emit(t, "sent"), "ok");
+      s.behave.run = down;
+      assert.equal(await s.emit(t, "step"), "api_down");
+      assert.deepEqual((await store.listEvents({ sessionId: id })).map((e) => [e.type, e.wake]), [["sent", true], ["error", true]]);
+    } finally {
+      console.error = error;
+    }
+  });
+}
+
 /** What a link gets back with time, on a clock the test moves (Postgres claims go by the database's clock). */
 async function limitsOverTime(name: string, fresh: () => UiStore) {
   await check(`${name}: a link that used up its wakes gets them back after a minute`, async () => {
@@ -1524,30 +1704,32 @@ async function limitsOverTime(name: string, fresh: () => UiStore) {
     }
   });
 
-  await check(`${name}: an instance that died storing a file holds up the slot's next upload for half a minute, not for good`, async () => {
+  await check(`${name}: an upload that never ended keeps its place for two minutes, not for good`, async () => {
     mock.timers.enable({ apis: ["Date"], now: Date.now() });
     try {
       const store = fresh();
-      let died!: () => void;
-      const reached = new Promise<void>((done) => (died = done));
+      const reached = gate();
+      let died = false;
       const dying = new Proxy(store, {
         get(target, prop) {
-          if (prop === "putFile") return () => (died(), new Promise(() => {}));
+          if (prop === "putFile" && !died) return () => ((died = true), reached.open(), new Promise(() => {}));
           const v = Reflect.get(target, prop, target);
           return typeof v === "function" ? v.bind(target) : v;
         },
       });
-      const s = bootLimits([store, dying]);
+      const s = bootLimits([dying]);
       const { t, id } = await s.link();
-      void s.upload(t, 1);
-      await reached;
+      void s.upload(t);
+      await reached.opened;
+      assert.deepEqual([await s.upload(t), await s.upload(t)], ["ok", "ok"], "the other places are free");
       const next = s.upload(t);
       await sleep(60);
-      assert.equal((await store.listFiles!(id)).length, 0, "waiting");
       mock.timers.tick(10_000);
       assert.equal(await next, "in_progress", "the screen retries");
-      mock.timers.tick(20_001);
+      mock.timers.tick(110_001);
       assert.equal(await s.upload(t), "ok");
+      assert.equal(await s.upload(t), "too_many_files");
+      assert.equal((await store.listFiles!(id)).length, 3);
     } finally {
       mock.timers.reset();
     }
@@ -1766,10 +1948,13 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
 
 const dir = mkdtempSync(join(tmpdir(), "ui-calling-guarantees-"));
 let n = 0;
-const pgs: PGlite[] = [];
+// One for the whole run, emptied for each check: every PGlite takes about 250 MB, and a hundred of them, all of the
+// CI runner's memory.
+let pg: PGlite | undefined;
 async function pglite() {
-  const pg = new PGlite();
-  pgs.push(pg);
+  pg ??= new PGlite();
+  const { rows } = await pg.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname = 'public'");
+  for (const { tablename } of rows) await pg.query(`DROP TABLE "${tablename}"`);
   return pg;
 }
 const stores: [string, Fresh][] = [
@@ -1802,16 +1987,18 @@ try {
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
     await limitScenarios(name, fresh);
+    await limitsWhenUneven(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());
+  await limitsOverTime("memory without atomic operations", () => without(new MemoryStore(), "addToSession", "claimEventKey", "finishEventKey", "releaseEventKey"));
   await limitsOverTime("sqlite", () => sqliteStore(":memory:"));
 } finally {
   await server?.close();
 }
 await liveRoute();
 await sqliteAcrossProcesses(join(dir, "processes.db"));
-for (const pg of pgs) await pg.close();
+await pg?.close();
 
 // The steps template: a draft saved by an older version of the screen, or naming an option that's gone.
 const { __const__Impl } = await import("../packages/cli/templates/steps/__name__.server");

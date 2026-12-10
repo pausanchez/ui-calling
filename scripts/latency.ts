@@ -23,6 +23,29 @@ export function slow<S extends UiStore>(inner: S, ms = 3): S {
   });
 }
 
+/**
+ * The same store, with a different wait each time: 1 to `ms` before and after each operation, in an order that repeats
+ * for the same `seed`. With `slow`, requests sent at once stay in step, and whoever is first is first every time.
+ */
+export function uneven<S extends UiStore>(inner: S, seed: number, ms = 6): S {
+  let n = seed * 7919 + 1;
+  const next = () => wait(1 + ((n = (n * 48271) % 2147483647) % ms));
+  return new Proxy(inner, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== "function") return v;
+      return async (...args: unknown[]) => {
+        await next();
+        try {
+          return await v.apply(target, args);
+        } finally {
+          await next();
+        }
+      };
+    },
+  });
+}
+
 /** The same store without some of its optional operations: what the runtime does with a custom store that lacks them. */
 export function without<S extends UiStore>(inner: S, ...ops: (keyof UiStore)[]): S {
   return new Proxy(inner, {

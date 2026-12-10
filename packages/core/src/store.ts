@@ -99,7 +99,8 @@ export interface UiStore {
   listSessions?(query: { status?: SessionStatus; conversationId?: string; subject?: string }): Promise<UiSession[]>;
   /**
    * Optional, all four together: needed only by surfaces that declare `files`. Bytes can live elsewhere
-   * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order.
+   * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order, each
+   * as `putFile` got it: the runtime keeps in `place` which of the slot's `maxFiles` places it holds.
    */
   putFile?(file: UiFile, bytes: Uint8Array): Promise<void>;
   getFile?(id: string): Promise<{ file: UiFile; bytes: Uint8Array } | undefined>;

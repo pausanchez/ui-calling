@@ -51,6 +51,8 @@ export type UiFile = {
   type: string;
   size: number;
   at: string;
+  /** Which of its slot's `maxFiles` places it holds. Stores keep it with the rest. */
+  place?: number;
 };
 
 /** What the screen gets back for an upload, and what a handler's `ctx.files()` lists. */
