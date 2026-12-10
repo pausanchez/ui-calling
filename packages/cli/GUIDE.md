@@ -148,30 +148,44 @@ app.route("/api/ui", uiCallingRoutes(ui));    // Hono; works on Node, Bun, Worke
 
 Use the adapter for the SDK you already have. Each one turns your surfaces into that SDK's tools, and when a tool runs you get `link` (`url` and `label`, already in the user's language) to deliver.
 
+In the loops below, `convo` is the conversation you store, already ending in the turn's user message, and `woken` says who started the turn: `true` for a screen event, `false` for the user. If your agent never runs on screen events, leave `woken` and `silent` out.
+
 **Anthropic SDK** (`@ui-calling/anthropic`), with the tool runner:
 
 ```ts
 const links: SurfaceLink[] = [];
+let silent = false;
 const runner = client.beta.messages.toolRunner({
   model: "claude-opus-5-5", max_tokens: 16000, messages: convo.messages,
-  tools: anthropicRunnableTools(ui, { conversationId, subject }, { onLink: (l) => links.push(l) }),
+  tools: anthropicRunnableTools(ui, { conversationId, subject }, {
+    woken, onLink: (l) => links.push(l), onSilent: () => (silent = true),
+  }),
 });
-const final = await runner;
-// Keep the whole turn for the next one: the tool calls and results (what the screen shows) are in
-// runner.params.messages; the final reply isn't, so add it.
-convo.messages = [...runner.params.messages, { role: "assistant", content: final.content }];
-// send final's text, with each link as a button
+for await (const reply of runner) {
+  const results = await runner.generateToolResponse(); // runs the reply's tools now; the runner doesn't run them again
+  // Keep the whole turn for the next one: its tool calls, their results (what the screen shows) and its last reply.
+  // runner.params.messages has them once each round is over.
+  if (silent) {
+    convo.messages = [...runner.params.messages, { role: "assistant", content: reply.content }, results!];
+    break; // the agent chose to say nothing: don't ask it again
+  }
+}
+if (!silent) convo.messages = runner.params.messages;
+// silent: send nothing. Otherwise send the text of the last message, with each link as a button
 ```
 
-**Anthropic SDK, manual loop** (`client.messages.create` in your own loop): `anthropicTools(ui, filter?)` for `tools`, and `anthropicToolResult(ui, block, who, filter?)` for each `tool_use`. It returns `{ result, run }`: send `result` back, deliver `run.link` when `run.ok`. It never throws. If your agent runs on screen events, pass `{ woken }` to `anthropicTools` and `{ ...who, woken }` to `anthropicToolResult` on every turn: see "A woken turn may say nothing" below.
+Without woken turns, `await runner` in place of the `for` loop, then `convo.messages = runner.params.messages`: the final reply is already in there.
+
+**Anthropic SDK, manual loop** (`client.messages.create` in your own loop): `anthropicTools(ui, filter?)` for `tools`, and `anthropicToolResult(ui, block, who, filter?)` for each `tool_use`. It returns `{ result, run }`: send `result` back, deliver `run.link` when `run.ok`. It never throws. `woken` goes to both, on every turn: see "A woken turn may say nothing" below.
 
 ```ts
 const filter = (name: string) => true;   // e.g. only show_link_account until the user is known; same for both calls
 const links: SurfaceLink[] = [];
+let silent = false;
 for (let round = 0; round < 6; round++) {
   const reply = await client.messages.create({
     model: "claude-opus-5-5", max_tokens: 16000, system: SYSTEM_PROMPT,
-    messages: convo.messages, tools: anthropicTools(ui, filter),
+    messages: convo.messages, tools: anthropicTools(ui, filter, { woken }),
   });
   convo.messages.push({ role: "assistant", content: reply.content });
   if (reply.stop_reason !== "tool_use") break;
@@ -179,13 +193,15 @@ for (let round = 0; round < 6; round++) {
   const results: Anthropic.ToolResultBlockParam[] = [];
   for (const block of reply.content) {
     if (block.type !== "tool_use") continue;
-    const { result, run } = await anthropicToolResult(ui, block, { conversationId, subject }, filter);
-    if (run.ok && !run.silent) links.push(run.link);
+    const { result, run } = await anthropicToolResult(ui, block, { conversationId, subject, woken }, filter);
+    if (run.ok && run.silent) silent = true;
+    else if (run.ok) links.push(run.link);
     results.push(result);
   }
   convo.messages.push({ role: "user", content: results });
+  if (silent) break; // the agent chose to say nothing: don't ask it again
 }
-// send the last reply's text, with each link as a button
+// silent: send nothing. Otherwise send the last reply's text, with each link as a button
 ```
 
 With tools of your own in the same list, send only blocks where `ui.isUiTool(block.name)` to `anthropicToolResult`, and run the rest yourself.
@@ -200,7 +216,9 @@ convo.messages = anthropicDropOldImages(convo.messages, { removed: await ui.remo
 
 On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
 
-**With every SDK:** when the history already ends in a user message, add to it instead of pushing another. A turn that ended with `stay_silent` leaves its tool result last, and a failed request leaves your content there; most APIs refuse two user messages in a row (Converse among them, below).
+**With every SDK:**
+- **Save the conversation before you call the model,** with the turn's user message in it, and again after. If the request fails, the next turn still reads what the user wrote and what the screens reported. "Running the agent on events" below does it.
+- **When the history already ends in a user message, add to it** instead of pushing another. A failed request leaves your content last, and a turn that ended with `stay_silent` leaves its tool result last. Some APIs refuse two user messages in a row (Converse, below).
 
 **Vercel AI SDK** (`@ui-calling/ai-sdk`), AI SDK 6 or 7:
 
@@ -228,22 +246,25 @@ The run helpers never throw. They return `{ item, run }` (Responses: `item` is t
 
 ```ts
 const links: SurfaceLink[] = [];
+let silent = false;
 for (let round = 0; round < 6; round++) {
   const response = await openai.responses.create({
     model: "gpt-5.5", instructions: SYSTEM_PROMPT,
-    input: convo.items, tools: openaiResponsesTools(ui, filter),
+    input: convo.items, tools: openaiResponsesTools(ui, filter, { woken }),
   });
   // The model needs its own output back (reasoning, function_call) before the results.
   convo.items.push(...response.output);
   const calls = response.output.filter((i) => i.type === "function_call");
   if (!calls.length) break;
   for (const call of calls) {
-    const { item, run } = await runResponsesFunctionCall(ui, call, { conversationId, subject }, filter);
-    if (run.ok && !run.silent) links.push(run.link);
+    const { item, run } = await runResponsesFunctionCall(ui, call, { conversationId, subject, woken }, filter);
+    if (run.ok && run.silent) silent = true;
+    else if (run.ok) links.push(run.link);
     convo.items.push(item);
   }
+  if (silent) break; // the agent chose to say nothing: don't ask it again
 }
-// send response.output_text from the last round, with each link as a button
+// silent: send nothing. Otherwise send response.output_text from the last round, with each link as a button
 ```
 
 `convo.items` starts as `[{ role: "user", content: text }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
@@ -260,6 +281,7 @@ With Chat Completions it's `openaiChatContent(parts)` and `openaiChatDropOldImag
 
 ```ts
 const links: SurfaceLink[] = [];
+let silent = false;
 for (let round = 0; round < 6; round++) {
   const { output, stopReason } = await bedrock.send(new ConverseCommand({
     modelId, system: [{ text: SYSTEM_PROMPT }], messages: convo.messages,
@@ -271,12 +293,14 @@ for (let round = 0; round < 6; round++) {
   for (const block of output!.message!.content ?? []) {
     if (!block.toolUse) continue;
     const { result, run } = await bedrockToolResult(ui, block.toolUse, { conversationId, subject, woken }, filter);
-    if (run.ok && !run.silent) links.push(run.link);
+    if (run.ok && run.silent) silent = true;
+    else if (run.ok) links.push(run.link);
     results.push(result);
   }
   convo.messages.push({ role: "user", content: results });
+  if (silent) break; // the agent chose to say nothing: don't ask it again
 }
-// send the last message's text, with each link as a button
+// silent: send nothing. Otherwise send the last message's text, with each link as a button
 ```
 
 The result goes back as text, the JSON the other adapters return. A failure says `"status": "error"` inside it, without Converse's own `status` field: only some models (Claude, Nova) accept that field or `json` content, and every model reads text. A woken turn adds the events, with any photos they point at, as user content (never inside a `toolResult`), and trims older photos before the loop. Converse needs roles to alternate: when the history already ends in a user message (the loop stopped on its round limit, or the last request failed), add to that one instead of pushing another:
@@ -288,8 +312,6 @@ if (last?.role === "user") last.content = [...(last.content ?? []), ...content];
 else convo.messages.push({ role: "user", content });
 convo.messages = bedrockDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // Converse takes at most 20 images a request
 ```
-
-`woken` is `true` on those and `false` when the user wrote, so `stay_silent` stays listed on every turn and is refused on the user's.
 
 **Google ADK for TypeScript** (`@ui-calling/adk`), `@google/adk` 2.5 or later: `adkToolset(ui, opts)` goes in one agent's `tools` and serves every user. Each tool runs for the ADK session it's called in: `conversationId` is the `sessionId` and `subject` the `userId`, so a screen event names the session to wake (pass `who: (ctx) => …` to map them differently). `onLink` and `onSilent` get the tool context too, to know whose turn it is:
 
@@ -382,14 +404,14 @@ Tell the agent in its system prompt:
 
 Two kinds of events reach `onEvent`. Quiet ones (`opened`, `left`, small domain events) ride along with the next turn. `wake` events start a turn now, without a message from the user. Run both, and the user's own messages, through `ui.turn(conversationId, fn)`, or a screen event and a new message can run the agent twice at once and it answers twice. It queues turns per conversation, and takes a lease in the store so the same holds across instances.
 
-A whole agent module with the Vercel AI SDK. The other adapters change only the `generateText` call; with the Anthropic SDK, put the tool runner or the manual loop from "Wiring the agent" in its place:
+A whole agent module with the Vercel AI SDK. The other adapters change only the `generateText` call and `addToHistory`'s types; with the Anthropic SDK, put the tool runner or the manual loop from "Wiring the agent" in its place:
 
 ```ts
 // agent.ts: imports `ui`, so ui.ts never imports the agent.
 import { anthropic } from "@ai-sdk/anthropic";
 import { STAY_SILENT, cleanReply, type SurfaceLink } from "@ui-calling/core";
 import { aiSdkContent, aiSdkDropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
-import { generateText, hasToolCall, stepCountIs, type ModelMessage } from "ai";
+import { generateText, hasToolCall, stepCountIs, type ModelMessage, type UserContent } from "ai";
 import { ui } from "./ui";
 
 type Conversation = { id: string; subject: string; messages: ModelMessage[]; lastEventId?: string };
@@ -413,20 +435,19 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
   const convo = db.get(conversationId) ?? { id: conversationId, subject, messages: [] };
   // Everything the screens reported since the last turn, quiet events included. The cursor survives restarts.
   const all = await ui.events(conversationId, convo.lastEventId ? { after: convo.lastEventId } : {});
-  convo.lastEventId = all.at(-1)?.id ?? convo.lastEventId;
+  if (all.length) convo.lastEventId = all.at(-1)!.id;
   const events = all.filter((e) => e.type !== "left" && e.type !== "returned"); // tab switches: noise
   if (!userText && !events.length) return db.save(convo);
 
   // The events as text, then any photo they point at. woken: also tells the model when to reply and when to call
   // stay_silent. On the user's turn the quiet events ride along before their words.
   const parts = events.length ? await ui.agentContent(events, { timeZone: TIME_ZONE, woken: !userText }) : [];
-  convo.messages.push({
-    role: "user",
-    content: userText ? [...aiSdkContent(parts), { type: "text", text: userText }] : aiSdkContent(parts),
-  });
+  addToHistory(convo, userText ? [...aiSdkContent(parts), { type: "text", text: userText }] : aiSdkContent(parts));
   // Every request resends the whole history: keep photos only in the newest turn that brought some, and none the
   // user removed on the screen since.
   convo.messages = aiSdkDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });
+  // Before the model, with the cursor: if it fails, the next turn still reads these words and events, once.
+  db.save(convo);
 
   const links: SurfaceLink[] = [];
   let silent = false;
@@ -441,11 +462,25 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
       onLink: (l) => links.push(l),
       onSilent: () => (silent = true),
     }),
-  });
+  }).catch((err) => void console.error("The agent's turn failed", err));
+  if (!result) {
+    // Don't leave the user on read, and deliver a screen that was already made. A woken turn that opened none says
+    // nothing: they didn't write, and the agent reads those events on the next turn.
+    if (userText || links.length) await send(conversationId, "Sorry, I'm having trouble right now. Try again in a minute.", links);
+    return;
+  }
   convo.messages.push(...result.responseMessages);
   db.save(convo);
   const text = cleanReply(result.text); // drops a drawn button or a made-up URL; the links go as buttons
   if (text && !silent) await send(conversationId, text, links);
+}
+
+/** A turn that failed leaves a user message last: add to it, because some APIs refuse two in a row. */
+function addToHistory(convo: Conversation, content: Exclude<UserContent, string>) {
+  const last = convo.messages.at(-1);
+  if (last?.role !== "user") return void convo.messages.push({ role: "user", content });
+  const before = typeof last.content === "string" ? [{ type: "text" as const, text: last.content }] : last.content;
+  last.content = [...before, ...content];
 }
 ```
 
@@ -974,7 +1009,7 @@ On Vercel, Netlify or Lambda nothing stays up between requests, and two requests
     $$select net.http_get(url := 'https://your.app/api/cron/sweep', headers := jsonb_build_object('Authorization', 'Bearer <CRON_SECRET>'))$$);
   ```
 - **Live screens hold a request open.** A visible live screen waits on `GET /sessions/:token/live` for up to `liveWaitMs` (an option of `uiCallingRoutes`/`uiCallingHandler`, default 25 s, at most 55 s), and asks again. Any instance answers it: an update on the same instance answers at once, one from another instance is found by reading the session from the store once a second. So each screen waiting costs one store read per second (1,000 screens open at once, about 1,000 reads a second, by primary key), plus function time on serverless. Keep `liveWaitMs` under your platform's time limit; `0` makes it poll every 3 s instead. If the host cuts requests sooner anyway, `SurfaceProvider` asks for shorter waits (`?wait=`) and warns once in the console with the value to set, but only when it's clearly a host limit: a 502, 503 or 504 after waiting 5 s or more, or two network cuts at about the same length. A flaky network or a server restart just retries with backoff, and after three waits that held in full the wait doubles back toward the server's, staying under 90% of the length the host cut at.
-- **Say something when a turn fails.** A model or tool error on a serverless turn leaves the user on read. Catch it and send "Sorry, I'm having trouble right now, try again in a minute"; the message stays in the transcript for the next turn.
+- **Say something when a turn fails.** A model error leaves the user on read. Catch it and send "Sorry, I'm having trouble right now, try again in a minute", as `runTurn` does in "Running the agent on events". It saves the message before calling the model, so it's in the transcript for the next turn. A failed woken turn isn't retried: the agent reads those events when the user next writes or a screen wakes it again.
 - **Try it without a phone.** Post a webhook signed with your provider's secret, exactly as it would, and log sends instead of making them (a dry-run flag): the whole loop runs on your machine.
 
 ## Security model
