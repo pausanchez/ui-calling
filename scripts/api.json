@@ -8,6 +8,7 @@
     "UiCallingError",
     "UnknownEventError",
     "acceptsType",
+    "addWithin",
     "cleanReply",
     "createUiCalling",
     "defineSurface",

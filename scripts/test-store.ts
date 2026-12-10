@@ -169,6 +169,26 @@ async function contract(name: string, store: UiStore) {
     assert.equal(released?.revision, 4);
     assert.deepEqual(released?.data, { invoice: "F-2", note: "x" });
   });
+  await check(`${name}: addToSession counts up and down, stops at max, and an update meanwhile keeps the count`, async () => {
+    await store.createSession(session("s-count"), "hash-count");
+    assert.equal(await store.addToSession!("s-count", "verifyFailures", 1, 2), 1, "from nothing");
+    assert.equal(await store.addToSession!("s-count", "verifyFailures", 1, 2), 2, "up to max, included");
+    assert.equal(await store.addToSession!("s-count", "verifyFailures", 1, 2), undefined, "over it");
+    assert.equal((await store.getSession("s-count"))?.verifyFailures, 2, "and unchanged");
+    assert.equal((await store.getSession("s-count"))?.verifySends, undefined, "the other counter is its own");
+    assert.equal(await store.addToSession!("s-count", "verifyFailures", -1), 1);
+    assert.equal(await store.addToSession!("s-count", "verifyFailures", 5), 6, "no max, no limit");
+    assert.equal(await store.addToSession!("nope", "verifyFailures", 1, 2), undefined);
+    const sent = await Promise.all([
+      ...Array.from({ length: 10 }, () => store.addToSession!("s-count", "verifySends", 1, 3)),
+      store.updateSession("s-count", { openedAt: "2026-12-10T10:00:00.000Z" }),
+    ]);
+    assert.deepEqual(sent.filter(Boolean).sort(), [1, 2, 3], "ten at once: three get in, each with its own number");
+    const now = await store.getSession("s-count");
+    assert.equal(now?.verifySends, 3);
+    assert.equal(now?.openedAt, "2026-12-10T10:00:00.000Z");
+    assert.equal(now?.locale, "es", "untouched fields survive");
+  });
   await check(`${name}: listSessions filters by conversation, and by status with it`, async () => {
     const at = (s: UiSession, ms: number) => ({ ...s, createdAt: new Date(Date.parse("2026-12-07T10:00:00.000Z") + ms).toISOString() });
     await store.createSession(at(session("s-old", "c-latest"), 0), "hash-old");
@@ -267,6 +287,22 @@ await check("identity: codes link a subject once, expire, survive a reload, and 
   assert.equal(identity.startVerification("wa:4", "E-200") !== undefined, true);
   assert.deepEqual(identity.verify("wa:4", "z"), { ok: false, reason: "locked" });
   assert.equal(identity.startVerification("wa:5", "E-200"), undefined, "no new codes while locked");
+  // The right code on the last attempt gets in, and gives every attempt back.
+  const last = identity.startVerification("wa:7", "E-400")!;
+  identity.verify("wa:7", "x");
+  assert.deepEqual(identity.verify("wa:7", "x"), { ok: false, reason: "wrong_code", attemptsLeft: 1 });
+  assert.deepEqual(identity.verify("wa:7", last), { ok: true, customerId: "E-400" });
+  identity.startVerification("wa:7", "E-400");
+  assert.deepEqual(identity.verify("wa:7", "x"), { ok: false, reason: "wrong_code", attemptsLeft: 2 });
+  // A lock that ran out starts the count again.
+  const brief = sqliteIdentity(store, { maxAttempts: 2, lockMs: 30 });
+  brief.startVerification("wa:8", "E-500");
+  brief.verify("wa:8", "x");
+  assert.deepEqual(brief.verify("wa:8", "x"), { ok: false, reason: "locked" });
+  await new Promise((r) => setTimeout(r, 40));
+  const again = brief.startVerification("wa:8", "E-500")!;
+  assert.deepEqual(brief.verify("wa:8", "x"), { ok: false, reason: "wrong_code", attemptsLeft: 1 });
+  assert.deepEqual(brief.verify("wa:8", again), { ok: true, customerId: "E-500" });
   // An expired code says so, and a phone-number change keeps the link.
   const short = sqliteIdentity(store, { codeTtlMs: -1 });
   const old = short.startVerification("wa:6", "E-300")!;
@@ -485,7 +521,7 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
     }
   });
 
-  await check("postgres server: mergeLive, updateSession and updateSessionIf from two pools at once lose nothing", async () => {
+  await check("postgres server: mergeLive, addToSession, updateSession and updateSessionIf from two pools at once lose nothing", async () => {
     await a.createSession(session("s-live"), "h-live");
     const n = 30;
     const at = new Date().toISOString();
@@ -496,11 +532,14 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
       ...Array.from({ length: n }, (_, i) => a.mergeLive!("s-live", { [`a${i}`]: i }, at)),
       ...Array.from({ length: n }, (_, i) => b.mergeLive!("s-live", { [`b${i}`]: i }, at)),
       ...Array.from({ length: n }, (_, i) => [a, b][i % 2].updateSession("s-live", { [`u${i}`]: i } as Partial<UiSession>)),
+      ...Array.from({ length: n }, (_, i) => [a, b][i % 2].addToSession!("s-live", "verifyFailures", 1, 5)),
     ]);
     assert.equal(moved.slice(0, 2).filter(Boolean).length, 1, "one status move wins");
     const s = (await b.getSession("s-live")) as UiSession & Record<string, unknown>;
     assert.equal(s.status, "opened");
     assert.equal(s.live?.revision, 2 * n, "every merge counted");
+    assert.equal(s.verifyFailures, 5, "counted up to max, not past it");
+    assert.deepEqual(moved.slice(-n).filter(Boolean).sort(), [1, 2, 3, 4, 5]);
     for (let i = 0; i < n; i++) {
       assert.equal(s.live?.data[`a${i}`], i);
       assert.equal(s.live?.data[`b${i}`], i);

@@ -18,9 +18,9 @@ export type UiSession = {
   deviceHash?: string;
   /** For `verify` surfaces: when the user proved who they are on this link. */
   verifiedAt?: string;
-  /** For `verify` surfaces: wrong PINs or codes typed on this link. */
+  /** For `verify` surfaces: attempts used on this link, wrong ones and those being checked right now. */
   verifyFailures?: number;
-  /** For `verify` surfaces: codes sent for this link. */
+  /** For `verify` surfaces: codes sent for this link, or being sent. */
   verifySends?: number;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;

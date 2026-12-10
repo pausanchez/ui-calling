@@ -13,9 +13,10 @@ import { z } from "zod";
 import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
-import { sqliteStore } from "@ui-calling/sqlite";
+import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
+import { burst, slow, without } from "./latency";
 import { pgServer, testDatabaseUrl } from "./pg-server";
 
 // The other process of "sqlite: two processes on one file": update one screen's agent fields n times, then exit.
@@ -24,6 +25,19 @@ if (process.argv[2] === "--live-writer") {
   const store = sqliteStore(path);
   for (let i = 0; i < Number(count); i++) await store.mergeLive!(sessionId!, { request: `r${i}` }, new Date().toISOString());
   process.exit(0);
+}
+
+// One of the processes of "sqlite: two processes guessing one PIN": guess when told, then report each answer.
+if (process.argv[2] === "--pin-guesser") {
+  const [, , , path, count, maxAttempts] = process.argv;
+  const identity = sqliteIdentity(sqliteStore(path), { maxAttempts: Number(maxAttempts) });
+  identity.customerFor("wa:1"); // open the file before the start signal, so both guess at the same time
+  process.once("message", () => {
+    const answers = Array.from({ length: Number(count) }, () => identity.checkPin("wa:1", "0000"));
+    process.send!(answers, () => process.exit(0));
+  });
+  process.send!("ready");
+  await new Promise(() => {});
 }
 
 // The steps template keeps drafts in init's store: point it at memory before it's imported.
@@ -236,17 +250,6 @@ function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWait
 }
 const waitersOf = (ui: object) => (ui as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!.liveWaiters;
 
-/** The same store without `mergeLive`: the runtime's read-then-write fallback. */
-function withoutMergeLive(inner: UiStore): UiStore {
-  return new Proxy(inner, {
-    get(target, prop, receiver) {
-      if (prop === "mergeLive") return undefined;
-      const v = Reflect.get(target, prop, receiver);
-      return typeof v === "function" ? v.bind(target) : v;
-    },
-  });
-}
-
 /** A store, and how to reach the same data as another instance would: SQLite opens a second connection to the file. */
 type Fresh = () => Promise<{ store: UiStore; another: () => UiStore }>;
 
@@ -304,7 +307,7 @@ async function liveScenarios(name: string, fresh: Fresh) {
   });
 
   // Without mergeLive, the runtime serializes a session's updates itself: within one instance only (see UiStore).
-  for (const [how, wrap, instances] of [["two instances", (st: UiStore) => st, 2], ["one instance, store without mergeLive", withoutMergeLive, 1]] as const) {
+  for (const [how, wrap, instances] of [["two instances", (st: UiStore) => st, 2], ["one instance, store without mergeLive", (st: UiStore) => without(st, "mergeLive"), 1]] as const) {
     await check(`${name}: concurrent updates (${how}) all land, each field with its latest value`, async () => {
       const { store, another } = await fresh();
       const a = bootLive(wrap(store));
@@ -445,6 +448,146 @@ async function liveScenarios(name: string, fresh: Fresh) {
 }
 
 // Store-independent: what the /live route refuses, and a screen that goes away mid-wait.
+/** A payslip behind a code: counts what reaches the verifier (checks, codes sent) and the agent (wakes). */
+const payslip = defineSurface({
+  name: "payslip",
+  description: "A payslip.",
+  input: z.object({}),
+  data: z.object({ net: z.number() }),
+  events: {},
+  verify: true,
+});
+
+const RIGHT = "424242";
+/** How the verifier answers one typed code: after how long, and whether it's down. */
+type Check = (typed: string) => { ms?: number; down?: boolean };
+
+/** `instances` runtimes on one database, each `store()` a few ms away, sharing one verifier. */
+function bootVerify(stores: UiStore[], how: Check = () => ({})) {
+  const seen = { checks: 0, sends: 0, wakes: [] as string[] };
+  const behave = { how, sendDown: false };
+  const instances = stores.map((store) => {
+    const ui = createUiCalling({
+      baseUrl: "https://ui.example.com",
+      store,
+      surfaces: [implement(payslip, { resolve: async () => ({ net: 1820 }), summarize: (d) => `Net pay ${d.net}.` })],
+      onEvent: (e) => void (e.wake && seen.wakes.push((e.payload as { code: string }).code)),
+      verifier: {
+        kind: "code",
+        send: async () => {
+          seen.sends++;
+          await sleep(5);
+          if (behave.sendDown) throw new Error("SMS gateway timed out");
+        },
+        check: async (_who, typed) => {
+          seen.checks++;
+          const { ms = 5, down } = behave.how(typed);
+          await sleep(ms);
+          if (down) throw new Error("directory timed out");
+          return typed === RIGHT;
+        },
+      },
+    });
+    return { ui, handler: uiCallingHandler(ui) };
+  });
+  /** A screen's request to instance `i` (they take turns): its outcome, `ok` or the error's reason or code. */
+  const post = async (i: number, t: string, path: string, body?: unknown) => {
+    const res = await instances[i % instances.length]!.handler(
+      new Request(`https://ui.example.com/api/ui/sessions/${t}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }),
+    );
+    const json = (await res.json()) as { error?: string; reason?: string };
+    return res.ok ? "ok" : (json.reason ?? json.error ?? String(res.status));
+  };
+  const { ui } = instances[0]!;
+  return {
+    ui,
+    seen,
+    behave,
+    type: (t: string, code: string, i = 0) => post(i, t, "verify", { code }),
+    send: (t: string, i = 0) => post(i, t, "verify/send"),
+    link: async () => {
+      const run = await ui.runTool("show_payslip", { locale: "en" }, who);
+      assert.ok(run.ok && !run.silent);
+      return run.link.url.split("/s/")[1]!;
+    },
+  };
+}
+
+/** Whoever holds a link can send requests at once: the limits on guesses and on codes hold anyway (UIC-95). */
+async function verifyScenarios(name: string, fresh: Fresh) {
+  const setups = [
+    ["two instances", async () => { const { store, another } = await fresh(); return [slow(store), slow(another())]; }],
+    // A custom store without the atomic count: the runtime counts one request at a time, within one instance.
+    ["one instance, store without addToSession", async () => [slow(without((await fresh()).store, "addToSession"))]],
+  ] as const;
+  const warn = console.warn;
+  console.warn = () => {}; // 50 wrong codes are 50 lines
+  const error = console.error;
+  console.error = () => {}; // and a verifier that's down, its stack
+  try {
+    for (const [how, stores] of setups) {
+      await check(`${name}: 50 codes typed at once get 5 checks, then the link locks and wakes the agent once (${how})`, async () => {
+        const s = bootVerify(await stores());
+        const t = await s.link();
+        const ended = await burst(50, (i) => s.type(t, String(100000 + i), i));
+        assert.equal(s.seen.checks, 5, "guesses that reached the verifier");
+        assert.deepEqual(ended, { wrong_code: 4, verification_locked: 46 });
+        assert.deepEqual(s.seen.wakes, ["verification_locked"]);
+        assert.equal(await s.type(t, RIGHT), "verification_locked", "even the right one, once locked");
+        assert.equal(s.seen.checks, 5);
+        assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 0);
+      });
+
+      await check(`${name}: 50 requests for a code at once send 3 (${how})`, async () => {
+        const s = bootVerify(await stores());
+        const t = await s.link();
+        const ended = await burst(50, (i) => s.send(t, i));
+        assert.equal(s.seen.sends, 3);
+        assert.deepEqual(ended, { ok: 3, too_many_codes: 47 });
+        assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 5, "codes sent aren't wrong guesses");
+      });
+
+      await check(`${name}: the right code among wrong ones at once opens the screen, and the agent isn't told it locked (${how})`, async () => {
+        // The right one answers first, the wrong ones after.
+        const s = bootVerify(await stores(), (typed) => ({ ms: typed === RIGHT ? 1 : 80 }));
+        const t = await s.link();
+        const ended = await burst(5, (i) => s.type(t, i === 2 ? RIGHT : "000000", i));
+        assert.deepEqual(ended, { ok: 1, wrong_code: 4 });
+        assert.deepEqual(s.seen.wakes, []);
+        assert.deepEqual((await s.ui.open(t)).data, { net: 1820 });
+      });
+
+      await check(`${name}: an attempt given back while the others are checked leaves the link open (${how})`, async () => {
+        const s = bootVerify(await stores(), (typed) => (typed === "down" ? { ms: 1, down: true } : { ms: 80 }));
+        const t = await s.link();
+        assert.deepEqual(await burst(5, (i) => s.type(t, i === 0 ? "down" : "000000", i)), { internal: 1, wrong_code: 4 });
+        assert.deepEqual(s.seen.wakes, [], "four wrong ones don't lock it");
+        assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 1);
+        assert.equal(await s.type(t, RIGHT), "ok");
+      });
+
+      await check(`${name}: a verifier that's down uses up no attempts; a code that couldn't be sent counts (${how})`, async () => {
+        const s = bootVerify(await stores(), () => ({ down: true }));
+        const t = await s.link();
+        assert.equal(await s.type(t, "000000"), "internal");
+        for (let round = 0; round < 3; round++) await burst(5, (i) => s.type(t, "000000", i));
+        assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 5);
+        assert.deepEqual(s.seen.wakes, []);
+        // The SMS may have gone out before the error, so it counts: a failing gateway can't be made to send for ever.
+        s.behave.sendDown = true;
+        for (let i = 0; i < 3; i++) assert.notEqual(await s.send(t, i), "too_many_codes");
+        assert.equal(await s.send(t), "too_many_codes");
+        assert.equal(s.seen.sends, 3);
+        s.behave.how = () => ({});
+        assert.equal(await s.type(t, RIGHT), "ok");
+      });
+    }
+  } finally {
+    console.warn = warn;
+    console.error = error;
+  }
+}
+
 async function liveRoute() {
   await check("live route: bad revisions and waits are 400; a surface that isn't live answers at once; verify and device gates hold", async () => {
     const vault = defineSurface({ ...caseFile, name: "vault", verify: true });
@@ -545,6 +688,26 @@ async function sqliteAcrossProcesses(path: string) {
     assert.equal(Object.keys(session?.live?.data ?? {}).length, 1);
     assert.equal(session?.live?.data.request, `r${n - 1}`);
     assert.equal(session?.verifyFailures, n - 1);
+  });
+
+  await check("sqlite: two processes guessing one PIN share the customer's attempts", async () => {
+    const pins = `${path}.pins`;
+    const max = 40;
+    const store = sqliteStore(pins);
+    const identity = sqliteIdentity(store, { maxAttempts: max });
+    identity.link("wa:1", "E-1");
+    identity.setPin("E-1", "4242");
+    const guessers = Array.from({ length: 2 }, () => fork(fileURLToPath(import.meta.url), ["--pin-guesser", pins, String(max), String(max)], { execArgv: process.execArgv }));
+    const said = (c: (typeof guessers)[number]) => new Promise<unknown>((r, fail) => (c.once("message", r), c.once("exit", (code) => code && fail(new Error(`exit ${code}`)))));
+    await Promise.all(guessers.map(said));
+    const answers = Promise.all(guessers.map(said));
+    for (const g of guessers) g.send("go");
+    const all = ((await answers) as VerifyResult[][]).flat();
+    // 80 guesses: 39 are wrong codes, the 40th locks the customer and the rest aren't checked.
+    assert.equal(all.filter((a) => !a.ok && a.reason === "wrong_code").length, max - 1);
+    assert.equal(all.filter((a) => !a.ok && a.reason === "locked").length, max + 1);
+    assert.deepEqual(identity.checkPin("wa:1", "4242"), { ok: false, reason: "locked" });
+    store.close();
   });
 }
 
@@ -1106,6 +1269,7 @@ try {
     await scenarios(name, async () => (await fresh()).store);
     await uploadScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
+    await verifyScenarios(name, fresh);
   }
 } finally {
   await server?.close();

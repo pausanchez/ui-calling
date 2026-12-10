@@ -6,6 +6,7 @@ import {
   type ForgetFilter,
   type ForgetResult,
   type LiveState,
+  type SessionCounter,
   type SessionStatus,
   type UiEvent,
   type UiFile,
@@ -99,6 +100,16 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
         [id, JSON.stringify(patch), at, release],
       );
       return r.rows[0]?.live as LiveState | undefined;
+    },
+    async addToSession(id: string, counter: SessionCounter, by: number, max?: number) {
+      // One statement: a second one at once waits for the row, then checks `max` against what the first wrote.
+      const r = await q(
+        `UPDATE ui_sessions SET data = jsonb_set(data, ARRAY[$2::text], to_jsonb(coalesce((data ->> $2)::int, 0) + $3::int))
+         WHERE id = $1 AND ($4::int IS NULL OR coalesce((data ->> $2)::int, 0) + $3::int <= $4::int)
+         RETURNING (data ->> $2)::int AS n`,
+        [id, counter, by, max ?? null],
+      );
+      return r.rows.length ? Number(r.rows[0].n) : undefined;
     },
     async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
       const r = await q(
