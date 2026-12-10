@@ -364,7 +364,9 @@ export const onUserMessage = (sessionId: string, userId: string, text: string) =
 ui.onEvent((e) => {
   if (!e.wake) return;
   ui.turn(e.conversationId, async () => {
-    const parts = await ui.agentContent(await eventsSinceLastTurn(e.conversationId), { woken: true });
+    const events = await eventsSinceLastTurn(e.conversationId);
+    if (!events.length) return; // an earlier turn read them
+    const parts = await ui.agentContent(events, { woken: true });
     await runTurn(e.conversationId, e.subject, adkContent(parts), true);
   }).catch(console.error);
 });
@@ -416,20 +418,20 @@ Tell the agent in its system prompt:
 
 Two kinds of events reach `onEvent`. Quiet ones (`opened`, `left`, small domain events) ride along with the next turn. `wake` events start a turn now, without a message from the user. Run both, and the user's own messages, through `ui.turn(conversationId, fn)`, or a screen event and a new message can run the agent twice at once and it answers twice. It queues turns per conversation, and takes a lease in the store so the same holds across instances.
 
-A whole agent module with the Vercel AI SDK 7. With another SDK, keep what's around the model call and put its loop from "Wiring the agent" inside the `try`, running on `messages`, with that adapter's content and drop helpers:
+A whole agent module with the Vercel AI SDK 7. Only `ask` and the four names at the top depend on the SDK; the Anthropic version is below.
 
 ```ts
 // agent.ts: imports `ui`, so ui.ts never imports the agent.
+import { UnknownEventError, cleanReply, type SurfaceLink } from "@ui-calling/core";
 import { anthropic } from "@ai-sdk/anthropic";
-import { cleanReply, type SurfaceLink } from "@ui-calling/core";
-import { aiSdkContent, aiSdkDropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
-import { generateText, stepCountIs, type ModelMessage } from "ai";
+import { aiSdkContent as content, aiSdkDropOldImages as dropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
+import { generateText, stepCountIs, type ModelMessage as Message } from "ai";
 import { ui } from "./ui";
 
 type Conversation = {
   id: string;
   subject: string;
-  messages: ModelMessage[]; // finished turns only, so it's always valid to send
+  messages: Message[];
   unanswered: string[]; // what the user wrote that no turn has answered yet
   lastEventId?: string; // the last event a finished turn read
 };
@@ -450,14 +452,14 @@ export const onUserMessage = (conversationId: string, subject: string, text: str
   ui.turn(conversationId, () => runTurn(conversationId, subject, text));
 
 async function runTurn(conversationId: string, subject: string, userText?: string) {
-  const convo = db.get(conversationId) ?? { id: conversationId, subject, messages: [], unanswered: [] };
+  const convo: Conversation = { id: conversationId, subject, messages: [], unanswered: [], ...db.get(conversationId) };
   // Save their words before anything can fail: if this turn dies, the next one answers them.
   if (userText) {
     convo.unanswered.push(userText);
     db.save(convo);
   }
   // Everything the screens reported since the last finished turn, quiet events included. The cursor survives restarts.
-  const all = await ui.events(conversationId, convo.lastEventId ? { after: convo.lastEventId } : {});
+  const all = await eventsSince(conversationId, convo.lastEventId);
   const events = all.filter((e) => e.type !== "left" && e.type !== "returned"); // tab switches: noise
   const woken = !convo.unanswered.length; // a screen started this turn, and nobody is waiting for an answer
   if (woken && !events.length) return;
@@ -466,57 +468,115 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
   // stay_silent. On the user's turn the quiet events ride along before their words.
   const parts = events.length ? await ui.agentContent(events, { timeZone: TIME_ZONE, woken }) : [];
   const words = convo.unanswered.map((text) => ({ type: "text" as const, text }));
-  const history: ModelMessage[] = [...convo.messages, { role: "user", content: [...aiSdkContent(parts), ...words] }];
+  const history: Message[] = [...convo.messages, { role: "user", content: [...content(parts), ...words] }];
   // Every request resends the whole history: keep photos only in the newest turn that brought some, and none the
   // user removed on the screen since.
-  const messages = aiSdkDropOldImages(history, { removed: await ui.removedImages(history) });
+  const messages = dropOldImages(history, { removed: await ui.removedImages(history) });
 
-  const links: SurfaceLink[] = [];
-  const steps: ModelMessage[] = []; // what the model did, kept even if a later step fails
-  let silent = false;
-  let text = "";
-  try {
-    const result = await generateText({
-      model: anthropic("claude-sonnet-5-5"),
-      instructions: SYSTEM_PROMPT,
-      messages,
-      // stay_silent ends the turn at once: no extra model call to hear it say nothing. Not if a screen was opened
-      // too: its link needs a message.
-      stopWhen: [stepCountIs(5), () => silent && !links.length],
-      onStepFinish: (step) => void steps.push(...step.response.messages),
-      tools: aiSdkTools(ui, { conversationId, subject }, {
-        woken, // only a turn a screen started may stay silent
-        onLink: (l) => links.push(l),
-        onSilent: () => (silent = true),
-      }),
-    });
-    // Text beside a tool call ("Let me check…") isn't the answer. cleanReply drops a drawn button or a made-up URL.
-    if (!result.steps.at(-1)?.toolCalls.length) text = cleanReply(result.text);
-  } catch (err) {
-    console.error("The agent's turn failed", err);
-  }
-  // No answer: the model failed, was cut short, hit the step limit or wrote nothing. Finished tool calls stay in the
-  // history, up to the last result; a call without its result would make every later request fail.
-  if (!text) steps.splice(steps.findLastIndex((m) => m.role === "tool") + 1);
-  // A screen that was opened always goes out, and the user always gets an answer. Write these in their language.
-  const reply = text || (links.length ? "You can continue here:" : woken ? "" : "Sorry, I'm having trouble right now. Try again in a minute.");
-  if (!steps.length && !reply) return; // a woken turn that got nowhere: its events stay unread, for the next turn
+  const turn: Turn = { woken, added: [], text: "", links: [], silent: false };
+  await ask(messages, { conversationId, subject }, turn).catch((err) => console.error("The agent's turn failed", err));
 
-  convo.messages = [...messages, ...steps];
-  if (!text && reply) convo.messages.push({ role: "assistant", content: reply });
+  // No text when the model failed, was cut short, hit the round limit or wrote nothing. The user gets an answer
+  // anyway, and so does a screen that was opened: its link needs a message. Write these in their language.
+  const fallback = turn.links.length ? "You can continue here:" : woken ? "" : "Sorry, I'm having trouble right now. Try again in a minute.";
+  const reply = turn.text || fallback;
+  const finished = Boolean(reply) || turn.silent;
+  if (!finished && !turn.added.length) return; // a woken turn that got nowhere: the next turn reads its events
+
+  convo.messages = [...messages, ...turn.added];
+  if (reply && !turn.text) convo.messages.push({ role: "assistant", content: reply });
   convo.unanswered = [];
-  if (all.length) convo.lastEventId = all.at(-1)!.id;
+  // Unfinished, but a tool ran: the history keeps what it did, and the next turn still reads the events.
+  if (finished && all.length) convo.lastEventId = all.at(-1)!.id;
   db.save(convo);
-  if (reply) await send(conversationId, reply, links);
+  if (reply) await send(conversationId, reply, turn.links);
+}
+
+/** `ui.forget` may have deleted the event the cursor points at: then read what's left. */
+async function eventsSince(conversationId: string, after?: string) {
+  if (!after) return ui.events(conversationId);
+  return ui.events(conversationId, { after }).catch((err) => {
+    if (err instanceof UnknownEventError) return ui.events(conversationId);
+    throw err;
+  });
+}
+
+/** What a turn did so far. `ask` fills it as it goes, so a failure halfway keeps the screens that were opened. */
+type Turn = {
+  woken: boolean; // only a turn a screen started may stay silent
+  added: Message[]; // for the history: each tool call with its result, and the answer
+  text: string; // the answer
+  links: SurfaceLink[];
+  silent: boolean;
+};
+
+async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn) {
+  await generateText({
+    model: anthropic("claude-sonnet-5-5"),
+    instructions: SYSTEM_PROMPT,
+    messages,
+    // stay_silent ends the turn at once: no extra model call to hear it say nothing. Not if a screen was opened too:
+    // its link needs a message.
+    stopWhen: [stepCountIs(6), () => turn.silent && !turn.links.length],
+    tools: aiSdkTools(ui, who, {
+      woken: turn.woken,
+      onLink: (l) => turn.links.push(l),
+      onSilent: () => (turn.silent = true),
+    }),
+    onStepEnd: (step) => {
+      // Text beside a tool call ("Let me check…") isn't the answer. cleanReply drops a drawn button or a made-up URL.
+      if (!step.toolCalls.length) turn.text = cleanReply(step.text);
+      // A reply cut short can hold a tool call that never ran: in the history, it would make every later request fail.
+      if (turn.text || step.response.messages.at(-1)?.role === "tool") turn.added.push(...step.response.messages);
+    },
+  });
 }
 ```
+
+With the Anthropic SDK, the same file with these names and this `ask`:
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import { anthropicContent as content, anthropicDropOldImages as dropOldImages, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
+
+type Message = Anthropic.MessageParam;
+const client = new Anthropic();
+
+async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn) {
+  for (let round = 0; round < 6; round++) {
+    const reply = await client.messages.create({
+      model: "claude-opus-5-5", max_tokens: 16000, system: SYSTEM_PROMPT,
+      messages: [...messages, ...turn.added], tools: anthropicTools(ui, undefined, { woken: turn.woken }),
+    });
+    if (reply.stop_reason !== "tool_use") {
+      // A reply cut short can hold a tool call that never ran: in the history, it would make every later request fail.
+      const said = reply.content.filter((b) => b.type !== "tool_use");
+      turn.text = cleanReply(said.map((b) => (b.type === "text" ? b.text : "")).join(""));
+      if (turn.text) turn.added.push({ role: "assistant", content: said });
+      return;
+    }
+    const results: Anthropic.ToolResultBlockParam[] = [];
+    for (const block of reply.content) {
+      if (block.type !== "tool_use") continue;
+      const { result, run } = await anthropicToolResult(ui, block, { ...who, woken: turn.woken });
+      if (run.ok && run.silent) turn.silent = true;
+      else if (run.ok) turn.links.push(run.link);
+      results.push(result);
+    }
+    turn.added.push({ role: "assistant", content: reply.content }, { role: "user", content: results });
+    if (turn.silent && !turn.links.length) return; // the agent chose to say nothing: don't ask it again
+  }
+}
+```
+
+OpenAI and Bedrock follow the Anthropic version: their loop from "Wiring the agent", filling `turn`, with each round added whole. After a silent turn, the history ends in the tool results. On Bedrock those are a user message and Converse refuses two in a row, so build `history` as its snippet does, adding to the last one.
 
 - **Photos and other files.** `ui.agentContent` is `formatEventsForAgent`'s text, then a label and the image for each photo the events point at (none read when they point at none). Screens without uploads read exactly as before. With another adapter, swap `aiSdkContent` and `aiSdkDropOldImages` for its pair: the table in "File uploads" lists them.
 - **Use the cursor, not an in-memory list.** `ui.events(conversationId, { after: lastEventId })` returns only the events after the one you handled last, oldest first. It works after a restart, on another instance, and when an `onEvent` call was lost. It throws `UnknownEventError` if the ID isn't stored, rather than silently returning everything again. Add `limit` to page through long conversations.
 - **Which events wake the agent:** domain events with `wake: true` (at most `maxWakesPerMinute` per link), `abandoned` (only when `abandonAfterMs` is set; it's off by default), the first error of each kind (`wakeOnError`), and, with `wakeOnOpen: true`, the first `opened` of each link. A refused action (`SurfaceError` with `refused: true`, like a wrong code) doesn't wake it: the screen explains it while the user is still there, and the agent reads it on its next turn.
 - **Knowing the screen is open.** By default `opened` doesn't wake the agent: it reads it on the user's next message, so until then it may still say "open the link" or send a reminder. `createUiCalling({ wakeOnOpen: true })` records the first `opened` of each link with `wake: true`, so `onEvent` runs a woken turn as for a tap. In a chat, when nothing else happened on the screen yet, `formatEventsForAgent(events, { woken: true })` tells the model they just opened it and to call `stay_silent`: a message only to say "I see you opened it" is noise. The turn is for the agent to know: its history now says they have the screen, so it stops asking and its next reply fits what they're looking at. It costs one model call per link (count them with `onSilentWake`); coming back (`returned`) or leaving never wakes it, and it doesn't count toward `maxWakesPerMinute`. On a phone call the same turn says one short line instead (see "Voice"). Recipe: `know-the-screen-is-open`.
 - **Screens that are only read** (a rota, an address) shouldn't nudge: closing them without tapping anything is finishing. Set `abandonAfterMs: false` on their contract; a surface can also set its own wait, e.g. `abandonAfterMs: 30 * 60_000`.
-- **A woken turn may say nothing.** The agent gets events without a new message, and often nothing helps: the screen already shows the outcome, or it would only repeat itself. Pass `woken` on every turn, `true` when a screen started it and `false` when the user wrote, and the model also gets `stay_silent({ reason })`: in the options of `aiSdkTools` and `anthropicRunnableTools`, as the third argument of `anthropicTools`, `openaiResponsesTools`, `openaiChatTools` and `bedrockTools` (`anthropicTools(ui, filter, { woken })`), or as `staySilent: true` on the MCP server. With `adkToolset`, pass `stateDelta: WOKEN_TURN` to `runner.runAsync` on woken turns. A structured call can't be misspelled the way a magic reply can, and it can be counted:
+- **A woken turn may say nothing.** The agent gets events without a new message, and often nothing helps: the screen already shows the outcome, or it would only repeat itself. Pass `woken` on every turn, `true` when a screen started it and `false` when the user wrote, and the model also gets `stay_silent({ reason })`: in the options of `aiSdkTools`, as the third argument of `anthropicTools`, `openaiResponsesTools`, `openaiChatTools` and `bedrockTools` (`anthropicTools(ui, filter, { woken })`), or as `staySilent: true` on the MCP server. With `adkToolset`, pass `stateDelta: WOKEN_TURN` to `runner.runAsync` on woken turns. A structured call can't be misspelled the way a magic reply can, and it can be counted:
   - **Send nothing when it's called.** The adapters call `onSilent(reason)`; the run helpers return `run.silent`. Drop any text the model writes in that turn, and end the loop there rather than asking the model again.
   - **Count it.** `createUiCalling({ onSilentWake })` or `ui.onSilentWake((s) => metrics.increment("silent_wake", { reason: s.reason }))` gets `{ conversationId, subject, reason, at }` for each one. Many silent wakes from one surface mean its events wake the agent for nothing: drop `wake: true` there, or set `abandonAfterMs: false`.
   - **Listed on every turn, works only on woken ones.** `stay_silent` is in the tool list whether `woken` is `true` or `false`, so the list never changes between turns: Claude models with preserved thinking (Fable 5.x, Opus 5.5, Sonnet 5.5, Haiku 5.5) reject or drop earlier reasoning when the tool list changes mid-conversation. On a turn the user wrote it's refused, so they always get an answer: the adapters do this from `woken`; with the run helpers (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `bedrockToolResult`, `ui.runTool`) pass the turn in `who`, `{ ...who, woken }`. `filter` doesn't remove it.
@@ -1036,7 +1096,7 @@ On Vercel, Netlify or Lambda nothing stays up between requests, and two requests
     $$select net.http_get(url := 'https://your.app/api/cron/sweep', headers := jsonb_build_object('Authorization', 'Bearer <CRON_SECRET>'))$$);
   ```
 - **Live screens hold a request open.** A visible live screen waits on `GET /sessions/:token/live` for up to `liveWaitMs` (an option of `uiCallingRoutes`/`uiCallingHandler`, default 25 s, at most 55 s), and asks again. Any instance answers it: an update on the same instance answers at once, one from another instance is found by reading the session from the store once a second. So each screen waiting costs one store read per second (1,000 screens open at once, about 1,000 reads a second, by primary key), plus function time on serverless. Keep `liveWaitMs` under your platform's time limit; `0` makes it poll every 3 s instead. If the host cuts requests sooner anyway, `SurfaceProvider` asks for shorter waits (`?wait=`) and warns once in the console with the value to set, but only when it's clearly a host limit: a 502, 503 or 504 after waiting 5 s or more, or two network cuts at about the same length. A flaky network or a server restart just retries with backoff, and after three waits that held in full the wait doubles back toward the server's, staying under 90% of the length the host cut at.
-- **Say something when a turn fails.** A model error leaves the user on read. Catch it and send "Sorry, I'm having trouble right now, try again in a minute", as `runTurn` does in "Running the agent on events". Their message and your apology stay in the transcript for the next turn. A failed woken turn says nothing and isn't retried: its events stay unread, and the next turn, whoever starts it, reads them.
+- **Say something when a turn fails.** A model error leaves the user on read. Catch it and send "Sorry, I'm having trouble right now, try again in a minute", as `runTurn` does in "Running the agent on events". Their message and your apology stay in the transcript for the next turn. If the store itself is down, `onUserMessage` throws: send the same line from your route. A failed woken turn says nothing and isn't retried: its events stay unread, and the next turn, whoever starts it, reads them.
 - **Try it without a phone.** Post a webhook signed with your provider's secret, exactly as it would, and log sends instead of making them (a dry-run flag): the whole loop runs on your machine.
 
 ## Security model
