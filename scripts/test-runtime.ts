@@ -1,9 +1,17 @@
 // Session lifecycle in the runtime: what a link still allows once the user is done, and how long it lives.
 // Run: npx tsx -C ui-calling-source scripts/test-runtime.ts
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { MemoryStore, cleanReply, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiEvent, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
+import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { whatsappTemplateMessage } from "@ui-calling/core/whatsapp";
 import { linkAccountImpl } from "../packages/cli/registry/blocks/link-account/link-account.server";
 
@@ -632,19 +640,109 @@ await check("files: a draft can use the same user's uploads from an earlier link
 });
 
 await check("dev routes: open a screen for a test user and read what the agent would, only when asked for and on localhost", async () => {
+  process.env.UI_CALLING_DEV_KEY = "test-dev-key-0123456789";
+  const headers = { "X-UI-Calling-Dev-Key": process.env.UI_CALLING_DEV_KEY };
   const dev = uiCallingHandler(withFiles, { dev: true });
-  const res = await dev(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", body: JSON.stringify({ surface: "claim", subject: "tester" }) }));
+  const res = await dev(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "claim", subject: "tester" }) }));
   const link = (await res.json()) as { url: string; conversationId: string };
   assert.match(link.url, /\/s\//);
   assert.equal(link.conversationId, "dev:tester");
   await withFiles.emit(token(link.url), "photos_added", { photos: [] });
-  const read = await (await dev(new Request("http://localhost:3000/api/ui/dev/events/dev%3Atester"))).text();
+  const read = await (await dev(new Request("http://localhost:3000/api/ui/dev/events/dev%3Atester", { headers }))).text();
   assert.match(read, /User attached 0 photos/);
-  const unknown = await dev(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", body: JSON.stringify({ surface: "nope" }) }));
-  // Reached through any other host (a tunnel, a misconfigured deploy), they don't exist.
-  assert.equal((await dev(new Request("https://shop.example.com/api/ui/dev/events/dev%3Atester"))).status, 404);
+  const unknown = await dev(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "nope" }) }));
+  // Reached through any other host (a tunnel, a misconfigured deploy), they don't exist, even with the key.
+  assert.equal((await dev(new Request("https://shop.example.com/api/ui/dev/events/dev%3Atester", { headers }))).status, 404);
   assert.equal(unknown.status, 404);
-  assert.equal((await filesHttp(new Request("https://ui.example.com/api/ui/dev/links", { method: "POST", body: "{}" }))).status, 404, "off by default");
+  assert.equal((await filesHttp(new Request("https://ui.example.com/api/ui/dev/links", { method: "POST", headers, body: "{}" }))).status, 404, "off by default");
+  delete process.env.UI_CALLING_DEV_KEY;
+});
+
+await check("dev routes: Host: localhost isn't enough, only the key on this machine opens them (UIC-87)", async () => {
+  // What a proxy that rewrites Host (Vite's short form), or anyone on the network typing the header, sends.
+  const dev = uiCallingHandler(withFiles, { dev: true });
+  const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  const ask = async (key?: string) => {
+    const headers = key === undefined ? undefined : { "X-UI-Calling-Dev-Key": key };
+    const link = await dev(new Request("http://localhost:8787/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "claim", subject: "victim" }) }));
+    const events = await dev(new Request("http://localhost:8787/api/ui/dev/events/c1", { headers }));
+    assert.equal(link.status, events.status);
+    return { status: link.status, body: (await link.json()) as { error?: string; url?: string } };
+  };
+  try {
+    for (const key of [undefined, "", "undefined", "x".repeat(48)]) {
+      const r = await ask(key);
+      assert.equal(r.status, 403, `no key file, key ${key}`);
+      assert.equal(r.body.error, "dev_key_required");
+      assert.equal(r.body.url, undefined);
+    }
+    const key = "k".repeat(48);
+    mkdirSync(join(home, ".ui-calling"));
+    writeFileSync(join(home, ".ui-calling/dev-key"), "");
+    assert.equal((await ask("")).status, 403, "an empty key file opens nothing");
+    // Created after the server started: the CLI makes it on its first run.
+    writeFileSync(join(home, ".ui-calling/dev-key"), key + "\n");
+    assert.equal((await ask()).status, 403);
+    assert.equal((await ask("k".repeat(47))).status, 403);
+    assert.equal((await ask("k".repeat(47) + "x")).status, 403);
+    assert.equal((await ask(key)).status, 200);
+    process.env.UI_CALLING_DEV_KEY = "short";
+    assert.equal((await ask("short")).status, 403, "a guessable key opens nothing");
+  } finally {
+    delete process.env.UI_CALLING_DEV_KEY;
+    for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(home, { recursive: true });
+  }
+});
+
+await check("dev routes: `ui-calling link` and `events` open them with no setup, and keep the key on this machine", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  const sent: (string | undefined)[] = [];
+  const handler = uiCallingNodeHandler(withFiles, { dev: true });
+  const server = createServer((req, res) => {
+    sent.push(req.headers["x-ui-calling-dev-key"] as string | undefined);
+    void handler(req, res);
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  const cli = (...args: string[]) =>
+    new Promise<{ code: number; out: string }>((ok) =>
+      execFile(process.execPath, [fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url)), ...args], { cwd: home }, (err, stdout, stderr) => ok({ code: err ? 1 : 0, out: stdout + stderr })),
+    );
+  const file = join(home, ".ui-calling/dev-key");
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    const link = await cli("link", "claim", "--url", url);
+    assert.equal(link.code, 0, link.out);
+    assert.match(link.out, /\/s\//);
+    const key = readFileSync(file, "utf8").trim();
+    assert.ok(key.length >= 32);
+    if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600, "only this user reads it");
+    assert.equal((await cli("events", "--url", url)).code, 0);
+    assert.equal(readFileSync(file, "utf8").trim(), key, "the second run uses the same key");
+    assert.deepEqual(sent, [key, key]);
+    // Another host never gets the key: it's refused before asking.
+    const away = await cli("link", "claim", "--url", "http://shop.example.com");
+    assert.equal(away.code, 1);
+    assert.match(away.out, /localhost only/);
+    // The server runs as another user or in a container, so it reads another key: say what to do.
+    process.env.UI_CALLING_DEV_KEY = "the-servers-own-key-000";
+    const other = await new Promise<string>((ok) =>
+      execFile(process.execPath, [fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url)), "events", "--url", url], { cwd: home, env: { ...process.env, UI_CALLING_DEV_KEY: "" } }, (_e, _o, stderr) => ok(stderr)),
+    );
+    assert.match(other, /UI_CALLING_DEV_KEY/);
+    // Both with the same variable: it works, container or not.
+    assert.equal((await cli("events", "--url", url)).code, 0);
+  } finally {
+    server.close();
+    delete process.env.UI_CALLING_DEV_KEY;
+    for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(home, { recursive: true });
+  }
 });
 
 await check("hardening: screen text can't fake lines or close <ui_events>, and one link can't wake the agent at will", async () => {

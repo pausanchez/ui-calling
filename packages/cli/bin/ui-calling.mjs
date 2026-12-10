@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -410,11 +412,11 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
     // --base-url on another port than Vite's: the dev server has to listen there, or links point at nothing.
     const port = new URL(devUrl).port;
     const listen = port && port !== "5173" ? `port: ${port}, strictPort: true, ` : "";
-    writeFileSync(config, c.replace(/defineConfig\(\{\n/, `defineConfig({\n  // ui-calling: the screens call /api/ui, served by ${serverEntry.split(sep).join("/")} (npm run dev:api).\n  server: { ${listen}proxy: { "/api": \`http://localhost:\${process.env.API_PORT ?? ${API_PORT}}\` } },\n`));
+    writeFileSync(config, c.replace(/defineConfig\(\{\n/, `defineConfig({\n  // ui-calling: the screens call /api/ui, served by ${serverEntry.split(sep).join("/")} (npm run dev:api).\n  server: { ${listen}proxy: { "/api": { target: \`http://localhost:\${process.env.API_PORT ?? ${API_PORT}}\`, changeOrigin: false } } },\n`));
     console.log(`  update ${config}`);
     done.push(`/api proxied to the API in ${config}`);
   } else if (!c?.includes("/api")) {
-    todo.push(`In vite.config, proxy "/api" to http://localhost:${API_PORT} (server.proxy; the API's port is API_PORT, default ${API_PORT}), so the screens reach the API.`);
+    todo.push(`In vite.config, proxy "/api" to http://localhost:${API_PORT} with changeOrigin: false (server.proxy; the API's port is API_PORT, default ${API_PORT}), so the screens reach the API.`);
   }
 
   // create-vite's main.tsx renders <App />: show the screen instead on /s/:token.
@@ -710,6 +712,52 @@ function init() {
   console.log(`\n${done.length ? `Done: ${done.join("; ")}.\n\n` : ""}Next:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}\n\nGuide: npx ui-calling guide`);
 }
 
+const LOCAL = ["localhost", "127.0.0.1", "[::1]"];
+
+/**
+ * What opens the dev routes of a server on this machine: a key only this user can read, made on the first run. The
+ * server reads the same file (`dev-key.ts` in @ui-calling/server). UI_CALLING_DEV_KEY replaces it when the server
+ * can't see this home: a container, another user.
+ */
+function devKey() {
+  const fromEnv = process.env.UI_CALLING_DEV_KEY?.trim();
+  if (fromEnv) {
+    if (fromEnv.length >= 16) return fromEnv;
+    console.error("UI_CALLING_DEV_KEY needs 16 characters or more, the same value for your dev server and this command.");
+    process.exit(1);
+  }
+  const file = join(homedir(), ".ui-calling", "dev-key");
+  const saved = () => {
+    try {
+      const key = readFileSync(file, "utf8").trim();
+      return key.length >= 16 ? key : undefined;
+    } catch (err) {
+      if (err.code === "ENOENT") return undefined;
+      throw err;
+    }
+  };
+  try {
+    const key = saved();
+    if (key) return key;
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    if (existsSync(file)) rmSync(file); // empty or cut short
+    // Written aside, then linked into place: of two first runs at once, one wins and both read the same whole key.
+    const draft = `${file}.${process.pid}`;
+    writeFileSync(draft, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+    try {
+      linkSync(draft, file);
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    } finally {
+      rmSync(draft, { force: true });
+    }
+    return saved();
+  } catch (err) {
+    console.error(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Set UI_CALLING_DEV_KEY (16 characters or more) to the same value for your dev server and this command.`);
+    process.exit(1);
+  }
+}
+
 /**
  * `link` and `events`: talk to the dev routes of a running dev server (`uiCallingHandler(ui, { dev: true })`,
  * which `init` sets up for `next dev`), so you can click through a screen without an agent.
@@ -724,11 +772,36 @@ async function devCommand(which) {
   const subject = flag("--subject", "dev-user");
   // Your agent's conversation, so the screen's events reach it (default: a conversation of its own, dev:<subject>).
   const conversationId = flag("--conversation", `dev:${subject}`);
+  if (!LOCAL.includes(given.hostname)) {
+    console.error(`The dev routes answer on localhost only, and ${given.origin} (from ${from}) isn't. Pass --url http://localhost:<port>, where your dev server listens.`);
+    process.exit(1);
+  }
+  const key = devKey();
   const reach = async (path, init) => {
-    const res = await fetch(base + path, init).catch(() => null);
+    // A redirect within the dev server (a trailing slash) is followed by hand: fetch would take the key along to
+    // any other site it points at.
+    let at = base + path;
+    let res = null;
+    for (let hops = 0; hops < 5; hops++) {
+      res = await fetch(at, { ...init, redirect: "manual", headers: { ...init?.headers, "X-UI-Calling-Dev-Key": key } }).catch(() => null);
+      const to = res && res.status >= 300 && res.status < 400 && res.headers.get("location");
+      if (!to || new URL(to, at).origin !== given.origin) break;
+      at = new URL(to, at).href;
+    }
     if (!res) {
       console.error(`Couldn't reach ${base} (from ${from}). Start your dev server, or pass --url http://localhost:<port>; to remember it, set "devUrl" in ${CONFIG_FILE}.`);
       process.exit(1);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      console.error(`${at} redirects to ${res.headers.get("location")}. The screens' API has to answer there itself: leave ${new URL(base).pathname} out of your login or other redirects.`);
+      process.exit(1);
+    }
+    if (res.status === 403) {
+      const { error } = await res.clone().json().catch(() => ({}));
+      if (error === "dev_key_required") {
+        console.error(`Your dev server didn't accept this machine's dev key: it reads another one (it runs in a container or as another user, or it has UI_CALLING_DEV_KEY set). Set UI_CALLING_DEV_KEY (16 characters or more) to the same value for the server and this command, and restart the server.`);
+        process.exit(1);
+      }
     }
     if (res.status === 404 && !path.startsWith("/dev/links")) {
       console.error(`${base}${path} isn't there. The dev routes need uiCallingHandler(ui, { dev: true }) in development (init sets this up for Next.js, Vite and React Router).`);
@@ -798,7 +871,7 @@ async function devCommand(which) {
   // server took another one), print the link on the one that answered: that's the one that opens.
   const linkUrl = new URL(json.url);
   const answered = new URL(base);
-  const local = (u) => ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  const local = (u) => LOCAL.includes(u.hostname);
   const moved = linkUrl.origin !== answered.origin && local(linkUrl) && local(answered);
   console.log(moved ? `${answered.origin}${linkUrl.pathname}` : json.url);
   // What the agent is told the screen will show: your summarize() for the data it opens with.

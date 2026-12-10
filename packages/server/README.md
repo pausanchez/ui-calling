@@ -11,4 +11,4 @@ const handler = uiCallingHandler(ui); // (Request) => Response, e.g. a Next.js r
 app.use("/api/ui", uiCallingNodeHandler(ui)); // Express, Fastify (reply.raw), http.createServer: before any body parser
 ```
 
-`dev: true` adds the routes behind `npx ui-calling link` and `events` (localhost only). Routes and errors: `npx ui-calling guide api`.
+`dev: true` adds the routes behind `npx ui-calling link` and `events` (localhost only, with a key the CLI creates on your machine). Routes and errors: `npx ui-calling guide api`.

@@ -17,6 +17,8 @@ import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset } from "@ui-callin
 import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
+import { createServer } from "node:http";
+import { connect, type AddressInfo } from "node:net";
 import { Readable, Writable } from "node:stream";
 
 const ticket = defineSurface({
@@ -954,6 +956,81 @@ await check("server: uiCallingNodeHandler serves Node (req, res), mounted under 
   assert.equal(posted.status, 200, "a streamed body reaches the handler");
   assert.ok((await ui.events("c1")).some((e) => e.type === "closed"));
   assert.equal((await send("GET", "/api/ui/sessions/nope")).status, 404);
+});
+
+await check("server: uiCallingNodeHandler answers hostile requests and keeps serving (UIC-88)", async () => {
+  const server = createServer(uiCallingNodeHandler(ui, { dev: true }));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  // A raw socket: fetch refuses to send any of these.
+  const raw = (head: string) =>
+    new Promise<string>((ok, no) => {
+      let got = "";
+      const socket = connect(port, "127.0.0.1", () => socket.write(`${head}\r\nConnection: close\r\n\r\n`));
+      socket.setTimeout(5_000, () => socket.destroy(new Error(`no answer to ${JSON.stringify(head)}`)));
+      socket.on("data", (d) => (got += d));
+      socket.on("end", () => ok(got));
+      socket.on("error", no);
+    });
+  const status = async (head: string) => Number((await raw(head)).match(/^HTTP\/1\.1 (\d+)/)?.[1]);
+  try {
+    for (const host of ["[bad", "a b", "x:99999", "localhost/api", "user@localhost", "localhost?x", "localhost#x", "%"]) {
+      assert.equal(await status(`GET /api/ui/sessions/nope HTTP/1.1\r\nHost: ${host}`), 400, `Host: ${host}`);
+    }
+    // fetch's Request refuses to represent these methods.
+    assert.equal(await status("TRACE /api/ui/sessions/nope HTTP/1.1\r\nHost: localhost"), 400);
+    // The request line can't replace the host: these are paths of this server, or not ours.
+    assert.equal(await status("GET //localhost/api/ui/dev/events/c1 HTTP/1.1\r\nHost: shop.example.com"), 404);
+    assert.equal(await status("GET http://localhost/api/ui/dev/events/c1 HTTP/1.1\r\nHost: shop.example.com"), 404);
+    assert.equal(await status("OPTIONS * HTTP/1.1\r\nHost: localhost"), 404);
+    assert.equal(await status("GET /api/ui/sessions/nope HTTP/1.1\r\nHost: [::1]:3000"), 404, "a good one still gets its answer");
+  } finally {
+    server.close();
+  }
+});
+
+await check("server: uiCallingNodeHandler survives a body that fails and clients that leave mid-download or mid-upload", async () => {
+  const broken = { ...ui, maxUploadBytes: 0 } as typeof ui;
+  let pulled = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(c) {
+      pulled++;
+      c.enqueue(new Uint8Array(64 * 1024));
+    },
+    cancel: () => void (cancelled = true),
+  });
+  // file() feeds the response body: an endless one, then one that fails halfway.
+  const failing = new ReadableStream({ start: (c) => c.enqueue(new Uint8Array(10)), pull: (c) => c.error(new Error("disk gone")) });
+  Object.assign(broken, {
+    file: async (_t: string, id: string) => ({ file: { id, type: "image/png", name: "a.png", size: 1 }, bytes: id === "endless" ? body : failing }),
+    device: async () => ({}),
+  });
+  const server = createServer(uiCallingNodeHandler(broken));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}/api/ui/sessions/t/files`;
+  try {
+    const leave = new AbortController();
+    const res = await fetch(`${url}/endless`, { signal: leave.signal });
+    await res.body!.getReader().read();
+    leave.abort();
+    for (const start = Date.now(); !cancelled && Date.now() - start < 5_000; ) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(cancelled, `the body is cancelled when the browser goes (${pulled} chunks read)`);
+    await assert.rejects(async () => (await fetch(`${url}/failing`)).arrayBuffer(), "a body that fails is cut, not ended as if complete");
+    // A phone that loses the network halfway through a photo.
+    await new Promise<void>((ok) => {
+      const socket = connect(port, "127.0.0.1", () => {
+        socket.write("POST /api/ui/sessions/t/files/photos HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 100000\r\n\r\n--x\r\n");
+        setTimeout(() => socket.destroy(), 50);
+      });
+      socket.on("close", () => setTimeout(ok, 50));
+    });
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/ui/nothing`)).status, 404, "still serving");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 console.log(`\n${passed} checks passed`);

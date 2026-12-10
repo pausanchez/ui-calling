@@ -102,7 +102,7 @@ Mount the API yourself, then route `/s/:token` to `<SurfaceScreen token={token} 
   app.use("/api/ui", uiCallingNodeHandler(ui, { dev: process.env.NODE_ENV !== "production" }));
   app.use(express.json()); // your own routes after it
   ```
-- **`uiCallingHandler(ui, { basePath, dev })`** is a plain `(Request) => Response`, for Bun, Deno, Workers, Remix and the like. `basePath` (default `"/api/ui"`) is the path it's mounted at; keep it equal to `SurfaceProvider`'s `endpoint`. Pass `dev: process.env.NODE_ENV !== "production"` to get the routes behind `ui-calling link` and `events` (they answer on localhost only). Serve GET, POST and DELETE.
+- **`uiCallingHandler(ui, { basePath, dev })`** is a plain `(Request) => Response`, for Bun, Deno, Workers, Remix and the like. `basePath` (default `"/api/ui"`) is the path it's mounted at; keep it equal to `SurfaceProvider`'s `endpoint`. Pass `dev: process.env.NODE_ENV !== "production"` to get the routes behind `ui-calling link` and `events` (they answer on localhost only, to this machine's dev key). Serve GET, POST and DELETE.
 - **`uiCallingRoutes(ui, { dev })`** is a Hono app; mount it with `app.route("/api/ui", …)`. It has no `basePath`.
 - **Keep `ui.ts` out of the browser bundle.** It opens the database and reads `process.env`: import it only from server code.
 - **The screens are a React page.** Install `react react-dom @ui-calling/react` and Tailwind v4, and bundle one entry that renders `<SurfaceScreen token={token} returnUrl={…} />` when the path is `/s/<token>`. With a plain Node server, Vite works well:
@@ -985,7 +985,7 @@ On Vercel, Netlify or Lambda nothing stays up between requests, and two requests
 - **One subject per person.** Files and drafts follow the subject: a newer link can show the same user's earlier uploads (never delete them). Never use a shared subject (a household account, "anonymous") for screens with personal data.
 - **Only offered tools run.** Pass the `filter` you gave the tool list to the manual-loop helpers (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`) or to `ui.runTool(name, input, who, filter)`; a tool the model wasn't offered is refused even if it calls it by name.
 - **A link can wake the agent a few times a minute at most** (`maxWakesPerMinute`, default 6); after that its events are recorded quietly.
-- **Dev routes answer on localhost only,** and never when `NODE_ENV` is `"production"`.
+- **Dev routes open any user's screen, so they answer only to this machine:** on localhost, with the dev key `npx ui-calling link` creates in `~/.ui-calling/dev-key` on its first run, and never when `NODE_ENV` is `"production"`. If your server runs in a container or as another user, set the same `UI_CALLING_DEV_KEY` (16 characters or more) for the server and the command.
 - Data is resolved when the page opens, scoped to the session's `subject`. Nothing sensitive lives in the URL.
 - Links expire (`ttlSeconds`, default 1h; a surface can set its own, e.g. 10 minutes for identity checks).
 - API responses are `no-store` and send `Referrer-Policy: no-referrer`. `SurfaceScreen` from `init` adds `<meta name="referrer" content="no-referrer">` to the page, and the Next.js page also sets it in its HTML, so the token doesn't leak to sites the screen links to. With a screen of your own, set it on `/s/*` yourself.
@@ -1199,17 +1199,19 @@ What `@ui-calling/server` serves under your mount point, whichever handler you u
 | `POST /sessions/:token/files/:slot`, multipart with a `file` field | `200 { file: { id, slot, name, type, size } }` |
 | `GET /sessions/:token/files/:id` | The file's bytes, with its type, `nosniff` and a sandboxing CSP |
 | `DELETE /sessions/:token/files/:id` | `200 { ok: true }` |
-| `POST /dev/links` with `{ surface, input?, subject?, conversationId?, locale? }` | Only with `dev: true`, never in production. `200 { url, conversationId, toolResult }`: a link for a test user, as the agent would get it. `422 { error, message }` when `resolve` refuses (e.g. `account_not_linked`); `400 { error: "invalid_payload", message, fields }` when the input doesn't match the contract (`fields`: each one's `name`, `type`, `required`); `500` when the server fails (the cause is in its log) |
-| `GET /dev/events/:conversationId?hide=left,returned&timeZone=…` | Only with `dev: true`. What the agent would read, as text, in the runtime's `timeZone` unless you pass one; `hide` leaves out event types |
+| `POST /dev/links` with `{ surface, input?, subject?, conversationId?, locale? }` | Only with `dev: true`, never in production, with the dev key in the `X-UI-Calling-Dev-Key` header (the CLI sends it). `200 { url, conversationId, toolResult }`: a link for a test user, as the agent would get it. `422 { error, message }` when `resolve` refuses (e.g. `account_not_linked`); `400 { error: "invalid_payload", message, fields }` when the input doesn't match the contract (`fields`: each one's `name`, `type`, `required`); `500` when the server fails (the cause is in its log) |
+| `GET /dev/events/:conversationId?hide=left,returned&timeZone=…` | Only with `dev: true`, with the same header. What the agent would read, as text, in the runtime's `timeZone` unless you pass one; `hide` leaves out event types |
 
 Errors are `{ error, message, retryable, reason }`. Once the link is known (`expired`, `completed`, `upstream_error`), they also carry `surface` and `locale`, so the screen can explain in the user's language:
 
 | Status | `error` | Meaning |
 |---|---|---|
 | 400 | `invalid_payload`, `unknown_event` | The body didn't match the contract |
+| 400 | `bad_request` | `uiCallingNodeHandler` only: the request isn't valid HTTP for a URL (a malformed `Host`) |
 | 400 | `invalid_file` | An upload was refused; `reason` says why (`file_too_large`, `file_type_not_allowed`, `file_type_mismatch`, `too_many_files`…) |
 | 404 | `not_found`, `unknown_surface` | No such link; for `POST /dev/links`, no such surface |
 | 410 | `expired`, `completed` | The link ran out, or the user already finished |
+| 403 | `dev_key_required` | `/dev/*` only: the dev key is missing or isn't this machine's |
 | 403 | `other_device` | A `bindToDevice` link was already opened on another device |
 | 403 | `verification_required`, `verification_locked` | A `verify` link acted on before the PIN, or locked after too many wrong ones. A wrong one is 422 `refused` with `reason: "wrong_code"` |
 | 409 | `in_progress` | A retry with the key of an action that's still running. Retryable: try again with the same key |

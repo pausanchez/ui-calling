@@ -129,11 +129,12 @@ function open(path: string) {
     sessionsOfSubject: db.prepare("SELECT json FROM ui_sessions WHERE json_extract(json, '$.subject') = ?"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
+    // Plain ?, each value twice: before Node 22.20 and 24.7, node:sqlite takes a numbered ?2 for a named parameter.
     countEvents: db.prepare(`
       SELECT count(*) AS n FROM ui_events WHERE session_id = ?
-        AND (?2 IS NULL OR json_extract(json, '$.kind') = ?2)
-        AND (?3 IS NULL OR json_extract(json, '$.wake') = ?3)
-        AND (?4 IS NULL OR json_extract(json, '$.at') >= ?4)`),
+        AND (? IS NULL OR json_extract(json, '$.kind') = ?)
+        AND (? IS NULL OR json_extract(json, '$.wake') = ?)
+        AND (? IS NULL OR json_extract(json, '$.at') >= ?)`),
     insertFile: db.prepare("INSERT INTO ui_files (id, session_id, json, bytes) VALUES (?, ?, ?, ?)"),
     fileById: db.prepare("SELECT json, bytes FROM ui_files WHERE id = ?"),
     filesBySession: db.prepare("SELECT json FROM ui_files WHERE session_id = ? ORDER BY seq"),
@@ -225,7 +226,8 @@ function open(path: string) {
     },
     async countEvents({ sessionId, kind, wake, since }: CountQuery) {
       // JSON booleans come out of json_extract as 1 and 0.
-      const row = q.countEvents.get(sessionId, kind ?? null, wake === undefined ? null : Number(wake), since ?? null) as { n: number };
+      const [k, w, at] = [kind ?? null, wake === undefined ? null : Number(wake), since ?? null];
+      const row = q.countEvents.get(sessionId, k, k, w, w, at, at) as { n: number };
       return Number(row.n);
     },
     async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {
