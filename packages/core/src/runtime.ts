@@ -892,25 +892,26 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
     warnNoCount();
     // Without the atomic count, nothing is written to the session: the events stored, and those on their way here.
-    const here = onTheirWay.get(session.id) ?? { held: 0, ended: 0, asking: 0 };
+    const here = onTheirWay.get(session.id) ?? { held: new Set(), stored: [], asking: 0 };
     onTheirWay.set(session.id, here);
     here.asking++;
+    const take = () => {
+      here.held.add(held);
+      held.by = session;
+      held.here = here;
+      return true;
+    };
     try {
-      for (let looks = 1, until = Date.now() + 250; ; looks++, await new Promise((r) => setTimeout(r, 25))) {
-        const { ended } = here;
-        const stored = await countEvents({ sessionId: session.id });
-        if (stored >= maxEvents) return false;
-        // Those that ended while counting may not be in `stored`, so they're added.
-        if (stored + here.held + (here.ended - ended) < maxEvents) {
-          here.held++;
-          held.by = session;
-          held.here = here;
-          return true;
-        }
-        // Close to the limit, one stored a moment ago may have been counted twice: look again before refusing,
-        // however long the store takes to answer.
-        if (looks >= 5 && Date.now() >= until) return false;
-      }
+      // Those stored while counting may not be in the count, so they're added.
+      let from = here.stored.length;
+      const counted = await countEvents({ sessionId: session.id });
+      if (counted >= maxEvents) return false;
+      if (counted + here.held.size + here.stored.length - from < maxEvents) return take();
+      // Close to the limit, one in the count may also be held, until its request hears it's stored: go by their IDs.
+      from = here.stored.length;
+      const ids = new Set((await store.listEvents({ sessionId: session.id })).map((e) => e.id));
+      const others = [...[...here.held].map((h) => h.id), ...here.stored.slice(from)].filter((id) => !id || !ids.has(id));
+      return ids.size + others.length < maxEvents && take();
     } finally {
       here.asking--;
       forgetOnTheirWay(session.id, here);
@@ -919,16 +920,18 @@ export function createUiCalling(opts: UiCallingOptions) {
   let countsElsewhere = false;
   const onTheirWay = new Map<string, OnTheirWay>();
   function forgetOnTheirWay(sessionId: string, here: OnTheirWay) {
-    if (!here.held && !here.asking) onTheirWay.delete(sessionId);
+    if (here.asking) return;
+    here.stored = [];
+    if (!here.held.size) onTheirWay.delete(sessionId);
   }
 
-  /** The event taken is stored. */
+  /** The event taken is stored, or given back. With an `id`, the store was asked to save it: it may have, even if it answered an error. */
   function recorded(held: HeldEvent) {
-    const { by, here } = held;
-    held.by = held.here = undefined;
+    const { by, here, id } = held;
+    held.by = held.here = held.id = undefined;
     if (!by || !here) return;
-    here.held--;
-    here.ended++;
+    here.held.delete(held);
+    if (id) here.stored.push(id);
     forgetOnTheirWay(by.id, here);
   }
 
@@ -940,9 +943,9 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   /** Record an event that wakes the agent, or a quiet one when the link already woke it `maxWakesPerMinute` times this minute. */
-  async function recordWaking(session: UiSession, e: Parameters<typeof record>[1]) {
+  async function recordWaking(session: UiSession, e: Parameters<typeof record>[1], held: HeldEvent) {
     const recent = () => countEvents({ sessionId: session.id, kind: "domain", wake: true, since: new Date(Date.now() - 60_000).toISOString() });
-    if (!hasClaims) return oneAtATime(`wakes:${session.id}`, async () => record(session, { ...e, wake: (await recent()) < maxWakes }));
+    if (!hasClaims) return oneAtATime(`wakes:${session.id}`, async () => record(session, { ...e, wake: (await recent()) < maxWakes }, held));
     // One key per wake allowed, each free again after a minute: however many ask at once, only `maxWakes` get one.
     const n = await recent();
     let wake = false;
@@ -959,7 +962,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       wake = n < maxWakes;
     }
     try {
-      return await record(session, { ...e, wake });
+      return await record(session, { ...e, wake }, held);
     } catch (err) {
       if (key) await unclaim(session.id, key);
       throw err;
@@ -1030,7 +1033,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     return true;
   }
 
-  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">) {
+  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent) {
     const ev: UiEvent = {
       id: randomId(10),
       sessionId: session.id,
@@ -1041,6 +1044,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       ...(session.traceparent ? { traceparent: session.traceparent } : {}),
       ...e,
     };
+    if (held) held.id = ev.id;
     await store.appendEvent(ev);
     trace(session, { step: "event.recorded", type: ev.type, eventId: ev.id, wake: ev.wake });
     // The event is stored: the agent's handler can't undo it, slow it down or fail the user's action.
@@ -1111,7 +1115,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       return undefined;
     }
     try {
-      const event = await storeError(session, info, source, action, attempted);
+      const event = await storeError(session, info, source, action, attempted, held);
       recorded(held);
       return event;
     } finally {
@@ -1119,7 +1123,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
   }
 
-  async function storeError(session: UiSession, info: ErrorInfo, source: ErrorSource, action?: string, attempted?: string) {
+  async function storeError(session: UiSession, info: ErrorInfo, source: ErrorSource, action?: string, attempted?: string, held?: HeldEvent) {
     console.warn(`[ui-calling] ${session.surface} ${source} error ${info.code}: ${info.message}`);
     // The screen picks its own error codes, so a client could wake the agent at will with new ones:
     // client and render errors wake it once per session. Server errors wake it once per code, whichever way they
@@ -1146,7 +1150,7 @@ export function createUiCalling(opts: UiCallingOptions) {
             `${ERROR_TEXT[source]}.${attempted ? (source === "partial" ? ` While ${attempted}.` : ` Attempted: ${attempted}.`) : ""} ` +
             `${info.code}${info.retryable ? ", retryable" : ""}: ${info.message}`,
         wake,
-      });
+      }, held);
     // A refused action (wrong code, shift full) is explained by the screen, where the user still is: waking the
     // agent would post a stale reply behind their back. It's recorded, so the agent reads it on its next turn.
     if (opts.wakeOnError === false || (source === "action" && info.refused)) return save(false);
@@ -1421,7 +1425,7 @@ export function createUiCalling(opts: UiCallingOptions) {
           state,
           // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
           wake: t === "opened" && !late && opts.wakeOnOpen === true,
-        });
+        }, held);
         recorded(held);
         if (first?.claimed) await store.finishEventKey!(session.id, OPENED_KEY, event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
         if (t === "opened") watchAbandon(session.id, session.surface);
@@ -1525,7 +1529,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       wake: def.wake ?? false,
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
-    });
+    }, held);
     recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     if (keyed) await store.finishEventKey!(session.id, keyed, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
@@ -2111,9 +2115,15 @@ export type UiCalling = ReturnType<typeof createUiCalling>;
 type NotLive = { "This surface isn't live: list the fields the agent may set in its contract's `live`": never };
 
 /** Events of one link being recorded on this instance, for a store without the atomic count. */
-type OnTheirWay = { held: number; ended: number; asking: number };
-/** One of a link's `maxEventsPerSession`, taken and not recorded yet. */
-type HeldEvent = { by?: UiSession; here?: OnTheirWay };
+type OnTheirWay = {
+  held: Set<HeldEvent>;
+  /** IDs of those that ended while someone is counting, stored or maybe stored. */
+  stored: string[];
+  /** Requests counting right now. */
+  asking: number;
+};
+/** One of a link's `maxEventsPerSession`, taken and not recorded yet. `id`: the event's, once it's being stored. */
+type HeldEvent = { by?: UiSession; here?: OnTheirWay; id?: string };
 
 /** The store spreads another one whose `addToSession` looks for sessions where this one doesn't keep them. */
 class CountsElsewhere extends Error {

@@ -849,6 +849,43 @@ async function verifyOddities() {
     await others;
   });
 
+  await check("limits: without addToSession, a store that fails halfway, or saves and then answers an error, never gets a link past its events or costs it one", async () => {
+    const error = console.error;
+    console.error = () => {};
+    try {
+      await Promise.all(Array.from({ length: 150 }, async (_, run) => {
+        const inner = new MemoryStore();
+        const max = 1 + (run % 12);
+        let failing = true;
+        let n = 0;
+        const store = new Proxy(inner, {
+          get(target, prop) {
+            const v = Reflect.get(target, prop, target);
+            if (prop !== "appendEvent") return typeof v === "function" ? v.bind(target) : v;
+            return async (e: never) => {
+              const turn = failing ? (++n + run) % 5 : -1;
+              if (turn === 0) throw new Error("disk full");
+              await target.appendEvent(e);
+              if (turn === 1) throw new Error("connection reset");
+            };
+          },
+        });
+        const s = bootLimits([uneven(without(store, "addToSession"), run + 1, 12)], { maxEventsPerSession: max });
+        const { t, id } = await s.link();
+        s.behave.run = async (ctx) => (await sleep(run % 7), ++n % 4 ? undefined : ctx.unchanged());
+        await burst(30, (i) => s.emit(t, i % 3 ? "step" : "left"), 1 + (run % 4));
+        const recorded = async () => (await inner.listEvents({ sessionId: id })).length;
+        assert.ok((await recorded()) <= max, `run ${run}: ${await recorded()} events, at most ${max}`);
+        failing = false;
+        s.behave.run = async () => undefined;
+        while ((await s.emit(t, "step")) === "ok");
+        assert.equal(await recorded(), max, `run ${run}: every place can still be used`);
+      }));
+    } finally {
+      console.error = error;
+    }
+  });
+
   await check("limits: a maxFiles that isn't a number holds one file", async () => {
     const odd = defineSurface({ name: "odd", description: "Odd.", input: z.object({}), data: z.object({}), events: {}, files: { photos: { accept: ["image/*"], maxBytes: 10_000, maxFiles: NaN } } });
     const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [implement(odd, { resolve: async () => ({}), summarize: () => "" })] });
