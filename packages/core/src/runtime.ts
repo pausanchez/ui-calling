@@ -352,8 +352,9 @@ export type UiCallingOptions = {
   maxVerifyAttempts?: number;
   /**
    * How long the `verifier` may take to check a PIN or code. After it the screen is told to try again and the attempt
-   * isn't counted. Default 30000; 0 for no limit. On a platform that cuts requests sooner, set it below that: a check
-   * cut off by the platform can't give its attempt back.
+   * isn't counted. Default 30000; 0 for no limit, and then an attempt lost because its server died is never recovered.
+   * On a platform that cuts requests sooner, set it below that: a check cut off by the platform can't give its
+   * attempt back.
    */
   verifyTimeoutMs?: number;
 };
