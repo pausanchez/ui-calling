@@ -505,7 +505,7 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       for (const [id, steps, links] of [["empty", [""], 0], ["empty-link", ["open", ""], 1], ["cut", ["cut"], 0], ["rounds", ["open", "open", "open", "open", "open", "open"], 6]] as const) {
         await say(id, "hello", [...steps]);
         assert.equal(sent.length, 1, `${id}: answered`);
-        assert.ok(sent[0]!.text, `${id}: with some text`);
+        assert.ok(sent[0]!.text && sent[0]!.text !== "Let me check", `${id}: with an answer`);
         assert.equal(sent[0]!.links.length, links, id);
         await goesOn(id);
       }
@@ -581,6 +581,8 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       await goesOn("old");
       await tap("old", ["All set"]);
       assert.equal(sent.length, 1);
+      saved.set("old", { ...saved.get("old"), unanswered: null }); // a column added to the table later
+      await goesOn("old");
       await ui.forget({ conversationId: "old" });
       await goesOn("old");
     });
