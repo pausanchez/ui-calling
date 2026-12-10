@@ -13,4 +13,6 @@ const result = await generateText({
 messages.push(...result.responseMessages);
 ```
 
+With AI SDK 6, `instructions` is `system` and `result.responseMessages` is `result.response.messages`.
+
 A whole agent, including turns started by the screens: `npx ui-calling guide running`.

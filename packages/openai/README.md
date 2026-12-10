@@ -12,7 +12,7 @@ for (const call of response.output) {
   if (call.type !== "function_call") continue;
   const { item, run } = await runResponsesFunctionCall(ui, call, who); // never throws
   convo.items.push(item); // the function_call_output
-  if (run.ok) links.push(run.link); // deliver it as a button
+  if (run.ok && !run.silent) links.push(run.link); // deliver it as a button
 }
 // call responses.create again with convo.items until there's no function_call
 ```
