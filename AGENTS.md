@@ -101,7 +101,7 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 
 ## Verifying changes
 
-1. `npm test`. It runs in-process, so it works while someone else has the dev server running. The **CI** check (`.github/workflows/ci.yml`) runs `npm ci`, `npm test` and `npm run build` for every PR and every push to `main`, on the oldest Node that `engines` accepts (22.13.0) and on 24, one result each: a failure only on 22.13.0 usually means the code uses something newer than we say we support. When `engines` changes, change the matrix too; read it with `gh pr checks <pr>` and, when it's red, `gh run view <run-id> --log-failed`. A PR isn't ready for review until it's green. If a test fails in CI and passes on a rerun, don't just rerun it: open a Linear issue (label Bug) naming the test.
+1. `npm test`. It runs in-process, so it works while someone else has the dev server running. The **CI** check (`.github/workflows/ci.yml`) runs `npm ci`, `npm test` and `npm run build` for every PR and every push to `main`, on the oldest Node that `engines` accepts (22.13.0), on 24 and on 26, one result each; read it with `gh pr checks <pr>` and, when it's red, `gh run view <run-id> --log-failed`. A PR isn't ready for review until it's green. A failure only on 22.13.0 usually means the code uses something newer than `engines` says; when `engines` changes, change the matrix too. If a test fails in CI and passes on a rerun, don't just rerun it: open a Linear issue (label Bug) naming the test.
 2. If you need to poke a running demo, drive the loop with the API:
 
    ```bash

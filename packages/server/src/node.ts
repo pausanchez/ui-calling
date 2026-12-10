@@ -30,6 +30,8 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
     }
     try {
       const response = await handler(request);
+      // The browser left meanwhile, as it does when a tab with a live screen closes.
+      if (res.destroyed) return void (await response.body?.cancel());
       res.statusCode = response.status;
       response.headers.forEach((v, k) => {
         if (k !== "set-cookie") res.setHeader(k, v);
@@ -49,20 +51,22 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
 }
 
 /** What a write fails with when the browser closed the connection. */
-const LEFT = new Set(["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "EPIPE"]);
+const LEFT = new Set(["ERR_STREAM_PREMATURE_CLOSE", "ERR_STREAM_UNABLE_TO_PIPE", "ECONNRESET", "EPIPE"]);
 
 /** Throws when the request can't be one: a Host that isn't a host, a method fetch's Request refuses (TRACE). */
 function toRequest(req: IncomingMessage & { originalUrl?: string }, signal: AbortSignal): Request {
-  const host = req.headers.host || "localhost";
-  // Only host[:port]: "user@localhost" or "localhost/x" would make a valid URL with another host or path than it says.
-  if (!/^(\[[\da-f:.]+\]|[\w.-]+)(:\d+)?$/i.test(host)) throw new Error("bad Host");
+  // HTTP/2 sends the host as ":authority", among other ":" headers that aren't real ones.
+  const host = req.headers.host || (req.headers[":authority"] as string | undefined) || "localhost";
+  // Only host[:port]: "user@localhost" or "localhost/x" would make a valid URL with another host or path than it
+  // says. The URL itself refuses the rest.
+  if (!/^(\[[\da-f:.]+\]|[^\s/?#@\\:[\]%]+)(:\d*)?$/i.test(host)) throw new Error("bad Host");
   const target = req.originalUrl ?? req.url ?? "/";
   // Joined, not resolved: "//other/x" is a path here, not another host. "GET http://host/x" (a proxy's form) keeps
   // its path and query, and the host still comes from the header.
   const path = target.startsWith("/") ? target : `/${target.replace(/^[a-z][a-z\d+.-]*:\/\/[^/?#]*\/?/i, "")}`;
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
-    if (v !== undefined) for (const one of Array.isArray(v) ? v : [v]) headers.append(k, one);
+    if (v !== undefined && !k.startsWith(":")) for (const one of Array.isArray(v) ? v : [v]) headers.append(k, one);
   }
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
   return new Request(new URL(`http://${host}${path}`), {

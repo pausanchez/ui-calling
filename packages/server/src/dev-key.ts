@@ -9,8 +9,9 @@ const MIN_LENGTH = 16;
 /** Read on each request: the CLI may create the file after the server started. */
 function devKey(): string | undefined {
   // Not an import: this entry point also runs where Node's built-ins don't exist (Workers), which then has no key file.
-  const builtin = (globalThis.process as NodeJS.Process | undefined)?.getBuiltinModule;
-  let key = process.env.UI_CALLING_DEV_KEY?.trim();
+  const runtime = globalThis.process as NodeJS.Process | undefined;
+  const builtin = runtime?.getBuiltinModule;
+  let key = runtime?.env?.UI_CALLING_DEV_KEY?.trim();
   if (!key && builtin) {
     try {
       key = builtin("node:fs").readFileSync(builtin("node:path").join(builtin("node:os").homedir(), ".ui-calling", "dev-key"), "utf8").trim();

@@ -2,12 +2,12 @@
 // Run: npx tsx -C ui-calling-source scripts/test-runtime.ts
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { MemoryStore, cleanReply, createUiCalling, defineSurface, event, formatEventsForAgent, implement, SurfaceError, type SurfaceReason, type TraceStep, type UiEvent, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
@@ -725,6 +725,38 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     assert.equal((await cli("events", "--url", url)).code, 0);
     assert.equal(readFileSync(file, "utf8").trim(), key, "the second run uses the same key");
     assert.deepEqual(sent, [key, key]);
+    // A redirect inside the dev server is followed with the key; one to another site never takes it along.
+    let elsewhere = 0;
+    const otherSite = createServer((_req, res) => (elsewhere++, void res.end()));
+    await new Promise<void>((ok) => otherSite.listen(0, "127.0.0.1", ok));
+    let to = "";
+    const redirecting = createServer((req, res) => {
+      if (req.url!.includes("again=1")) return void handler(req, res);
+      res.writeHead(307, { location: to || `${req.url}${req.url!.includes("?") ? "&" : "?"}again=1` }).end();
+    });
+    await new Promise<void>((ok) => redirecting.listen(0, "127.0.0.1", ok));
+    const through = `http://127.0.0.1:${(redirecting.address() as AddressInfo).port}`;
+    assert.equal((await cli("link", "claim", "--url", through)).code, 0);
+    for (const bad of [`http://127.0.0.1:${(otherSite.address() as AddressInfo).port}/`, "http://[bad/"]) {
+      to = bad;
+      const refused = await cli("events", "--url", through);
+      assert.equal(refused.code, 1);
+      assert.match(refused.out, /redirects to/);
+    }
+    assert.equal(elsewhere, 0);
+    otherSite.close();
+    redirecting.close();
+    if (process.platform !== "win32") {
+      chmodSync(file, 0o644);
+      assert.equal((await cli("events", "--url", url)).code, 0);
+      assert.equal(statSync(file).mode & 0o777, 0o600, "a key others could read is closed again");
+    }
+    writeFileSync(file, "cut");
+    assert.match((await cli("events", "--url", url)).out, /[Dd]elete/, "a damaged key says what to do");
+    writeFileSync(file, key + "\n");
+    process.env.UI_CALLING_DEV_KEY = "clave-de-desarrollo-€€€€";
+    assert.match((await cli("events", "--url", url)).out, /UI_CALLING_DEV_KEY needs/, "not \"couldn't reach\"");
+    delete process.env.UI_CALLING_DEV_KEY;
     // Another host never gets the key: it's refused before asking.
     const away = await cli("link", "claim", "--url", "http://shop.example.com");
     assert.equal(away.code, 1);
@@ -743,6 +775,59 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     rmSync(home, { recursive: true });
   }
+});
+
+await check("dev routes: many first runs of the CLI at once agree on one key", async () => {
+  // An agent opening several screens in parallel on its first use. Every run has to send the key the file ends up with.
+  const sent: string[] = [];
+  const server = createServer((req, res) => {
+    sent.push(String(req.headers["x-ui-calling-dev-key"]));
+    res.end("ok");
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const cli = fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url));
+  try {
+    for (let round = 0; round < 2; round++) {
+      const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+      sent.length = 0;
+      const env = { ...process.env, HOME: home, USERPROFILE: home };
+      await Promise.all(Array.from({ length: 10 }, () => new Promise((ok) => execFile(process.execPath, [cli, "events", "--url", url], { cwd: home, env }, ok))));
+      const key = readFileSync(join(home, ".ui-calling/dev-key"), "utf8").trim();
+      assert.deepEqual([...new Set(sent)], [key], `round ${round}`);
+      assert.equal(sent.length, 10);
+      assert.deepEqual(readdirSync(join(home, ".ui-calling")), ["dev-key"], "no drafts left behind");
+      rmSync(home, { recursive: true });
+    }
+    // The same race, every time: another run saves its key right after this one saw there was none.
+    const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+    const winner = "w".repeat(64);
+    const hook = join(home, "win.mjs");
+    writeFileSync(hook, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const { mkdirSync } = fs;
+fs.mkdirSync = (dir, o) => { mkdirSync(dir, o); if (dir.endsWith(".ui-calling")) fs.writeFileSync(dir + "/dev-key", "${winner}"); };
+syncBuiltinESMExports();`);
+    sent.length = 0;
+    await new Promise((ok) => execFile(process.execPath, ["--import", pathToFileURL(hook).href, cli, "events", "--url", url], { cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home } }, ok));
+    assert.deepEqual(sent, [winner], "the run that came second uses the first one's key");
+    assert.equal(readFileSync(join(home, ".ui-calling/dev-key"), "utf8"), winner);
+    rmSync(home, { recursive: true });
+  } finally {
+    server.close();
+  }
+});
+
+await check("dev routes: a runtime without Node's process refuses them instead of failing", async () => {
+  const dev = uiCallingHandler(withFiles, { dev: true });
+  const real = globalThis.process;
+  let status: number;
+  try {
+    (globalThis as { process?: unknown }).process = undefined;
+    status = (await dev(new Request("http://localhost/api/ui/dev/events/c1", { headers: { "X-UI-Calling-Dev-Key": "x".repeat(20) } }))).status;
+  } finally {
+    globalThis.process = real;
+  }
+  assert.equal(status, 403);
 });
 
 await check("hardening: screen text can't fake lines or close <ui_events>, and one link can't wake the agent at will", async () => {

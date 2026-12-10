@@ -14,7 +14,7 @@ import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
  */
 const DEVICE_COOKIE = "uic_device";
 
-/** A CLI from before the key prints this message as it comes: it says what to do. */
+/** A CLI from before the key shows this: `link` the message, `events` the whole answer. It says what to do. */
 const DEV_KEY_HELP =
   "The dev routes answer only to this machine's key. Use a current CLI (npx ui-calling@latest link ...), which sends it. If the server runs in a container or as another user, set the same UI_CALLING_DEV_KEY (16 characters or more) for the server and the command.";
 

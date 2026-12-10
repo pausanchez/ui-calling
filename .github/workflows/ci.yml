@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest Node package.json's "engines" accepts, pinned: "22" installs the newest 22, which hid a
-        # sqliteStore failure on 22.13 to 22.19. And the current LTS.
-        node: ["22.13.0", "24"]
+        # sqliteStore failure on 22.13 to 22.19. Then the newer LTS lines.
+        node: ["22.13.0", "24", "26"]
     services:
       postgres:
         image: postgres:17

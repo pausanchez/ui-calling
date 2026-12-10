@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -720,41 +720,51 @@ const LOCAL = ["localhost", "127.0.0.1", "[::1]"];
  * can't see this home: a container, another user.
  */
 function devKey() {
+  // It travels in a header: printable characters, no spaces.
+  const valid = (key) => /^[\x21-\x7e]{16,}$/.test(key);
   const fromEnv = process.env.UI_CALLING_DEV_KEY?.trim();
   if (fromEnv) {
-    if (fromEnv.length >= 16) return fromEnv;
-    console.error("UI_CALLING_DEV_KEY needs 16 characters or more, the same value for your dev server and this command.");
+    if (valid(fromEnv)) return fromEnv;
+    console.error("UI_CALLING_DEV_KEY needs 16 characters or more, without spaces or accents, the same value for your dev server and this command.");
     process.exit(1);
   }
   const file = join(homedir(), ".ui-calling", "dev-key");
+  const stop = (why) => {
+    console.error(`${why} Or set UI_CALLING_DEV_KEY (16 characters or more) to the same value for your dev server and this command.`);
+    process.exit(1);
+  };
+  if (!isAbsolute(file)) stop("There's no home folder to keep this machine's dev key in (HOME is empty). Set it.");
   const saved = () => {
+    let key;
     try {
-      const key = readFileSync(file, "utf8").trim();
-      return key.length >= 16 ? key : undefined;
+      key = readFileSync(file, "utf8").trim();
     } catch (err) {
       if (err.code === "ENOENT") return undefined;
       throw err;
     }
+    // Never replaced here: another run may be using it, or writing it.
+    if (!valid(key)) stop(`The dev key in ${file} is damaged. Delete that file and run this again.`);
+    if (process.platform !== "win32" && statSync(file).mode & 0o077) chmodSync(file, 0o600);
+    return key;
   };
   try {
     const key = saved();
     if (key) return key;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    if (existsSync(file)) rmSync(file); // empty or cut short
-    // Written aside, then linked into place: of two first runs at once, one wins and both read the same whole key.
+    // Written aside, then linked into place, which fails if the file exists: of several first runs at once, one
+    // wins, and all of them read its whole key.
     const draft = `${file}.${process.pid}`;
-    writeFileSync(draft, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
     try {
+      writeFileSync(draft, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
       linkSync(draft, file);
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
     } finally {
       rmSync(draft, { force: true });
     }
-    return saved();
+    return saved() ?? stop(`This machine's dev key disappeared from ${file} while saving it. Run this again.`);
   } catch (err) {
-    console.error(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Set UI_CALLING_DEV_KEY (16 characters or more) to the same value for your dev server and this command.`);
-    process.exit(1);
+    stop(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Make that folder writable.`);
   }
 }
 
@@ -785,7 +795,7 @@ async function devCommand(which) {
     for (let hops = 0; hops < 5; hops++) {
       res = await fetch(at, { ...init, redirect: "manual", headers: { ...init?.headers, "X-UI-Calling-Dev-Key": key } }).catch(() => null);
       const to = res && res.status >= 300 && res.status < 400 && res.headers.get("location");
-      if (!to || new URL(to, at).origin !== given.origin) break;
+      if (!to || !URL.canParse(to, at) || new URL(to, at).origin !== given.origin) break;
       at = new URL(to, at).href;
     }
     if (!res) {
@@ -793,7 +803,7 @@ async function devCommand(which) {
       process.exit(1);
     }
     if (res.status >= 300 && res.status < 400) {
-      console.error(`${at} redirects to ${res.headers.get("location")}. The screens' API has to answer there itself: leave ${new URL(base).pathname} out of your login or other redirects.`);
+      console.error(`${at} redirects to ${res.headers.get("location")}. The screens' API has to answer there itself: leave ${new URL(base).pathname} out of redirects (a login, a canonical address).`);
       process.exit(1);
     }
     if (res.status === 403) {

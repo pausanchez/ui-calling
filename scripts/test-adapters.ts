@@ -18,6 +18,7 @@ import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } 
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { createServer } from "node:http";
+import { connect as connectHttp2, createServer as createHttp2Server } from "node:http2";
 import { connect, type AddressInfo } from "node:net";
 import { Readable, Writable } from "node:stream";
 
@@ -983,7 +984,10 @@ await check("server: uiCallingNodeHandler answers hostile requests and keeps ser
     assert.equal(await status("GET //localhost/api/ui/dev/events/c1 HTTP/1.1\r\nHost: shop.example.com"), 404);
     assert.equal(await status("GET http://localhost/api/ui/dev/events/c1 HTTP/1.1\r\nHost: shop.example.com"), 404);
     assert.equal(await status("OPTIONS * HTTP/1.1\r\nHost: localhost"), 404);
-    assert.equal(await status("GET /api/ui/sessions/nope HTTP/1.1\r\nHost: [::1]:3000"), 404, "a good one still gets its answer");
+    // Unusual but valid, so they get an answer like any other.
+    for (const host of ["[::1]:3000", "localhost:", "my_app.local", "example.com.", "xn--bcher-kva.example:80", "my~host", "a,b"]) {
+      assert.equal(await status(`GET /api/ui/sessions/nope HTTP/1.1\r\nHost: ${host}`), 404, `Host: ${host}`);
+    }
   } finally {
     server.close();
   }
@@ -1029,6 +1033,50 @@ await check("server: uiCallingNodeHandler survives a body that fails and clients
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/ui/nothing`)).status, 404, "still serving");
   } finally {
     server.closeAllConnections();
+    server.close();
+  }
+});
+
+await check("server: uiCallingNodeHandler says nothing in the log when the browser leaves while it's still working", async () => {
+  // A live screen always has a request waiting: every tab that closes lands here.
+  let asked = 0;
+  let left = 0;
+  const slow = { ...ui, device: async () => ({}), open: async () => (asked++, await new Promise((r) => setTimeout(r, 80)), left++, { surface: "ticket" }) } as unknown as typeof ui;
+  const server = createServer(uiCallingNodeHandler(slow));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  const logged: unknown[] = [];
+  const { error } = console;
+  console.error = (...args) => void logged.push(args);
+  try {
+    const socket = connect(port, "127.0.0.1", () => socket.write("GET /api/ui/sessions/t HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    for (const start = Date.now(); !asked && Date.now() - start < 5_000; ) await new Promise((r) => setTimeout(r, 5));
+    socket.destroy();
+    for (const start = Date.now(); !left && Date.now() - start < 5_000; ) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(left, 1);
+    assert.deepEqual(logged, []);
+  } finally {
+    console.error = error;
+    server.close();
+  }
+});
+
+await check("server: uiCallingNodeHandler serves HTTP/2, where the host is :authority", async () => {
+  const server = createHttp2Server(uiCallingNodeHandler(ui) as never);
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const client = connectHttp2(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  try {
+    const status = await new Promise((ok, no) => {
+      const req = client.request({ ":path": "/api/ui/sessions/nope" });
+      req.on("response", (h) => ok(h[":status"]));
+      req.on("error", no);
+      req.resume();
+      req.end();
+    });
+    assert.equal(status, 404);
+  } finally {
+    client.close();
     server.close();
   }
 });
