@@ -540,7 +540,8 @@ async function verifyScenarios(name: string, fresh: Fresh) {
   const warn = console.warn;
   console.warn = () => {}; // 50 wrong codes are 50 lines
   const error = console.error;
-  console.error = () => {}; // and a verifier that's down, its stack
+  const hidden: unknown[] = []; // and a verifier that's down, its stack: shown only if a test fails
+  console.error = (...args: unknown[]) => void hidden.push(...args);
   try {
     for (const [how, stores] of setups) {
       await check(`${name}: 50 codes typed at once get 5 checks, then the link locks and wakes the agent once (${how})`, async () => {
@@ -673,6 +674,9 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         assert.equal(await s.type(t, RIGHT), "ok");
       });
     }
+  } catch (err) {
+    error("errors logged before the failure, the last ones:", ...hidden.slice(-5));
+    throw err;
   } finally {
     console.warn = warn;
     console.error = error;
