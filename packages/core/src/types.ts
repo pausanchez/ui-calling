@@ -26,6 +26,8 @@ export type UiSession = {
   verifyTriedAt?: string;
   /** For `verify` surfaces: codes sent for this link, or being sent. */
   verifySends?: number;
+  /** Events this link recorded or is recording, out of `maxEventsPerSession`. */
+  eventsTaken?: number;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;
   /**

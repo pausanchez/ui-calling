@@ -8,9 +8,10 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
@@ -748,7 +749,8 @@ async function verifyOddities() {
     });
     const s = bootVerify([store]);
     await s.type(await s.link(), "000000");
-    assert.deepEqual(ops, ["verifyTriedAt", "verifyChecks", "verifyFailures"]);
+    // The last one is the event that tells the agent about the wrong answer.
+    assert.deepEqual(ops, ["verifyTriedAt", "verifyChecks", "verifyFailures", "eventsTaken"]);
   });
 
   await check("verify: a link with wrong answers from a version that didn't count attempts taken gets only what's left", async () => {
@@ -795,6 +797,30 @@ async function verifyOddities() {
       console.error = error;
     }
     assert.equal(said.filter((m) => m.includes("replace addToSession too")).length, 2);
+  });
+
+  await check("limits: on a store that spreads another but keeps sessions elsewhere, actions run and the limit on events holds, with a warning", async () => {
+    const own = new MemoryStore();
+    const pick = <K extends keyof UiStore>(k: K) => (own[k as keyof MemoryStore] as (...a: unknown[]) => unknown).bind(own) as unknown as UiStore[K];
+    const spread: UiStore = { ...postgresStore(await pglite()), createSession: pick("createSession"), getSession: pick("getSession"), getSessionByTokenHash: pick("getSessionByTokenHash"), updateSession: pick("updateSession") };
+    const said: string[] = [];
+    const warn = console.warn;
+    console.warn = (m: string) => void said.push(m);
+    try {
+      const s = bootLimits([slow(spread)], { maxEventsPerSession: 10 });
+      const { t } = await s.link();
+      assert.deepEqual(await burst(30, () => s.emit(t, "step"), 2), { ok: 10, too_many_events: 20 });
+    } finally {
+      console.warn = warn;
+    }
+    assert.ok(said.length && said.every((m) => m.includes("replace addToSession too")), said[0]);
+  });
+
+  await check("verify: a link that already used up its events still tells the agent it locked", async () => {
+    const s = bootVerify([new MemoryStore()], { maxEventsPerSession: 2 });
+    const t = await s.link();
+    for (let i = 0; i < 5; i++) await s.type(t, "000000");
+    assert.deepEqual(s.seen.wakes, ["verification_locked"]);
   });
 
   await check("verify: a try that finds none free because the right one just got in opens the screen too", async () => {
@@ -1273,6 +1299,261 @@ function bootUploads(inner: UiStore, more: Partial<UiCallingOptions> = {}) {
   return { ui, upload, open, behave, stored, photo, deletable };
 }
 
+/** A note screen: counts handler runs and wakes, on one runtime per store. */
+const noteScreen = defineSurface({
+  name: "note",
+  description: "Takes a note.",
+  input: z.object({}),
+  data: z.object({}),
+  events: {
+    sent: event(z.object({}), { describe: () => "Sent a note", wake: true }),
+    step: event(z.object({}), { describe: () => "Took a step" }),
+  },
+  files: { photos: { accept: ["image/*"], maxBytes: 10_000, maxFiles: 3 } },
+});
+
+function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
+  const seen = { runs: 0, wakes: 0 };
+  const behave = { loads: true, run: async (_ctx: SurfaceContext): Promise<unknown> => sleep(5) };
+  const uis = stores.map((store) =>
+    createUiCalling({
+      baseUrl: "https://ui.example.com",
+      store,
+      onEvent: (e) => void (e.wake && seen.wakes++),
+      surfaces: [
+        implement(noteScreen, {
+          resolve: async () => {
+            if (!behave.loads) throw new SurfaceError("orders_down", "Orders are down");
+            return {};
+          },
+          summarize: () => "A note.",
+          on: {
+            sent: async () => void (await sleep(5)),
+            step: async (_p, ctx) => {
+              seen.runs++;
+              return (await behave.run(ctx)) as never;
+            },
+          },
+        }),
+      ],
+      ...more,
+    }),
+  );
+  const ended = (p: Promise<unknown>) => p.then(() => "ok", (e: { code?: string; reason?: string; message: string }) => e.reason ?? e.code ?? e.message);
+  const at = (i: number) => uis[i % uis.length]!;
+  return {
+    ui: uis[0]!,
+    seen,
+    behave,
+    emit: (t: string, type: string, i = 0, key?: string, payload: unknown = {}) => ended(at(i).emit(t, type, payload, { key })),
+    open: (t: string, i = 0) => ended(at(i).open(t)),
+    upload: (t: string, i = 0, key?: string) => ended(at(i).upload(t, "photos", { name: "p.png", type: "image/png", bytes: pngBytes(), key })),
+    link: async () => {
+      const run = await uis[0]!.runTool("show_note", { locale: "en" }, who);
+      assert.ok(run.ok && !run.silent);
+      const t = run.link.url.split("/s/")[1]!;
+      for (const ui of uis) await ui.open(t);
+      return { t, id: run.link.sessionId };
+    },
+  };
+}
+
+/** What one link may do, whatever arrives at once: wake the agent, record events, upload files (UIC-96). */
+async function limitScenarios(name: string, fresh: Fresh) {
+  const setups = [
+    ["two instances", async () => { const { store, another } = await fresh(); return [slow(store), slow(another())]; }],
+    // A custom store with none of the atomic operations, within one instance.
+    ["one instance, store without atomic operations", async () => [slow(without(readThenWrite((await fresh()).store), "addToSession", "mergeLive", "claimEventKey", "finishEventKey", "releaseEventKey", "updateSessionIf"))]],
+    // And one that counts but can't claim keys: nothing else spaces its requests out.
+    ["one instance, store without claims", async () => [slow(without((await fresh()).store, "claimEventKey", "finishEventKey", "releaseEventKey"))]],
+  ] as const;
+  for (const [how, stores] of setups) {
+    for (const every of [0, 2]) {
+      const pace = every ? "one after another" : "at once";
+      await check(`${name}: 20 actions ${pace} wake the agent 6 times, and all are recorded (${how})`, async () => {
+        const s = bootLimits(await stores());
+        const { t, id } = await s.link();
+        assert.deepEqual(await burst(20, (i) => s.emit(t, "sent", i), every), { ok: 20 });
+        assert.equal(s.seen.wakes, 6);
+        const events = await s.ui.store.listEvents({ sessionId: id });
+        assert.deepEqual([events.length, events.filter((e) => e.wake).length], [20, 6]);
+      });
+
+      await check(`${name}: 30 actions ${pace} on a link that records 10 run and record 10 (${how})`, async () => {
+        const s = bootLimits(await stores(), { maxEventsPerSession: 10 });
+        const { t, id } = await s.link();
+        assert.deepEqual(await burst(30, (i) => s.emit(t, "step", i), every), { ok: 10, too_many_events: 20 });
+        assert.equal(s.seen.runs, 10, "an action that can't be recorded doesn't run");
+        assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 10);
+      });
+
+      await check(`${name}: 12 uploads ${pace} into a slot for 3 store 3 (${how})`, async () => {
+        const s = bootLimits(await stores());
+        const { t, id } = await s.link();
+        assert.deepEqual(await burst(12, (i) => s.upload(t, i, `photo-${1000 + i}`), every), { ok: 3, too_many_files: 9 });
+        const files = await s.ui.store.listFiles!(id);
+        assert.equal(files.length, 3);
+        // Taking one back makes room for one, and only one.
+        await s.ui.deleteFile(t, files[0]!.id);
+        assert.deepEqual(await burst(6, (i) => s.upload(t, i), every), { ok: 1, too_many_files: 5 });
+      });
+    }
+
+    await check(`${name}: 20 actions failing at once wake the agent once per code, and the screen's own errors once (${how})`, async () => {
+      const s = bootLimits(await stores());
+      const { t, id } = await s.link();
+      s.behave.run = async () => {
+        await sleep(5);
+        throw new SurfaceError("api_down", "The API is down");
+      };
+      assert.deepEqual(await burst(20, (i) => s.emit(t, "step", i)), { api_down: 20 });
+      assert.equal(s.seen.wakes, 1);
+      assert.deepEqual(await burst(20, (i) => s.emit(t, "error", i, undefined, { source: "client", code: `c${i}`, message: "Broken", retryable: false })), { ok: 20 });
+      assert.equal(s.seen.wakes, 2);
+      assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 40);
+    });
+
+    await check(`${name}: a screen that fails to load 20 times at once records no more than the link's events (${how})`, async () => {
+      const s = bootLimits(await stores(), { maxEventsPerSession: 5 });
+      const { t, id } = await s.link();
+      s.behave.loads = false;
+      assert.deepEqual(await burst(20, (i) => s.open(t, i)), { orders_down: 20 });
+      assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 5);
+      assert.equal(s.seen.wakes, 1);
+    });
+
+    await check(`${name}: events stored before they were counted still use up the link's (${how})`, async () => {
+      const s = bootLimits(await stores(), { maxEventsPerSession: 10 });
+      const { t, id } = await s.link();
+      const { conversationId, subject } = who;
+      for (let i = 0; i < 7; i++) {
+        await s.ui.store.appendEvent({ id: `old-${i}-${id}`, sessionId: id, conversationId, subject, surface: "note", type: "step", kind: "domain", payload: {}, description: "Took a step", at: new Date().toISOString(), wake: false });
+      }
+      assert.deepEqual(await burst(20, (i) => s.emit(t, "step", i), 1), { ok: 3, too_many_events: 17 });
+    });
+
+    await check(`${name}: 30 times leaving the screen on a link that records 10 record 10 (${how})`, async () => {
+      const s = bootLimits(await stores(), { maxEventsPerSession: 10 });
+      const { t, id } = await s.link();
+      assert.deepEqual(await burst(30, (i) => s.emit(t, "left", i), 2), { ok: 10, too_many_events: 20 });
+      assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 10);
+    });
+
+    await check(`${name}: wakes from before they were claimed count for their minute (${how})`, async () => {
+      const s = bootLimits(await stores());
+      const { t, id } = await s.link();
+      const { conversationId, subject } = who;
+      for (let i = 0; i < 6; i++) {
+        await s.ui.store.appendEvent({ id: `woke-${i}-${id}`, sessionId: id, conversationId, subject, surface: "note", type: "sent", kind: "domain", payload: {}, description: "Sent a note", at: new Date().toISOString(), wake: true });
+      }
+      assert.deepEqual(await burst(5, (i) => s.emit(t, "sent", i)), { ok: 5 });
+      assert.equal(s.seen.wakes, 0);
+    });
+
+    await check(`${name}: an error the store couldn't save wakes the agent the next time it happens (${how})`, async () => {
+      let down = true;
+      const failing = (await stores()).map((inner) => new Proxy(inner, { get: (target, prop) => (prop === "appendEvent" && down ? async () => Promise.reject(new Error("disk full")) : Reflect.get(target, prop, target)) }) as UiStore);
+      const s = bootLimits(failing);
+      const { t } = await s.link();
+      s.behave.run = async () => Promise.reject(new SurfaceError("api_down", "The API is down"));
+      assert.equal(await s.emit(t, "step"), "disk full");
+      down = false;
+      assert.equal(await s.emit(t, "step", 1), "api_down");
+      assert.equal(s.seen.wakes, 1);
+    });
+
+    await check(`${name}: an action refused while another held the last place runs when that one records nothing (${how})`, async () => {
+      const s = bootLimits(await stores(), { maxEventsPerSession: 1 });
+      const { t } = await s.link();
+      const running = gate();
+      const finish = gate();
+      s.behave.run = async (ctx) => (running.open(), await finish.opened, ctx.unchanged());
+      const first = s.emit(t, "step", 0, "key-first-1");
+      await running.opened;
+      assert.equal(await s.emit(t, "step", 1, "key-second-1"), "too_many_events");
+      finish.open();
+      assert.equal(await first, "ok");
+      s.behave.run = async () => undefined;
+      assert.equal(await s.emit(t, "step", 1, "key-second-1"), "ok");
+    });
+
+    await check(`${name}: an event the store couldn't save gives back its place and its wake (${how})`, async () => {
+      const all = await stores();
+      let down = true;
+      const failing = all.map((inner) => new Proxy(inner, { get: (target, prop) => (prop === "appendEvent" && down ? async () => Promise.reject(new Error("disk full")) : Reflect.get(target, prop, target)) }) as UiStore);
+      const s = bootLimits(failing, { maxEventsPerSession: 2, maxWakesPerMinute: 2 });
+      const { t } = await s.link();
+      for (let i = 0; i < 3; i++) assert.equal(await s.emit(t, "sent", i), "disk full");
+      down = false;
+      assert.deepEqual([await s.emit(t, "sent"), await s.emit(t, "sent"), await s.emit(t, "sent")], ["ok", "ok", "too_many_events"]);
+      assert.equal(s.seen.wakes, 2);
+    });
+
+    await check(`${name}: actions that record nothing use up none of the link's events (${how})`, async () => {
+      const s = bootLimits(await stores(), { maxEventsPerSession: 2 });
+      const { t } = await s.link();
+      s.behave.run = async (ctx) => ctx.unchanged();
+      for (let i = 0; i < 4; i++) assert.equal(await s.emit(t, "step", i), "ok");
+      for (let i = 0; i < 4; i++) assert.equal(await s.emit(t, "nope", i), "unknown_event");
+      s.behave.run = async () => undefined;
+      assert.equal(await s.emit(t, "step"), "ok");
+      assert.equal(await s.emit(t, "step"), "ok");
+      assert.equal(await s.emit(t, "step"), "too_many_events");
+    });
+  }
+}
+
+/** What a link gets back with time, on a clock the test moves (Postgres claims go by the database's clock). */
+async function limitsOverTime(name: string, fresh: () => UiStore) {
+  await check(`${name}: a link that used up its wakes gets them back after a minute`, async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    try {
+      const s = bootLimits([slow(fresh())]);
+      const { t } = await s.link();
+      const send = () => burst(10, (i) => s.emit(t, "sent", i));
+      await send();
+      assert.equal(s.seen.wakes, 6);
+      mock.timers.tick(50_000);
+      await send();
+      assert.equal(s.seen.wakes, 6, "not before");
+      mock.timers.tick(10_001);
+      await send();
+      assert.equal(s.seen.wakes, 12);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  await check(`${name}: an instance that died storing a file holds up the slot's next upload for half a minute, not for good`, async () => {
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    try {
+      const store = fresh();
+      let died!: () => void;
+      const reached = new Promise<void>((done) => (died = done));
+      const dying = new Proxy(store, {
+        get(target, prop) {
+          if (prop === "putFile") return () => (died(), new Promise(() => {}));
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const s = bootLimits([store, dying]);
+      const { t, id } = await s.link();
+      void s.upload(t, 1);
+      await reached;
+      const next = s.upload(t);
+      await sleep(60);
+      assert.equal((await store.listFiles!(id)).length, 0, "waiting");
+      mock.timers.tick(10_000);
+      assert.equal(await next, "in_progress", "the screen retries");
+      mock.timers.tick(20_001);
+      assert.equal(await s.upload(t), "ok");
+    } finally {
+      mock.timers.reset();
+    }
+  });
+}
+
 async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
   await check(`${name}: a retried upload (same key) is stored once and gets the same file, even in a full slot`, async () => {
     const s = bootUploads(await fresh());
@@ -1520,8 +1801,11 @@ try {
     await uploadScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
+    await limitScenarios(name, fresh);
   }
   await verifyOddities();
+  await limitsOverTime("memory", () => new MemoryStore());
+  await limitsOverTime("sqlite", () => sqliteStore(":memory:"));
 } finally {
   await server?.close();
 }
