@@ -520,6 +520,7 @@ const VERIFY_TEXT = {
     wrong: (n: number) => (n === 1 ? "That's not right. You have 1 try left." : `That's not right. You have ${n} tries left.`),
     locked: "Too many wrong tries. Go back to the chat to ask for help.",
     noCode: "We couldn't send a code. Go back to the chat to ask for help.",
+    checking: "We're still checking your last try. Wait a minute and try again.",
     failed: "Something went wrong. Check your connection and try again.",
   },
   es: {
@@ -533,6 +534,7 @@ const VERIFY_TEXT = {
     wrong: (n: number) => (n === 1 ? "No es correcto. Te queda 1 intento." : `No es correcto. Te quedan ${n} intentos.`),
     locked: "Demasiados intentos. Vuelve al chat para pedir ayuda.",
     noCode: "No hemos podido enviarte un código. Vuelve al chat para pedir ayuda.",
+    checking: "Aún estamos comprobando tu último intento. Espera un minuto y vuelve a probar.",
     failed: "Algo ha fallado. Comprueba tu conexión e inténtalo de nuevo.",
   },
 };
@@ -572,7 +574,7 @@ export function VerifyStep({ prompt, locale, submit, sendCode, note }: VerifySte
       if (a.code === "verification_locked") {
         setLocked(true);
         setMessage(t.locked);
-      } else setMessage(a.reason === "wrong_code" ? t.wrong(Math.max(0, prompt.attemptsLeft - 1)) : t.failed);
+      } else setMessage(a.reason === "wrong_code" ? t.wrong(Math.max(0, prompt.attemptsLeft - 1)) : a.code === "in_progress" ? t.checking : t.failed);
       setTyped("");
     } finally {
       setBusy(false);

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { UnknownEventError, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
+import { UnknownEventError, addWithin, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionCounter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
 
 /**
  * Sessions and events in a SQLite file, on Node's built-in `node:sqlite`: nothing to install, nothing
@@ -34,6 +34,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     updateSession: lazy("updateSession"),
     updateSessionIf: lazy("updateSessionIf"),
     mergeLive: lazy("mergeLive"),
+    addToSession: lazy("addToSession"),
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
@@ -219,6 +220,14 @@ function open(path: string) {
         const live = mergeLive(current.live, patch, at, release);
         q.updateSession.run(current.status, JSON.stringify({ ...current, live }), id);
         return live;
+      });
+    },
+    async addToSession(id: string, counter: SessionCounter, by: number, max?: number) {
+      return atomic(() => {
+        const current = one<UiSession>(q.byId.get(id));
+        const next = current && addWithin(current[counter], by, max);
+        if (current && next !== undefined) q.updateSession.run(current.status, JSON.stringify({ ...current, [counter]: next }), id);
+        return next;
       });
     },
     async appendEvent(event: UiEvent) {

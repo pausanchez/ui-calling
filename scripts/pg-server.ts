@@ -19,7 +19,8 @@ export function pgServer(url: string) {
       schemas.push(schema);
       return {
         pool() {
-          const p = new Pool({ connectionString: url, options: `-c search_path=${schema}`, max: 4 });
+          // Idle connections close soon (pg waits 10 s): a server takes 100, and quick tests with their own pools pass that.
+          const p = new Pool({ connectionString: url, options: `-c search_path=${schema}`, max: 4, idleTimeoutMillis: 200 });
           pools.push(p);
           return p;
         },

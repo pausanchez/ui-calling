@@ -57,7 +57,7 @@ export const twilioVerifier: Verifier = {
 };
 ```
 
-On a trial account, Twilio Verify only texts numbers verified in its console. `check` gets `who.subject`: look up the person the chat is linked to and compare against theirs, never a shared value. Keep a lockout per person in your verifier; the runtime only counts per link.
+On a trial account, Twilio Verify only texts numbers verified in its console. `check` gets `who.subject`: look up the person the chat is linked to and compare against theirs, never a shared value. Keep a lockout per person in your verifier; the runtime only counts per link. Return `false` for a wrong code, and throw only when you couldn't check (your directory is down): the user gets that attempt back, as when `check` takes longer than `verifyTimeoutMs` (30 seconds).
 
 WhatsApp can't send an authentication template to a BSUID, so on WhatsApp a code goes by SMS or email, or you use a PIN.
 
@@ -78,7 +78,8 @@ Nothing to write. `SurfaceProvider` shows its own step, in the user's language (
 ## Watch out
 
 - **Once per link.** A new link asks again. That's the point on a shared phone.
-- **Codes are limited to 3 per link,** so a script holding the link can't spend your SMS budget.
+- **Codes are limited to 3 per link,** so a script holding the link can't spend your SMS budget. One that failed to send counts too: it may have gone out.
+- **Both limits hold when requests arrive at once:** each takes its attempt before your `verifier` runs. On your own store, implement `addToSession` so that's also true across instances ([GUIDE.md](../GUIDE.md#persistence)).
 - **`bindToDevice` is not enough** when people change or share phones: it stops a forwarded link, not someone holding the phone. Use both for the most sensitive screens.
 - **Errors before the PIN** say nothing about the user: `open` doesn't call `resolve`, so even "account not found" can't leak.
 

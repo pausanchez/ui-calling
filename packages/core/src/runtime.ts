@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { isSniffable, sniffType } from "./sniff";
 import { acceptsType, isZodObject, liveInput, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
-import { MemoryStore, TurnBusyError, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type UiStore } from "./store";
+import { MemoryStore, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
   SurfaceError,
@@ -152,7 +152,9 @@ export type Verifier = {
   send?(who: Who, locale: string): Promise<{ hint?: string } | void>;
   /**
    * Whether what the user typed proves they're `who.subject`. Keep your own lockout per person: the runtime only
-   * limits attempts per link (`maxVerifyAttempts`), and a new link starts again.
+   * limits attempts per link (`maxVerifyAttempts`), and a new link starts again. Return false for a wrong one, and
+   * throw only when you couldn't check (your directory is down): that attempt isn't counted. Nor is one that takes
+   * longer than `verifyTimeoutMs`.
    */
   check(who: Who, typed: string): Promise<boolean>;
 };
@@ -348,6 +350,13 @@ export type UiCallingOptions = {
   verifier?: Verifier;
   /** Wrong PINs or codes one link accepts before it locks and the agent is told. Default 5. */
   maxVerifyAttempts?: number;
+  /**
+   * How long the `verifier` may take to check a PIN or code. After it the screen is told to try again and the attempt
+   * isn't counted. Default 30000; 0 for no limit, and then an attempt lost because its server died is never recovered.
+   * On a platform that cuts requests sooner, set it below that: a check cut off by the platform can't give its
+   * attempt back.
+   */
+  verifyTimeoutMs?: number;
 };
 
 export type TurnOptions = {
@@ -504,19 +513,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     const at = new Date().toISOString();
     const live = store.mergeLive
       ? await store.mergeLive(session.id, fields, at, release)
-      : await (() => {
-          const write = (liveWrites.get(session.id) ?? Promise.resolve()).then(async () => {
-            const current = await store.getSession(session.id);
-            if (!current) return undefined;
-            const next = mergeLive(current.live, fields, at, release);
-            await store.updateSession(session.id, { live: next });
-            return next;
-          });
-          const tail = write.catch(() => {});
-          liveWrites.set(session.id, tail);
-          void tail.then(() => liveWrites.get(session.id) === tail && liveWrites.delete(session.id));
-          return write;
-        })();
+      : await oneAtATime(session.id, async () => {
+          const current = await store.getSession(session.id);
+          if (!current) return undefined;
+          const next = mergeLive(current.live, fields, at, release);
+          await store.updateSession(session.id, { live: next });
+          return next;
+        });
     if (!live) throw new UiCallingError("not_found", "Unknown session");
     for (const wake of liveWaiters.get(session.id) ?? []) wake();
     trace(session, { step: "screen.updated", revision: live.revision });
@@ -526,10 +529,54 @@ export function createUiCalling(opts: UiCallingOptions) {
   // ui.waitForUpdate: requests waiting for a session's next update on this instance, woken at once by ui.update here.
   // Updates made on another instance are found by reading the store again (LIVE_CHECK_MS).
   const liveWaiters = new Map<string, Set<() => void>>();
-  // ui.update without store.mergeLive: one read-then-write at a time per session, so two updates both land.
-  const liveWrites = new Map<string, Promise<unknown>>();
 
-  const maxVerifyAttempts = opts.maxVerifyAttempts ?? 5;
+  // A store without mergeLive or addToSession: one read-then-write at a time per session, so two at once both count.
+  const sessionWrites = new Map<string, Promise<unknown>>();
+  function oneAtATime<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const write = (sessionWrites.get(sessionId) ?? Promise.resolve()).then(fn);
+    const tail = write.catch(() => {});
+    sessionWrites.set(sessionId, tail);
+    void tail.then(() => sessionWrites.get(sessionId) === tail && sessionWrites.delete(sessionId));
+    return write;
+  }
+
+  /**
+   * Change a session. A store without mergeLive or addToSession may also read and write in two steps here, which would
+   * put back an older count or an older `live`: wait for this session's turn with them.
+   */
+  const updateSession = (id: string, patch: Partial<UiSession>) =>
+    store.mergeLive && store.addToSession ? store.updateSession(id, patch) : oneAtATime(id, () => store.updateSession(id, patch));
+
+  let warnedNoCount = false;
+  /** Add to a session's counter, unless that goes over `max` (undefined, and nothing changes). */
+  async function count(session: UiSession, counter: SessionCounter, by: number, max?: number): Promise<number | undefined> {
+    if (store.addToSession) {
+      const next = await store.addToSession(session.id, counter, by, max);
+      // Undefined is "over max" or "no such session". Adding 0 with no max tells them apart.
+      if (next !== undefined || max === undefined || (await store.addToSession(session.id, counter, 0)) !== undefined) return next;
+      if (!(await store.getSession(session.id))) throw new UiCallingError("not_found", "Unknown link");
+      throw new Error("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+    }
+    if (!warnedNoCount) {
+      warnedNoCount = true;
+      console.warn("[ui-calling] The store has no addToSession, so the limits on PIN attempts and codes sent hold only within this process");
+    }
+    return oneAtATime(session.id, async () => {
+      const current = await store.getSession(session.id);
+      if (!current) throw new UiCallingError("not_found", "Unknown link");
+      const next = addWithin(current[counter], by, max);
+      if (next !== undefined) await store.updateSession(session.id, { [counter]: next });
+      return next;
+    });
+  }
+
+  // A whole number a database column takes, whatever "no limit" was written as (Infinity, MAX_SAFE_INTEGER).
+  const maxVerifyAttempts = Math.min(Math.ceil(opts.maxVerifyAttempts ?? 5), 2 ** 31 - 1);
+  // No limit is 0, as anything a timer can't hold: setTimeout fires at once for those.
+  const timeoutMs = opts.verifyTimeoutMs ?? 30_000;
+  const verifyTimeoutMs = timeoutMs > 0 && timeoutMs < 2 ** 31 ? timeoutMs : 0;
+  // When an attempt without an answer is lost: past any check's limit, and past the difference between two servers' clocks.
+  const lostAfterMs = verifyTimeoutMs ? Math.max(2 * verifyTimeoutMs, 60_000) : Infinity;
   const needsVerify = (session: UiSession) => Boolean(impls.get(session.surface)?.surface.verify && !session.verifiedAt);
   /** A session the user may act on: verified, when its surface asks for it. */
   async function verifiedSession(token: string) {
@@ -537,6 +584,73 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (needsVerify(session)) throw atSession(new UiCallingError("verification_required", "Verify first"), session);
     return session;
   }
+  const tooManyAttempts = (session: UiSession) => atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
+
+  /**
+   * Take one of the link's attempts before checking what was typed, so requests sent at once share them. Taken ones
+   * (`verifyChecks`) and wrong ones (`verifyFailures`) are counted apart: only wrong ones lock the link or show on the
+   * screen, so someone reloading while their PIN is checked isn't told they're out of tries. Throws when none is free;
+   * false when the link was verified meanwhile.
+   */
+  async function takeAttempt(session: UiSession): Promise<boolean> {
+    if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+    let taken = session.verifyChecks ?? 0;
+    // A version before `verifyChecks` took the ones already answered: count them in. `max` is what they come to, so of
+    // two requests at once only one does.
+    const uncounted = (session.verifyFailures ?? 0) - taken;
+    if (uncounted > 0) {
+      await count(session, "verifyChecks", uncounted, taken + uncounted);
+      taken += uncounted;
+    }
+    if (taken < maxVerifyAttempts) {
+      // Before taking it: whoever finds none free must see that one was just taken.
+      await updateSession(session.id, { verifyTriedAt: new Date().toISOString() });
+      if ((await count(session, "verifyChecks", 1, maxVerifyAttempts)) !== undefined) return true;
+    }
+    const now = await store.getSession(session.id);
+    if (!now) throw new UiCallingError("not_found", "Unknown link");
+    if (!needsVerify(now)) return false;
+    // Nothing has been checked for longer than a check can take, so the ones not answered died with their instance.
+    // They count as wrong: otherwise the link would neither open nor lock.
+    if ((now.verifyChecks ?? 0) >= maxVerifyAttempts && Date.now() - Date.parse(now.verifyTriedAt ?? now.createdAt) > lostAfterMs) {
+      while (!(await wrongAttempt(now)));
+      throw tooManyAttempts(session);
+    }
+    if ((now.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+    throw atSession(new UiCallingError("in_progress", "Another attempt is still being checked", 409, true), session);
+  }
+
+  /** Count a wrong attempt. True when the link is locked; only the one that locks it tells the agent. */
+  async function wrongAttempt(session: UiSession): Promise<boolean> {
+    const wrong = await count(session, "verifyFailures", 1, maxVerifyAttempts);
+    if (wrong === undefined) return true;
+    const locked = wrong === maxVerifyAttempts;
+    await recordError(
+      session,
+      locked
+        ? { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
+        : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
+      "action",
+      "verify",
+      "verify their identity",
+    );
+    return locked;
+  }
+
+  /** The verifier's answer, or an error after `verifyTimeoutMs`: one that hangs must not keep the user's attempts. */
+  async function checkTyped(session: UiSession, typed: string): Promise<boolean> {
+    if (!verifyTimeoutMs) return opts.verifier!.check(session, typed);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, fail) => {
+      timer = setTimeout(() => fail(atSession(new UiCallingError("upstream_error", "The PIN or code couldn't be checked in time", 502, true, "verifier_timeout"), session)), verifyTimeoutMs);
+    });
+    try {
+      return await Promise.race([opts.verifier!.check(session, typed), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const verifyPrompt = (session: UiSession) => ({ kind: opts.verifier!.kind, attemptsLeft: Math.max(0, maxVerifyAttempts - (session.verifyFailures ?? 0)) });
 
   function atSession(err: UiCallingError, session: UiSession) {
@@ -740,7 +854,7 @@ export function createUiCalling(opts: UiCallingOptions) {
   async function moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>) {
     if (store.updateSessionIf) return store.updateSessionIf(id, from, patch);
     if ((await store.getSession(id))?.status !== from) return false;
-    await store.updateSession(id, patch);
+    await updateSession(id, patch);
     return true;
   }
 
@@ -1063,7 +1177,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
-      if (t === "completed") await store.updateSession(session.id, { status: "completed" });
+      if (t === "completed") await updateSession(session.id, { status: "completed" });
       try {
         session = (await store.getSession(session.id))!;
         // On first open, capture what the user is looking at: data may have changed since the link was sent.
@@ -1558,11 +1672,11 @@ export function createUiCalling(opts: UiCallingOptions) {
     async sendCode(token: string): Promise<{ hint?: string }> {
       const session = await sessionFor(token);
       if (!needsVerify(session) || !opts.verifier?.send) return {};
-      if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) {
-        throw atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
+      if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+      // Counted before sending, so requests at once can't send more. One that fails stays counted: it may have gone out.
+      if ((await count(session, "verifySends", 1, MAX_CODES_PER_LINK)) === undefined) {
+        throw atSession(new UiCallingError("refused", "No more codes for this link", 422, false, "too_many_codes"), session);
       }
-      if ((session.verifySends ?? 0) >= 3) throw atSession(new UiCallingError("refused", "No more codes for this link", 422, false, "too_many_codes"), session);
-      await store.updateSession(session.id, { verifySends: (session.verifySends ?? 0) + 1 });
       try {
         return (await opts.verifier.send(session, session.locale)) ?? {};
       } catch (err) {
@@ -1585,29 +1699,20 @@ export function createUiCalling(opts: UiCallingOptions) {
     async verify(token: string, typed: string) {
       const session = await sessionFor(token);
       if (!needsVerify(session)) return api.open(token);
-      // A locked link stays locked: its screen still loads, to say so (`attemptsLeft: 0`).
-      if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) {
-        throw atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
+      if (!(await takeAttempt(session))) return api.open(token);
+      let ok: boolean;
+      try {
+        // What the user typed goes to the verifier only: bounded, never stored or shown to the agent.
+        ok = typed.length > 0 && typed.length <= 64 && (await checkTyped(session, typed.trim()));
+        if (ok) await updateSession(session.id, { verifiedAt: new Date().toISOString() });
+      } catch (err) {
+        // The verifier couldn't tell, or the right answer couldn't be stored: not the user's mistake, so the attempt
+        // is theirs again.
+        await count(session, "verifyChecks", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));
+        throw err;
       }
-      // What the user typed goes to the verifier only: bounded, never stored or shown to the agent.
-      const ok = typed.length > 0 && typed.length <= 64 && (await opts.verifier!.check(session, typed.trim()));
-      if (ok) {
-        await store.updateSession(session.id, { verifiedAt: new Date().toISOString() });
-        return api.open(token);
-      }
-      const failures = (session.verifyFailures ?? 0) + 1;
-      await store.updateSession(session.id, { verifyFailures: failures });
-      const locked = failures >= maxVerifyAttempts;
-      await recordError(
-        session,
-        locked
-          ? { code: "verification_locked", message: `Wrong PIN or code ${failures} times; this link is locked`, retryable: false }
-          : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
-        "action",
-        "verify",
-        "verify their identity",
-      );
-      if (locked) throw atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
+      if (ok) return api.open(token);
+      if (await wrongAttempt(session)) throw tooManyAttempts(session);
       throw atSession(new UiCallingError("refused", "Wrong PIN or code", 422, true, "wrong_code"), session);
     },
 
@@ -1628,7 +1733,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (!session.deviceHash) {
         const secret = randomId(24);
         claims.set(session.id, { secret, until: Date.now() + (opts.deviceClaimGraceMs ?? 5_000) });
-        await store.updateSession(session.id, { deviceHash: await sha256(secret) });
+        await updateSession(session.id, { deviceHash: await sha256(secret) });
         return { issue: secret };
       }
       throw atSession(new UiCallingError("other_device", "This link was already opened on another device"), session);
@@ -1777,6 +1882,8 @@ type NotLive = { "This surface isn't live: list the fields the agent may set in 
 const LIVE_CHECK_MS = 1_000;
 /** The longest `ui.waitForUpdate` holds a request: under the timeouts of tunnels, proxies and serverless platforms. */
 const MAX_LIVE_WAIT_MS = 55_000;
+/** Codes sent per link on `verify` surfaces: a script holding the link can't spend the SMS budget. */
+const MAX_CODES_PER_LINK = 3;
 
 const STAY_SILENT_SPEC: ToolSpec = {
   name: STAY_SILENT,

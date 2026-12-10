@@ -59,7 +59,16 @@ export function sqliteIdentity(
       codeOf: db.prepare("SELECT customer_id, code_hash, expires_at FROM ui_codes WHERE subject = ?"),
       dropCode: db.prepare("DELETE FROM ui_codes WHERE subject = ?"),
       attemptsOf: db.prepare("SELECT failures, locked_until FROM ui_code_attempts WHERE customer_id = ?"),
-      putAttempts: db.prepare("INSERT INTO ui_code_attempts (customer_id, failures, locked_until) VALUES (?, ?, ?) ON CONFLICT(customer_id) DO UPDATE SET failures = excluded.failures, locked_until = excluded.locked_until"),
+      // One statement, so two processes can't both take the same attempt: adds one, or locks when that's the last
+      // one, and returns no row when already locked. `?` in order: customer, then (max, max, now + lock) twice, now.
+      takeAttempt: db.prepare(`
+        INSERT INTO ui_code_attempts (customer_id, failures, locked_until)
+          VALUES (?, CASE WHEN 1 >= ? THEN 0 ELSE 1 END, CASE WHEN 1 >= ? THEN ? ELSE 0 END)
+        ON CONFLICT(customer_id) DO UPDATE SET
+          failures = CASE WHEN failures + 1 >= ? THEN 0 ELSE failures + 1 END,
+          locked_until = CASE WHEN failures + 1 >= ? THEN ? ELSE 0 END
+          WHERE locked_until <= ?
+        RETURNING failures, locked_until`),
       clearAttempts: db.prepare("DELETE FROM ui_code_attempts WHERE customer_id = ?"),
       putPin: db.prepare("INSERT INTO ui_pins (customer_id, salt, hash, set_at) VALUES (?, ?, ?, ?) ON CONFLICT(customer_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, set_at = excluded.set_at"),
       pinOf: db.prepare("SELECT salt, hash FROM ui_pins WHERE customer_id = ?"),
@@ -69,13 +78,19 @@ export function sqliteIdentity(
   const hash = (code: string) => createHash("sha256").update(code).digest("hex");
   // PINs are short, so a plain hash would fall to a lookup table: scrypt with a salt per customer.
   const pinHash = (pin: string, salt: string) => scryptSync(pin, salt, 32).toString("hex");
-  /** Count a wrong PIN or code against the customer; locks them out after `maxAttempts`. */
-  const fail = (customerId: string, failures: number) => {
-    const locked = failures >= maxAttempts;
-    statements().putAttempts.run(customerId, locked ? 0 : failures, locked ? Date.now() + lockMs : 0);
-    return locked;
+  const isLocked = (customerId: string) => ((statements().attemptsOf.get(customerId) as { locked_until: number } | undefined)?.locked_until ?? 0) > Date.now();
+  /**
+   * Take one of the customer's attempts *before* checking what they typed: a PIN takes a while to hash, and another
+   * process guessing meanwhile must see it. The last one locks them out at once; a right answer clears it all
+   * (`clearAttempts`). Undefined when they're locked out already; otherwise how many are left if this one is wrong.
+   */
+  const takeAttempt = (customerId: string): number | undefined => {
+    const now = Date.now();
+    const until = now + lockMs;
+    const row = statements().takeAttempt.get(customerId, maxAttempts, maxAttempts, until, maxAttempts, maxAttempts, until, now) as { failures: number; locked_until: number } | undefined;
+    return row && (row.locked_until ? 0 : maxAttempts - row.failures);
   };
-  const attempts = (customerId: string) => (statements().attemptsOf.get(customerId) as { failures: number; locked_until: number } | undefined) ?? { failures: 0, locked_until: 0 };
+  const wrong = (attemptsLeft: number): VerifyResult => (attemptsLeft ? { ok: false, reason: "wrong_code", attemptsLeft } : { ok: false, reason: "locked" });
 
   // Methods call each other through `api`, so they still work when destructured.
   const api = {
@@ -107,7 +122,7 @@ export function sqliteIdentity(
      * undefined; tell the user to try later without saying why, so nobody learns which accounts exist.
      */
     startVerification(subject: string, customerId: string): string | undefined {
-      if (attempts(customerId).locked_until > Date.now()) return undefined;
+      if (isLocked(customerId)) return undefined;
       const code = String(randomInt(0, 10 ** digits)).padStart(digits, "0");
       statements().putCode.run(subject, customerId, hash(code), Date.now() + codeTtlMs);
       return code;
@@ -126,19 +141,18 @@ export function sqliteIdentity(
       const row = statements().codeOf.get(subject) as { customer_id: string; code_hash: string; expires_at: number } | undefined;
       if (!row) return { ok: false, reason: "no_code" };
       const customerId = row.customer_id;
-      const tries = attempts(customerId);
-      if (tries.locked_until > Date.now()) return { ok: false, reason: "locked" };
+      if (isLocked(customerId)) return { ok: false, reason: "locked" };
       if (row.expires_at <= Date.now()) {
         statements().dropCode.run(subject);
         return { ok: false, reason: "expired" };
       }
+      const left = takeAttempt(customerId);
+      if (left === undefined) return { ok: false, reason: "locked" };
       const given = Buffer.from(hash(code.trim()), "hex");
       const expected = Buffer.from(row.code_hash, "hex");
       if (!timingSafeEqual(given, expected)) {
-        const failures = tries.failures + 1;
-        const locked = fail(customerId, failures);
-        if (locked) statements().dropCode.run(subject);
-        return locked ? { ok: false, reason: "locked" } : { ok: false, reason: "wrong_code", attemptsLeft: maxAttempts - failures };
+        if (!left) statements().dropCode.run(subject);
+        return wrong(left);
       }
       statements().dropCode.run(subject);
       statements().clearAttempts.run(customerId);
@@ -159,12 +173,9 @@ export function sqliteIdentity(
       const customerId = api.customerFor(subject);
       const row = customerId ? (statements().pinOf.get(customerId) as { salt: string; hash: string } | undefined) : undefined;
       if (!customerId || !row) return { ok: false, reason: "no_code" };
-      const tries = attempts(customerId);
-      if (tries.locked_until > Date.now()) return { ok: false, reason: "locked" };
-      if (!timingSafeEqual(Buffer.from(pinHash(pin.trim(), row.salt), "hex"), Buffer.from(row.hash, "hex"))) {
-        const failures = tries.failures + 1;
-        return fail(customerId, failures) ? { ok: false, reason: "locked" } : { ok: false, reason: "wrong_code", attemptsLeft: maxAttempts - failures };
-      }
+      const left = takeAttempt(customerId);
+      if (left === undefined) return { ok: false, reason: "locked" };
+      if (!timingSafeEqual(Buffer.from(pinHash(pin.trim(), row.salt), "hex"), Buffer.from(row.hash, "hex"))) return wrong(left);
       statements().clearAttempts.run(customerId);
       return { ok: true, customerId };
     },
