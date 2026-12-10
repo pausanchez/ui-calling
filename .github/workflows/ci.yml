@@ -24,6 +24,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      # Each version reports its own result: a failure only on the oldest one says what kind of bug it is.
+      fail-fast: false
+      matrix:
+        # The oldest Node package.json's "engines" accepts, pinned: "22" installs the newest 22, which hid a
+        # sqliteStore failure on 22.13 to 22.19. And the current LTS.
+        node: ["22.13.0", "24"]
     services:
       postgres:
         image: postgres:17
@@ -42,7 +49,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm test
