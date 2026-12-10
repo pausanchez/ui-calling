@@ -10,7 +10,7 @@ import { ui } from "__UI_IMPORT__";
  */
 const app = new Hono();
 
-// The screens' API. In development also the routes `npx ui-calling link` and `events` use (localhost only).
+// The screens' API. In development also the routes `npx ui-calling link` and `events` use (they need this machine's dev key).
 app.route("/api/ui", uiCallingRoutes(ui, { dev: process.env.NODE_ENV !== "production" }));
 
 const port = Number(process.env.API_PORT ?? __API_PORT__);

@@ -2,6 +2,7 @@ import { Hono, type Context, type Next } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { bodyLimit } from "hono/body-limit";
 import { UiCallingError, formatEventsForAgent, type UiCalling, type UiCallingInternal } from "@ui-calling/core";
+import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
 
 /**
  * Routes the screen talks to (session, events, and files for surfaces that declare them). Mount them under any prefix:
@@ -12,6 +13,10 @@ import { UiCallingError, formatEventsForAgent, type UiCalling, type UiCallingInt
  * leaking data or counting as "opened".
  */
 const DEVICE_COOKIE = "uic_device";
+
+/** A CLI from before the key shows this: `link` the message, `events` the whole answer. It says what to do. */
+const DEV_KEY_HELP =
+  "The dev routes answer only to this machine's key. Use a current CLI (npx ui-calling@latest link ...), which sends it. If the server runs in a container or as another user, set the same UI_CALLING_DEV_KEY (16 characters or more) for the server and the command.";
 
 export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   const app = new Hono();
@@ -59,12 +64,16 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   // Development only: open a screen for a test user without an agent, and see what the agent would read.
   // `npx ui-calling link` and `npx ui-calling events` call these. Never mounted in production.
   if (opts.dev && process.env.NODE_ENV !== "production") {
-    // They open any user's screens with no login: localhost only, so a dev server reachable through a tunnel or
-    // a misconfigured deploy (`next dev` in production, NODE_ENV=development) doesn't expose them.
-    console.warn("[ui-calling] dev routes are on (/dev/links, /dev/events): localhost only, never in production");
+    // They open any user's screens with no login, so a dev server reachable from outside (a tunnel, `vite --host`, a
+    // deploy with NODE_ENV=development) must not expose them. On any host but localhost they don't exist, and since
+    // a proxy can make every request look like localhost, they also need the key only this machine has.
+    console.warn("[ui-calling] dev routes are on (/dev/links, /dev/events): for the CLI on this machine, never in production");
     app.use("/dev/*", async (c, next) => {
       const host = new URL(c.req.url).hostname;
       if (!["localhost", "127.0.0.1", "[::1]", "::1"].includes(host)) return c.json({ error: "not_found" }, 404);
+      if (!hasDevKey(c.req.header(DEV_KEY_HEADER))) {
+        return c.json({ error: "dev_key_required", message: DEV_KEY_HELP }, 403);
+      }
       await next();
     });
     app.post("/dev/links", async (c) => {
@@ -185,7 +194,8 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
 export type RouteOptions = {
   /**
    * Add development routes: `POST /dev/links` opens a screen for a test user, `GET /dev/events/:conversationId`
-   * shows what the agent would read. Ignored when NODE_ENV is "production". `init` sets it for `next dev`.
+   * shows what the agent would read. Ignored when NODE_ENV is "production". They answer on localhost, and only to this
+   * machine's dev key (`~/.ui-calling/dev-key` or UI_CALLING_DEV_KEY), which the CLI creates and sends.
    */
   dev?: boolean;
   /**

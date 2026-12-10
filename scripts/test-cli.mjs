@@ -210,7 +210,7 @@ try {
   assert.match(read("init-vite", "server/store.ts"), /\.ui-calling\/dev\.db/, "a clean install doesn't wipe the dev database");
   assert.match(read("init-vite", "server/index.ts"), /from "\.\/ui"/);
   assert.ok(!read("init-vite", "src/ui-calling/surface-screen.tsx").includes("use client"), "no Next.js directive outside Next.js");
-  assert.match(read("init-vite", "vite.config.ts"), /proxy: \{ "\/api": `http:\/\/localhost:\$\{process\.env\.API_PORT \?\? 8787\}` \}/);
+  assert.match(read("init-vite", "vite.config.ts"), /proxy: \{ "\/api": \{ target: `http:\/\/localhost:\$\{process\.env\.API_PORT \?\? 8787\}`, changeOrigin: false \} \}/, "the API sees the Host the browser asked for");
   assert.match(read("init-vite", "src/main.tsx"), /import \{ surfaceRoute \} from "\.\/ui-calling\/surface-route";\n[\s\S]*\{surfaceRoute\(\) \?\? <App \/>\}/);
   assert.match(read("init-vite", "package.json"), /"dev:api": "tsx watch --env-file-if-exists=\.env server\/index\.ts"/);
   // `tsc -b` covers the server too.
