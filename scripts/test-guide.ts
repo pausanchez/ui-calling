@@ -3,17 +3,17 @@
 // Run: npx tsx -C ui-calling-source scripts/test-guide.ts
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import Anthropic from "@anthropic-ai/sdk";
+import { BaseLlm, type LlmResponse } from "@google/adk";
 import type { ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { STAY_SILENT, createUiCalling, defineSurface, event, implement, type SurfaceLink } from "@ui-calling/core";
 
 const root = resolve(import.meta.dirname, "..");
-const tmp = join(root, ".tmp-guide-test");
 const guide = readFileSync(join(root, "packages/cli/GUIDE.md"), "utf8");
 const blocks = [...guide.matchAll(/^```ts\n([\s\S]*?)^```$/gm)].map((m) => m[1]!);
 /** The one block that has all these. */
@@ -46,9 +46,27 @@ const ui = createUiCalling({
   ],
 });
 
-/** What the fake model answers, one per call. "down" fails. */
-type Step = "open" | "quiet" | "down" | (string & {});
-const toolOf = (s: Step) => (s === "open" ? { name: "show_ticket", input: { ticket_id: "T-1" } } : s === "quiet" ? { name: STAY_SILENT, input: { reason: "nothing to add" } } : undefined);
+/**
+ * What the fake model answers, one per call: tool calls by name ("open", "open+open", "open+quiet"), with some text
+ * first ("say+open"), "cut" (text and a tool call the token limit cut short), "" (nothing), or its text. "down" fails.
+ */
+type Step = string;
+const CALLS: Record<string, { name: string; input: object }> = {
+  open: { name: "show_ticket", input: { ticket_id: "T-1" } },
+  quiet: { name: STAY_SILENT, input: { reason: "nothing to add" } },
+};
+const callsOf = (s: Step, n: number) =>
+  (s === "cut" ? ["open"] : s.replace(/^say\+/, "").split("+")).filter((k) => k in CALLS).map((k, i) => ({ id: `call_${n}_${i}`, ...CALLS[k]! }));
+const textOf = (s: Step) => (s === "cut" || s.startsWith("say+") ? "Let me check" : callsOf(s, 0).length ? "" : s);
+
+/** A history the next request can carry, in any of these APIs' shapes: every call has its result, right after it. */
+function assertValid(kept: any[], what: string) {
+  const ids = (v: unknown, keys: RegExp) => [...JSON.stringify(v ?? null).matchAll(keys)].map((m) => m[1]!);
+  const calls = ids(kept, /"(?:type":"tool_use","id|type":"function_call","call_id|toolUse":\{"toolUseId|type":"tool-call","toolCallId)":"([^"]+)"/g);
+  const results = ids(kept, /"(?:tool_use_id|type":"function_call_output","call_id|toolResult":\{"toolUseId|type":"tool-result","toolCallId)":"([^"]+)"/g);
+  assert.deepEqual(results, calls, `${what}: every tool call has one result: ${JSON.stringify(kept)}`);
+  for (const m of kept) if (m.role) assert.ok(m.content?.length, `${what}: no empty message: ${JSON.stringify(kept)}`);
+}
 
 type Turn = { convo: { messages: any[]; items: any[] }; woken: boolean; client?: unknown; openai?: unknown; bedrock?: unknown };
 type Fragment = (t: Turn) => Promise<{ links: SurfaceLink[]; silent: boolean }>;
@@ -62,25 +80,26 @@ const fragments = {
   bedrock: { code: block("new ConverseCommand({", "bedrockToolResult("), history: "messages" },
 } as const;
 
-rmSync(tmp, { recursive: true, force: true });
-mkdirSync(tmp);
+// In the repo, so the blocks resolve its packages; a folder per run, so two runs at once don't mix.
+const tmp = mkdtempSync(join(root, ".tmp-guide-test-"));
 try {
   for (const [name, { code }] of Object.entries(fragments)) {
     writeFileSync(
       join(tmp, `${name}.ts`),
       `import type Anthropic from "@anthropic-ai/sdk";
+type Message = ${name === "runner" ? "Anthropic.Beta.BetaMessageParam" : name === "manual" ? "Anthropic.MessageParam" : "any"};
 import type { SurfaceLink, UiCalling } from "@ui-calling/core";
 import { anthropicRunnableTools, anthropicTools, anthropicToolResult } from "@ui-calling/anthropic";
 import { openaiResponsesTools, runResponsesFunctionCall } from "@ui-calling/openai";
 import { bedrockTools, bedrockToolResult } from "@ui-calling/bedrock";
-type ContentBlock = any; // @aws-sdk and openai aren't installed here: their clients are loosely typed
+type ContentBlock = { text?: string; toolUse?: any; toolResult?: any }; // @aws-sdk and openai aren't installed here: their clients are loosely typed
 class ConverseCommand { constructor(readonly input: any) {} }
 const SYSTEM_PROMPT = "Help.", modelId = "m", conversationId = "c1", subject = "user-1";
 ${name === "manual" ? "" : "const filter = (_name: string) => true;"}
 export const uses = [anthropicRunnableTools, anthropicTools, anthropicToolResult, openaiResponsesTools, runResponsesFunctionCall, bedrockTools, bedrockToolResult, ConverseCommand, SYSTEM_PROMPT, modelId];
-export async function turn(ui: UiCalling, { convo, woken, client, openai, bedrock }: { convo: { messages: any[]; items: any[] }; woken: boolean; client: Anthropic; openai: { responses: { create(body: any): Promise<{ output: any[] }> } }; bedrock: any }) {
+export async function turn(ui: UiCalling, { convo, woken, client, openai, bedrock }: { convo: { messages: Message[]; items: any[] }; woken: boolean; client: Anthropic; openai: { responses: { create(body: any): Promise<{ output: any[] }> } }; bedrock: { send(command: unknown): Promise<{ output?: { message?: { content?: ContentBlock[] } }; stopReason?: string }> } }) {
 ${code}
-  return { links, silent: typeof silent === "undefined" ? false : silent };
+  return { links, ${name === "runner" ? "silent: false, woken" : "silent"} };
 }
 `,
     );
@@ -91,6 +110,15 @@ ${code}
     .replace(/^declare const (\w+): (.*?);( \/\/.*)?$/gm, "const $1: $2 = fake.$1;")
     .replace(/^declare function (\w+)(\(.*\)): (.*);$/gm, "const $1: $2 => $3 = fake.$1;");
   writeFileSync(join(tmp, "agent.ts"), agent);
+  writeFileSync(
+    join(tmp, "adk.ts"),
+    `import type { UiCalling, UiEvent } from "@ui-calling/core";
+import type { BaseLlm } from "@google/adk";
+type Fake = { ui: UiCalling; model: BaseLlm; send(id: string, text: string, links: SurfaceLink[]): Promise<void>; eventsSinceLastTurn(id: string): Promise<UiEvent[]> };
+const { ui, model, send, eventsSinceLastTurn } = (globalThis as any).guideAdk as Fake;
+const SYSTEM_PROMPT = "Help.";
+${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
+  );
   writeFileSync(join(tmp, "ui.ts"), 'import type { UiCalling } from "@ui-calling/core";\nexport const ui = (globalThis as any).guideTest.ui as UiCalling;\n');
   writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./*.ts"] }));
   // With the strict options `tsc --init` sets, as a project that pastes them may have.
@@ -111,14 +139,17 @@ ${code}
       const next = (sent: any[]) => {
         requests.push(structuredClone(sent));
         const step = left.shift();
-        assert.ok(step, `${name}: asked the model ${requests.length} times, after the turn was over`);
+        assert.ok(step !== undefined, `${name}: asked the model ${requests.length} times, after the turn was over`);
         if (step === "down") throw new Error("model down");
-        return { step, tool: toolOf(step), id: `call_${requests.length}` };
+        return { step, calls: callsOf(step, requests.length), text: textOf(step) };
       };
-      const anthropicReply = (body: { messages: any[] }) => {
-        const { step, tool, id } = next(body.messages);
-        const content = tool ? [{ type: "tool_use", id, ...tool }] : [{ type: "text", text: step }];
-        return { id: "m", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: tool ? "tool_use" : "end_turn", content };
+      const offered: string[][] = [];
+      const stop = (step: Step, calls: unknown[]) => (step === "cut" ? "max_tokens" : calls.length ? "tool_use" : "end_turn");
+      const anthropicReply = (body: { messages: any[]; tools?: { name: string }[] }) => {
+        if (body.tools) offered.push(body.tools.map((t) => t.name)); // left out when the runner continues a thread
+        const { step, calls, text } = next(body.messages);
+        const content = [...(text ? [{ type: "text", text }] : []), ...calls.map(({ id, name, input }) => ({ type: "tool_use", id, name, input }))];
+        return { id: "m", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: stop(step, calls), content };
       };
       const client = new Anthropic({
         apiKey: "test",
@@ -127,31 +158,42 @@ ${code}
           try {
             return Response.json(anthropicReply(JSON.parse(String(init!.body))));
           } catch (err) {
-            if (err instanceof assert.AssertionError) tooMany = err;
+            if ((err as Error).message !== "model down") broken = err;
             return Response.json({ type: "error", error: { type: "api_error", message: "down" } }, { status: 500 });
           }
         },
       });
-      let tooMany: Error | undefined;
+      let broken: unknown;
       const openai = {
         responses: {
-          create: async ({ input }: { input: any[] }) => {
-            const { step, tool, id } = next(input);
-            return { output: tool ? [{ type: "function_call", call_id: id, name: tool.name, arguments: JSON.stringify(tool.input) }] : [{ type: "message", role: "assistant", content: [{ type: "output_text", text: step }] }] };
+          create: async ({ input, tools }: { input: any[]; tools: { name: string }[] }) => {
+            offered.push(tools.map((t) => t.name));
+            const { step, calls, text } = next(input);
+            return {
+              output: [
+                ...(text ? [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }] : []),
+                // Cut short, the arguments are half a JSON.
+                ...calls.map((c) => ({ type: "function_call", call_id: c.id, name: c.name, arguments: JSON.stringify(c.input).slice(0, step === "cut" ? 8 : undefined) })),
+              ],
+            };
           },
         },
       };
       const bedrock = {
-        send: async ({ input }: { input: { messages: any[] } }) => {
-          const { step, tool, id } = next(input.messages);
-          return { stopReason: tool ? "tool_use" : "end_turn", output: { message: { role: "assistant", content: tool ? [{ toolUse: { toolUseId: id, name: tool.name, input: tool.input } }] : [{ text: step }] } } };
+        send: async ({ input }: { input: { messages: any[]; toolConfig: { tools: { toolSpec: { name: string } }[] } } }) => {
+          offered.push(input.toolConfig.tools.map((t) => t.toolSpec.name));
+          const { step, calls, text } = next(input.messages);
+          return { stopReason: stop(step, calls), output: { message: { role: "assistant", content: [...(text ? [{ text }] : []), ...calls.map((c) => ({ toolUse: { toolUseId: c.id, name: c.name, input: c.input } }))] } } };
         },
       };
       const first = { role: "user", content: name === "bedrock" ? [{ text: "hello" }] : "hello" };
       const convo = { messages: [first] as any[], items: [first] as any[] };
-      const result = await turn(ui, { convo, woken, client, openai, bedrock }).then((r) => ({ ...r, failed: false }), () => ({ links: [], silent: false, failed: true }));
-      if (tooMany) throw tooMany;
-      return { ...result, requests, kept: convo[history] };
+      const result = await turn(ui, { convo, woken, client, openai, bedrock }).then((r) => ({ ...r, failed: false }), (err) => {
+        if (!broken && !/down/.test(err.message)) broken = err;
+        return { links: [] as SurfaceLink[], silent: false, failed: true };
+      });
+      if (broken) throw broken;
+      return { ...result, requests, offered, kept: convo[history] };
     };
     const count = (kept: any[], text: string) => JSON.stringify(kept).split(JSON.stringify(text)).length - 1;
 
@@ -167,6 +209,33 @@ ${code}
       assert.equal(text.kept.length, 2);
     });
 
+    await check(`${name}: two calls in one reply each get their result`, async () => {
+      const r = await run(["open+open", "Both here"], false);
+      assert.equal(r.links.length, 2);
+      assertValid(r.kept, name);
+    });
+
+    await check(`${name}: a reply cut short leaves a history the next request can carry, and opens nothing`, async () => {
+      const r = await run(name === "openai" ? ["cut", "Sorry"] : ["cut"], false);
+      assert.ok(!r.failed);
+      assert.equal(r.links.length, 0);
+      assertValid(r.kept, name);
+      const empty = await run([""], false);
+      assertValid(empty.kept, `${name}, empty reply`);
+    });
+
+    if (name === "runner") continue; // no woken turns: the guide sends those to the manual loop
+
+    await check(`${name}: the same tools on the user's turns and on woken ones`, async () => {
+      for (const woken of [true, false]) assert.deepEqual((await run(["Hi"], woken)).offered, [["show_ticket", STAY_SILENT]]);
+    });
+
+    await check(`${name}: a screen opened together with stay_silent is still delivered`, async () => {
+      const r = await run(["open+quiet", "Here"], true);
+      assert.equal(r.links.length, 1);
+      assert.equal(r.requests.length, 2, "the model gets to write the message that carries it");
+    });
+
     await check(`${name}: stay_silent on a woken turn ends it, with its result in the history`, async () => {
       const r = await run(["quiet"], true);
       assert.ok(!r.failed);
@@ -174,7 +243,7 @@ ${code}
       assert.equal(r.silent, true, "the code that sends the reply can tell");
       assert.equal(r.links.length, 0);
       assert.equal(r.kept.length, 3, `user, call, result: ${JSON.stringify(r.kept)}`);
-      assert.match(JSON.stringify(r.kept[2]), /call_1/);
+      assertValid(r.kept, name);
     });
 
     await check(`${name}: on the user's turn stay_silent is refused and they get an answer`, async () => {
@@ -188,19 +257,59 @@ ${code}
       const r = await run(["open", "down"], false);
       assert.ok(r.failed);
       assert.equal(count(r.kept, "hello"), 1);
-      assert.doesNotMatch(JSON.stringify(r.kept.at(-1)), /"(tool_use|toolUse|function_call)"/, "never a tool call without its result");
+      assertValid(r.kept, name);
     });
   }
 
-  await check("runner: awaited, as the guide says for agents without woken turns, its params hold the final reply too", async () => {
-    assert.match(guide, /`await runner` in place of the `for` loop, then `convo\.messages = runner\.params\.messages`/);
-    const client = new Anthropic({
-      apiKey: "test",
-      fetch: async () => Response.json({ id: "m", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "end_turn", content: [{ type: "text", text: "Hi!" }] }),
+  // ------------------------------------------------------------ the ADK agent
+
+  await check("adk: a refused stay_silent still gets an answer, a real one sends nothing, and links always go out", async () => {
+    const sent: { text: string; links: number }[] = [];
+    let steps: Step[] = [];
+    let calls = 0;
+    class FakeLlm extends BaseLlm {
+      constructor() {
+        super({ model: "fake" });
+      }
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
+        const step = steps.shift();
+        if (step === undefined) throw new Error("asked the model after the turn was over");
+        const text = textOf(step);
+        yield {
+          content: { role: "model", parts: [...(text ? [{ text }] : []), ...callsOf(step, ++calls).map((c) => ({ functionCall: { id: c.id, name: c.name, args: c.input as Record<string, unknown> } }))] },
+          turnComplete: true,
+        };
+      }
+      async connect(): Promise<never> {
+        throw new Error("not live");
+      }
+    }
+    Object.assign(globalThis, {
+      guideAdk: { ui, model: new FakeLlm(), send: async (_id: string, text: string, links: SurfaceLink[]) => void sent.push({ text, links: links.length }), eventsSinceLastTurn: (id: string) => ui.events(id) },
     });
-    const runner = client.beta.messages.toolRunner({ model: "claude-opus-5-5", max_tokens: 100, messages: [{ role: "user", content: "hello" }], tools: [] });
-    await runner;
-    assert.deepEqual(runner.params.messages.map((m) => m.role), ["user", "assistant"]);
+    const { onUserMessage } = (await load("adk")) as { onUserMessage: (s: string, u: string, text: string) => Promise<void> };
+    const turn = async (id: string, script: Step[]) => {
+      steps = script;
+      sent.length = 0;
+      await onUserMessage(id, "user-1", "hello");
+      assert.equal(steps.length, 0);
+      return sent.map((s) => [s.text, s.links]);
+    };
+    assert.deepEqual(await turn("a1", ["open", "Here"]), [["Here", 1]]);
+    assert.deepEqual(await turn("a2", ["open", ""]), [["You can continue here:", 1]]);
+    const refused = await turn("a3", ["quiet"]);
+    assert.equal(refused.length, 1, "they wrote: not left on read");
+    const wake = async (id: string, script: Step[]) => {
+      const link = await ui.call("show_ticket", { ticket_id: "T-1" }, { conversationId: id, subject: "user-1" });
+      steps = script;
+      sent.length = 0;
+      await ui.emit(link.url.split("/s/")[1]!, "closed", {});
+      await ui.turn(id, async () => {});
+      assert.equal(steps.length, 0);
+      return sent.map((s) => [s.text, s.links]);
+    };
+    assert.deepEqual(await wake("a4", ["say+quiet"]), []);
+    assert.deepEqual(await wake("a5", ["All set"]), [["All set", 0]]);
   });
 
   // ------------------------------------------------------------ the module of "Running the agent on events"
@@ -209,17 +318,25 @@ ${code}
   const sent: { text: string; links: SurfaceLink[] }[] = [];
   const requests: ModelMessage[][] = [];
   let script: Step[] = [];
+  let extra = 0;
   const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
   const model = new MockLanguageModelV4({
     doGenerate: async ({ prompt }) => {
       requests.push(structuredClone(prompt) as ModelMessage[]);
       const step = script.shift();
-      assert.ok(step, "asked the model after the turn was over");
+      if (step === undefined) {
+        extra++; // the module catches what the model throws, so this is checked after the turn
+        throw new Error("asked the model after the turn was over");
+      }
       if (step === "down") throw new Error("model down");
-      const tool = toolOf(step);
+      const calls = callsOf(step, requests.length);
+      const text = textOf(step);
       return {
-        content: tool ? [{ type: "tool-call", toolCallId: `call_${requests.length}`, toolName: tool.name, input: JSON.stringify(tool.input) }] : [{ type: "text", text: step }],
-        finishReason: { unified: tool ? "tool-calls" : "stop", raw: undefined },
+        content: [
+          ...(text ? [{ type: "text", text }] : []),
+          ...calls.map((c) => ({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: JSON.stringify(c.input) })),
+        ],
+        finishReason: { unified: step === "cut" ? "length" : calls.length ? "tool-calls" : "stop", raw: undefined },
         usage,
         warnings: [],
       } as never;
@@ -243,6 +360,7 @@ ${code}
     console.error = () => {}; // the module logs the failure it's given
     await onUserMessage(conversationId, "user-1", text).catch(() => {});
     console.error = error;
+    assert.equal(extra, 0, "asked the model after the turn was over");
   };
   /** Opens a screen, then taps on it: the tap wakes the agent. */
   const tap = async (conversationId: string, steps: Step[]) => {
@@ -253,48 +371,125 @@ ${code}
     await ui.emit(link.url.split("/s/")[1]!, "closed", {});
     await ui.turn(conversationId, async () => {}); // queued after the woken turn
     console.error = error;
+    assert.equal(extra, 0, "asked the model after the turn was over");
   };
   const roles = () => requests.at(-1)!.filter((m) => m.role !== "system").map((m) => m.role);
   const read = () => JSON.stringify(requests.at(-1));
+  /** Whatever happened before, the conversation goes on. */
+  const goesOn = async (conversationId: string) => {
+    assertValid(saved.get(conversationId)?.messages ?? [], "stored");
+    await say(conversationId, "and now?", ["Still here"]);
+    assert.deepEqual(sent.map((s) => s.text), ["Still here"]);
+    assert.ok(!roles().some((r, i, all) => r === "user" && all[i + 1] === "user"), "never two user messages in a row");
+  };
 
   await check("agent module: a turn replies with its links, and the next one sees it", async () => {
     await say("ok", "where is it?", ["open", "Here you go"]);
     assert.deepEqual(sent.map((s) => [s.text, s.links.length]), [["Here you go", 1]]);
     await say("ok", "thanks", ["Any time"]);
     assert.deepEqual(roles(), ["user", "assistant", "tool", "assistant", "user"]);
+    assert.equal(read().split("where is it?").length - 1, 1, "answered words aren't sent again");
   });
 
   await check("agent module: the user's words survive a model that fails, and the next turn answers both", async () => {
-    await say("fails", "my order is late", ["down", "down", "down"]);
+    await say("fails", "my order is late", ["down"]);
     assert.equal(sent.length, 1, "they aren't left on read");
     assert.equal(sent[0]!.links.length, 0);
     await say("fails", "hello?", ["Looking into it"]);
     assert.match(read(), /my order is late/);
     assert.match(read(), /hello\?/);
-    assert.deepEqual(roles(), ["user"], "one user message: some APIs refuse two in a row");
+    assert.deepEqual(roles(), ["user", "assistant", "user"], "what they were told is in the history too");
     assert.deepEqual(sent.map((s) => s.text), ["Looking into it"]);
   });
 
   await check("agent module: a screen opened before the model failed still reaches the user", async () => {
-    await say("half", "where is it?", ["open", "down", "down", "down"]);
+    await say("half", "where is it?", ["open", "down"]);
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.links.length, 1);
+    assert.match(JSON.stringify(saved.get("half").messages), /link_ready/, "the agent knows it's already open");
+    await goesOn("half");
+  });
+
+  await check("agent module: on the user's turn stay_silent is refused and they get an answer", async () => {
+    await say("refused", "thanks", ["quiet", "You're welcome"]);
+    assert.deepEqual(sent.map((s) => s.text), ["You're welcome"]);
+  });
+
+  await check("agent module: the user always gets an answer, and every screen that was opened", async () => {
+    for (const [id, steps, links] of [["empty", [""], 0], ["empty-link", ["open", ""], 1], ["cut", ["cut"], 0], ["rounds", ["open", "open", "open", "open", "open"], 5]] as const) {
+      await say(id, "hello", [...steps]);
+      assert.equal(sent.length, 1, `${id}: answered`);
+      assert.ok(sent[0]!.text, `${id}: with some text`);
+      assert.equal(sent[0]!.links.length, links, id);
+      await goesOn(id);
+    }
+    await say("beside", "hello", ["say+open", ""]);
+    assert.notEqual(sent[0]!.text, "Let me check", "text beside a tool call isn't the answer");
+    await tap("both", ["open+quiet", ""]);
+    assert.equal(sent[0]?.links.length, 1, "a screen opened together with stay_silent");
+    await goesOn("both");
+    await tap("both-said", ["open+quiet", "Here it is"]);
+    assert.deepEqual(sent.map((s) => [s.text, s.links.length]), [["Here it is", 1]], "the model gets to write the message that carries it");
+  });
+
+  await check("agent module: a wake queued behind a failed one is answered, with what both screens reported", async () => {
+    const tokens = [];
+    for (const ticket_id of ["T-1", "T-2"]) tokens.push((await ui.call("show_ticket", { ticket_id }, { conversationId: "queued", subject: "user-1" })).url.split("/s/")[1]!);
+    script = ["down", "Sorted"];
+    sent.length = requests.length = 0;
+    console.error = () => {};
+    await Promise.all(tokens.map((t) => ui.emit(t, "closed", {})));
+    await ui.turn("queued", async () => {});
+    console.error = error;
+    assert.deepEqual(sent.map((s) => s.text), ["Sorted"]);
+    assert.equal(read().split("User closed the ticket").length - 1, 2);
+    await goesOn("queued");
+  });
+
+  await check("agent module: the user's words survive a store that fails before the model is asked", async () => {
+    const { events } = ui;
+    ui.events = async () => Promise.reject(new Error("store down"));
+    await say("store", "my order is late", []);
+    ui.events = events;
+    await say("store", "hello?", ["Looking into it"]);
+    assert.match(read(), /my order is late/);
+    // A screen's turn that finds words nobody answered is the user's turn: it can't stay silent.
+    ui.events = async () => Promise.reject(new Error("store down"));
+    await say("store-tap", "my order is late", []);
+    ui.events = events;
+    await tap("store-tap", ["quiet", "Looking into it"]);
+    assert.deepEqual(sent.map((s) => s.text), ["Looking into it"]);
   });
 
   await check("agent module: what a screen reported survives a woken turn that fails", async () => {
-    await tap("woken", ["down", "down", "down"]);
+    await tap("woken", ["down"]);
     assert.equal(sent.length, 0, "they didn't write: no apology out of nowhere");
     await say("woken", "did it work?", ["Yes"]);
     assert.match(read(), /User closed the ticket/);
+    assert.doesNotMatch(read(), /hasn't written|call stay_silent/, "nothing left from the turn they didn't start");
     assert.deepEqual(roles(), ["user"]);
     await say("woken", "great", ["Bye"]);
     assert.equal(read().split("User closed the ticket").length - 1, 1, "read once, not again");
   });
 
+  await check("agent module: only the newest photos are sent again", async () => {
+    const photo = (id: string) => ({ role: "user", content: [{ type: "text", text: `Image ${id} "a.jpg"` }, { type: "file", mediaType: "image/jpeg", data: "/9j/" }] });
+    const reply = { role: "assistant", content: "Got it" };
+    saved.set("photos", { id: "photos", subject: "user-1", messages: [photo("f1"), reply, photo("f2"), reply], unanswered: [] });
+    const { removedImages } = ui;
+    ui.removedImages = async () => new Set();
+    await say("photos", "and?", ["Fine"]);
+    ui.removedImages = removedImages;
+    assert.equal(read().split("image/jpeg").length - 1, 1);
+  });
+
   await check("agent module: stay_silent ends a woken turn with nothing sent, and the next message follows on", async () => {
+    await tap("mumble", ["say+quiet"]);
+    assert.equal(sent.length, 0, "not even what it wrote beside the call");
     await tap("quiet", ["quiet"]);
     assert.equal(requests.length, 1);
     assert.equal(sent.length, 0);
+    assertValid(saved.get("quiet").messages, "stored");
     await say("quiet", "thanks", ["Any time"]);
     assert.deepEqual(sent.map((s) => s.text), ["Any time"]);
     assert.deepEqual(roles(), ["user", "assistant", "tool", "user"]);

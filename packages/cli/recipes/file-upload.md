@@ -162,7 +162,7 @@ messages.push({ role: "user", content: anthropicContent(await ui.agentContent(ev
 messages = anthropicDropOldImages(messages, { removed: await ui.removedImages(messages) }); // before every request
 ```
 
-Whatever the SDK, when the history already ends in a user message (a turn that ended with `stay_silent` leaves its tool result last; a failed request leaves your content), add to that message instead of pushing another: some APIs refuse two user messages in a row.
+Whatever the SDK, when the history already ends in a user message (a turn that ended with `stay_silent` leaves its tool result last; a failed request leaves your content), add to that message instead of pushing another: some APIs refuse two user messages in a row. The guide's agent module ("Running the agent on events") never leaves one there.
 
 | Adapter | Content | Trim the history |
 |---|---|---|

@@ -4,7 +4,7 @@ dist
 .DS_Store
 .claude/worktrees/
 .tmp-cli-test/
-.tmp-guide-test/
+.tmp-guide-test-*/
 .ui-calling/
 research_notes/
 reports/
