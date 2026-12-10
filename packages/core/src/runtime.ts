@@ -328,7 +328,8 @@ export type UiCallingOptions = {
   maxEventsPerSession?: number;
   /**
    * How long a claimed event key may go unfinished before a retry runs the action again: the instance running it
-   * died, or the store failed after the handler ran. Longer than your slowest handler. Default 2 minutes.
+   * died, or the store failed after the handler ran. Also how long an upload that never ended keeps its place in a
+   * slot. Longer than your slowest handler and your slowest upload to the store. Default 2 minutes.
    */
   eventKeyStaleMs?: number;
   /**
@@ -710,7 +711,9 @@ export function createUiCalling(opts: UiCallingOptions) {
         const info = toErrorInfo(err);
         // resolve runs on every load and after every event: one report per code, not one per run.
         const previous = await store.listEvents({ sessionId: session.id });
-        if (previous.some((e) => e.kind === "error" && (e.payload as { code?: string }).code === info.code)) return;
+        // One recorded quietly told the agent nothing, unless errors never wake it.
+        const told = (e: UiEvent) => e.wake || opts.wakeOnError === false;
+        if (previous.some((e) => e.kind === "error" && told(e) && (e.payload as { code?: string }).code === info.code)) return;
         await recordError(session, info, "partial", undefined, attempted);
       },
     };
@@ -893,16 +896,19 @@ export function createUiCalling(opts: UiCallingOptions) {
     onTheirWay.set(session.id, here);
     here.asking++;
     try {
-      for (;;) {
+      for (const until = Date.now() + 250; ; await new Promise((r) => setTimeout(r, 25))) {
         const { ended } = here;
         const stored = await countEvents({ sessionId: session.id });
-        // One ended while counting: it may be in neither number. Count again.
-        if (here.ended !== ended) continue;
-        if (stored + here.held >= maxEvents) return false;
-        here.held++;
-        held.by = session;
-        held.here = here;
-        return true;
+        if (stored >= maxEvents) return false;
+        // Those that ended while counting may not be in `stored`, so they're added.
+        if (stored + here.held + (here.ended - ended) < maxEvents) {
+          here.held++;
+          held.by = session;
+          held.here = here;
+          return true;
+        }
+        // Close to the limit, one stored a moment ago may have been counted twice: look again before refusing.
+        if (Date.now() >= until) return false;
       }
     } finally {
       here.asking--;
@@ -972,11 +978,22 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (files.length >= max) throw full();
       return files;
     };
-    for (let waited = false; ; waited = true) {
+    for (let wait = 0; ; ) {
       let files = await read();
-      // Stored by a version without places: they take the last ones.
-      const last = () => max - files.filter((f) => f.place === undefined).length;
-      for (let place = 0; place < last(); place++) {
+      // Files without a place (stored by an older version) or on one past the last (a `maxFiles` lowered since) each
+      // take one of the last places, which can leave another past the last.
+      const last = () => {
+        for (let end = max; ; ) {
+          const next = max - files.filter((f) => f.place === undefined || f.place >= end).length;
+          if (next >= end) return end;
+          end = next;
+        }
+      };
+      // From any of them, so uploads sent together don't all try the same ones first.
+      const places = last();
+      const start = Math.floor(Math.random() * Math.min(places, 100));
+      for (let i = 0; i < places; i++) {
+        const place = (start + i) % places;
         const taken = () => files.some((f) => f.place === place);
         const key = `ui-calling:place:${file.slot}:${place}`;
         if (taken() || !(await claim(session.id, key, opts.eventKeyStaleMs ?? 2 * 60_000))) continue;
@@ -985,7 +1002,7 @@ export function createUiCalling(opts: UiCallingOptions) {
           files = await read();
           if (taken() || place >= last()) continue;
           // The link may have ended while waiting.
-          if (waited) usable(await store.getSession(session.id), "Unknown link");
+          if (wait) usable(await store.getSession(session.id), "Unknown link");
           const placed = { ...file, place };
           await store.putFile!(placed, bytes);
           return placed;
@@ -994,7 +1011,8 @@ export function createUiCalling(opts: UiCallingOptions) {
         }
       }
       if (Date.now() >= until) throw atSession(new UiCallingError("in_progress", "Other files are still being stored", 409, true), session);
-      await new Promise((r) => setTimeout(r, 25));
+      wait = Math.min(wait ? wait * 2 : 50, 1_000);
+      await new Promise((r) => setTimeout(r, wait));
     }
   }
 
@@ -1139,7 +1157,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     } catch (err) {
       console.error("[ui-calling] claiming an error's wake failed", err);
     }
-    // Another is being stored, or was, and wakes the agent.
+    // Another was stored and woke the agent, or is being stored and will. If that one fails, the next error with this
+    // code wakes it: this one is recorded, and the agent reads it on its next turn.
     if (!claimed) return save(false);
     try {
       const event = await save(!(await isRepeat()));
@@ -1841,7 +1860,7 @@ export function createUiCalling(opts: UiCallingOptions) {
         at: new Date().toISOString(),
       };
       try {
-        const max = slot.maxFiles ?? 1;
+        const max = limit(slot.maxFiles, 1);
         await putInSlot(session, max, () => reject("too_many_files", `This slot holds up to ${max} files`), file, input.bytes);
       } catch (err) {
         // Nothing was stored, so a retry may store it.

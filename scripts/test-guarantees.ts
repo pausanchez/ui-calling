@@ -826,6 +826,32 @@ async function verifyOddities() {
     assert.equal(s.seen.wakes, 7);
   });
 
+  await check("limits: without addToSession, a link's last event isn't refused, and a tap doesn't wait for other actions to end", async () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const s = bootLimits([uneven(without(new MemoryStore(), "addToSession"), seed, 10)], { maxEventsPerSession: 10 });
+      const { t } = await s.link();
+      assert.deepEqual(await burst(10, () => s.emit(t, "step"), 3), { ok: 10 }, `seed ${seed}`);
+    }
+    const s = bootLimits([slow(without(new MemoryStore(), "addToSession"))]);
+    const { t } = await s.link();
+    let ended = 0;
+    const others = burst(100, async () => (await s.emit(t, "step"), ended++, "ok"), 10);
+    await sleep(300);
+    const before = ended;
+    await s.emit(t, "step");
+    assert.ok(ended - before < 25, `${ended - before} others ended first`);
+    await others;
+  });
+
+  await check("limits: a maxFiles that isn't a number holds one file", async () => {
+    const odd = defineSurface({ name: "odd", description: "Odd.", input: z.object({}), data: z.object({}), events: {}, files: { photos: { accept: ["image/*"], maxBytes: 10_000, maxFiles: NaN } } });
+    const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [implement(odd, { resolve: async () => ({}), summarize: () => "" })] });
+    const t = (await ui.call("show_odd", {}, who)).url.split("/s/")[1]!;
+    const put = () => ui.upload(t, "photos", { name: "p.png", type: "image/png", bytes: pngBytes() });
+    await put();
+    await assert.rejects(put, { reason: "too_many_files" });
+  });
+
   await check("limits: a store without addToSession gets no new field or write on its sessions", async () => {
     const writes: unknown[] = [];
     const inner = new MemoryStore();
@@ -1341,7 +1367,7 @@ const noteScreen = defineSurface({
 
 function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   const seen = { runs: 0, wakes: 0 };
-  const behave = { loads: true, run: async (_ctx: SurfaceContext): Promise<unknown> => sleep(5) };
+  const behave = { loads: true, partial: undefined as unknown, run: async (_ctx: SurfaceContext): Promise<unknown> => sleep(5) };
   const uis = stores.map((store) =>
     createUiCalling({
       baseUrl: "https://ui.example.com",
@@ -1349,7 +1375,8 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
       onEvent: (e) => void (e.wake && seen.wakes++),
       surfaces: [
         implement(noteScreen, {
-          resolve: async () => {
+          resolve: async (_input, ctx) => {
+            if (behave.partial) await ctx.reportError(behave.partial);
             if (!behave.loads) throw new SurfaceError("orders_down", "Orders are down");
             return {};
           },
@@ -1540,8 +1567,9 @@ async function limitsWhenUneven(name: string, fresh: Fresh) {
   ] as const;
   for (const [how, boot] of ways) await check(`${name}: whatever order the store answers in, one code wakes the agent once, and the limits hold (${how})`, async () => {
     const { store, another } = await fresh();
+    const other = another(); // one for all the seeds: on a server, each is a pool of connections
     const run = async (seed: number) => {
-      const s = bootLimits(boot(store, another(), seed), { maxEventsPerSession: 12 });
+      const s = bootLimits(boot(store, other, seed), { maxEventsPerSession: 12 });
       const { t, id } = await s.link();
       s.behave.run = down;
       await burst(2 + (seed % 4), (i) => s.emit(t, "step", i));
@@ -1569,6 +1597,48 @@ async function limitsWhenUneven(name: string, fresh: Fresh) {
     const { t, id } = await s.link();
     for (const n of [1, 2]) await store.putFile!({ id: `old-${n}-${id}`, sessionId: id, slot: "photos", name: "p.png", type: "image/png", size: 16, at: new Date().toISOString() }, pngBytes());
     assert.deepEqual(await burst(6, (i) => s.upload(t, i)), { ok: 1, too_many_files: 5 });
+
+    // Beside a newer file on a place the old ones would have, or past a limit that's lower since.
+    for (const held of [[2, undefined], [4], [4, 2]]) {
+      const { t, id } = await s.link();
+      for (const place of held) await store.putFile!({ id: `held-${place}-${id}`, sessionId: id, slot: "photos", name: "p.png", type: "image/png", size: 16, at: new Date().toISOString(), ...(place === undefined ? {} : { place }) }, pngBytes());
+      assert.deepEqual(await burst(8, (i) => s.upload(t, i)), { ok: 3 - held.length, too_many_files: 5 + held.length }, String(held));
+    }
+  });
+
+  await check(`${name}: part of a screen that couldn't load is heard about, though a quiet report of it came first`, async () => {
+    const { store } = await fresh();
+    const s = bootLimits([store]);
+    const { t, id } = await s.link();
+    // What's left when the load that would have woken the agent died before storing its event.
+    await store.appendEvent({ id: `quiet-${id}`, sessionId: id, conversationId: who.conversationId, subject: who.subject, surface: "note", type: "error", kind: "error", payload: { source: "partial", code: "carrier_down" }, description: "Part of the screen couldn't load", at: new Date().toISOString(), wake: false });
+    s.behave.partial = new SurfaceError("carrier_down", "The carrier is down");
+    for (let i = 0; i < 3; i++) await s.open(t);
+    assert.equal(s.seen.wakes, 1);
+    assert.equal((await store.listEvents({ sessionId: id })).length, 2);
+  });
+
+  await check(`${name}: uploads waiting for a place don't hammer the store`, async () => {
+    const { store } = await fresh();
+    const calls = { n: 0 };
+    const reached = gate();
+    let puts = 0;
+    const hung = new Proxy(store, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== "function") return v;
+        if (prop === "putFile") return () => (++puts === 3 && reached.open(), new Promise(() => {}));
+        return (...args: unknown[]) => (calls.n++, v.apply(target, args));
+      },
+    });
+    const s = bootLimits([hung]);
+    const { t } = await s.link();
+    for (let i = 0; i < 3; i++) void s.upload(t);
+    await reached.opened;
+    calls.n = 0;
+    void s.upload(t);
+    await sleep(1_500);
+    assert.ok(calls.n < 50, `${calls.n} calls in 1.5 s`);
   });
 
   await check(`${name}: an outage is heard about even when the failure that would have said so isn't stored and another is`, async () => {
@@ -1618,8 +1688,12 @@ async function limitsWhenUneven(name: string, fresh: Fresh) {
     });
     const s = bootLimits([hanging]);
     const { t, id } = await s.link();
-    const uploads = [0, 1, 2].map((i) => s.upload(t, i));
-    assert.deepEqual(await Promise.all(uploads.slice(1)), ["ok", "ok"]);
+    // Whichever is stored first never ends; the other two do.
+    const ended: string[] = [];
+    const two = gate();
+    for (const i of [0, 1, 2]) void s.upload(t, i).then((o) => ended.push(o) === 2 && two.open());
+    await two.opened;
+    assert.deepEqual(ended, ["ok", "ok"]);
     const files = await store.listFiles!(id);
     assert.equal(files.length, 2);
     await s.ui.deleteFile(t, files[0]!.id);

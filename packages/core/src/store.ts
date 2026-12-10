@@ -70,8 +70,8 @@ export interface UiStore {
    * return the new value, atomically. With `max`, only if the new value isn't over it: otherwise change nothing and
    * return undefined, as when there's no such session. The runtime takes an attempt from the limit with it *before*
    * checking a PIN, sending a code or running an action, so requests sent at once can't get past `maxVerifyAttempts` or
-   * `maxEventsPerSession`. Without it, the
-   * runtime reads, then writes, one at a time per session and instance, and warns. As with `live`, `updateSession`
+   * `maxEventsPerSession`. Without it, the limits hold within one instance, with a warning: attempts and codes are read,
+   * then written, one at a time per session, and events are counted in memory. As with `live`, `updateSession`
    * must never write back an older count.
    */
   addToSession?(id: string, counter: SessionCounter, by: number, max?: number): Promise<number | undefined>;
