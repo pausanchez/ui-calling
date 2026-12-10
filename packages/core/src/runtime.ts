@@ -896,7 +896,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     onTheirWay.set(session.id, here);
     here.asking++;
     try {
-      for (const until = Date.now() + 250; ; await new Promise((r) => setTimeout(r, 25))) {
+      for (let looks = 1, until = Date.now() + 250; ; looks++, await new Promise((r) => setTimeout(r, 25))) {
         const { ended } = here;
         const stored = await countEvents({ sessionId: session.id });
         if (stored >= maxEvents) return false;
@@ -907,8 +907,9 @@ export function createUiCalling(opts: UiCallingOptions) {
           held.here = here;
           return true;
         }
-        // Close to the limit, one stored a moment ago may have been counted twice: look again before refusing.
-        if (Date.now() >= until) return false;
+        // Close to the limit, one stored a moment ago may have been counted twice: look again before refusing,
+        // however long the store takes to answer.
+        if (looks >= 5 && Date.now() >= until) return false;
       }
     } finally {
       here.asking--;

@@ -832,6 +832,12 @@ async function verifyOddities() {
       const { t } = await s.link();
       assert.deepEqual(await burst(10, () => s.emit(t, "step"), 3), { ok: 10 }, `seed ${seed}`);
     }
+    // On a store so slow that one look takes longer than the time given to look again.
+    await Promise.all(Array.from({ length: 40 }, async (_, seed) => {
+      const s = bootLimits([uneven(without(new MemoryStore(), "addToSession"), seed + 1, 180)], { maxEventsPerSession: 10 });
+      const { t } = await s.link();
+      assert.deepEqual(await burst(10, () => s.emit(t, "step"), 3), { ok: 10 }, `slow, seed ${seed + 1}`);
+    }));
     const s = bootLimits([slow(without(new MemoryStore(), "addToSession"))]);
     const { t } = await s.link();
     let ended = 0;
