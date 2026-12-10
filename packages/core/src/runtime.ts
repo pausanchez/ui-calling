@@ -153,7 +153,8 @@ export type Verifier = {
   /**
    * Whether what the user typed proves they're `who.subject`. Keep your own lockout per person: the runtime only
    * limits attempts per link (`maxVerifyAttempts`), and a new link starts again. Return false for a wrong one, and
-   * throw only when you couldn't check (your directory is down): that attempt isn't counted.
+   * throw only when you couldn't check (your directory is down): that attempt isn't counted. Nor is one that takes
+   * longer than `verifyTimeoutMs`.
    */
   check(who: Who, typed: string): Promise<boolean>;
 };
@@ -349,6 +350,11 @@ export type UiCallingOptions = {
   verifier?: Verifier;
   /** Wrong PINs or codes one link accepts before it locks and the agent is told. Default 5. */
   maxVerifyAttempts?: number;
+  /**
+   * How long the `verifier` may take to check a PIN or code. After it the screen is told to try again and the attempt
+   * isn't counted. Default 30000.
+   */
+  verifyTimeoutMs?: number;
 };
 
 export type TurnOptions = {
@@ -535,21 +541,29 @@ export function createUiCalling(opts: UiCallingOptions) {
   let warnedNoCount = false;
   /** Add to a session's counter, unless that goes over `max` (undefined, and nothing changes). */
   async function count(session: UiSession, counter: SessionCounter, by: number, max?: number): Promise<number | undefined> {
-    if (max === Infinity) max = undefined; // "no limit" isn't a number a database takes
-    if (store.addToSession) return store.addToSession(session.id, counter, by, max);
+    if (store.addToSession) {
+      const next = await store.addToSession(session.id, counter, by, max);
+      // Undefined is "over max" or "no such session". Adding 0 with no max tells them apart.
+      if (next !== undefined || max === undefined || (await store.addToSession(session.id, counter, 0)) !== undefined) return next;
+      if (!(await store.getSession(session.id))) throw new UiCallingError("not_found", "Unknown link");
+      throw new Error("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+    }
     if (!warnedNoCount) {
       warnedNoCount = true;
       console.warn("[ui-calling] The store has no addToSession, so the limits on PIN attempts and codes sent hold only within this process");
     }
     return oneAtATime(session.id, async () => {
       const current = await store.getSession(session.id);
-      const next = current && addWithin(current[counter], by, max);
+      if (!current) throw new UiCallingError("not_found", "Unknown link");
+      const next = addWithin(current[counter], by, max);
       if (next !== undefined) await store.updateSession(session.id, { [counter]: next });
       return next;
     });
   }
 
-  const maxVerifyAttempts = opts.maxVerifyAttempts ?? 5;
+  // A whole number a database column takes, whatever "no limit" was written as (Infinity, MAX_SAFE_INTEGER).
+  const maxVerifyAttempts = Math.min(Math.ceil(opts.maxVerifyAttempts ?? 5), 2 ** 31 - 1);
+  const verifyTimeoutMs = opts.verifyTimeoutMs ?? 30_000;
   const needsVerify = (session: UiSession) => Boolean(impls.get(session.surface)?.surface.verify && !session.verifiedAt);
   /** A session the user may act on: verified, when its surface asks for it. */
   async function verifiedSession(token: string) {
@@ -557,6 +571,64 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (needsVerify(session)) throw atSession(new UiCallingError("verification_required", "Verify first"), session);
     return session;
   }
+  const tooManyAttempts = (session: UiSession) => atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
+
+  /**
+   * Take one of the link's attempts before checking what was typed, so requests sent at once share them. Taken ones
+   * (`verifyChecks`) and wrong ones (`verifyFailures`) are counted apart: only wrong ones lock the link or show on the
+   * screen, so someone reloading while their PIN is checked isn't told they're out of tries. Throws when none is free;
+   * false when the link was verified meanwhile.
+   */
+  async function takeAttempt(session: UiSession): Promise<boolean> {
+    if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+    if ((session.verifyChecks ?? 0) < maxVerifyAttempts) {
+      // Before taking it: whoever finds none free must see that one was just taken.
+      await store.updateSession(session.id, { verifyTriedAt: new Date().toISOString() });
+      if ((await count(session, "verifyChecks", 1, maxVerifyAttempts)) !== undefined) return true;
+    }
+    const now = await store.getSession(session.id);
+    if (!now) throw new UiCallingError("not_found", "Unknown link");
+    if (!needsVerify(now)) return false;
+    // Nothing has been checked for longer than a check can take, so the ones not answered died with their instance.
+    // They count as wrong: otherwise the link would neither open nor lock.
+    if ((now.verifyChecks ?? 0) >= maxVerifyAttempts && Date.now() - Date.parse(now.verifyTriedAt ?? now.createdAt) > 2 * verifyTimeoutMs) {
+      while (!(await wrongAttempt(now)));
+      throw tooManyAttempts(session);
+    }
+    if ((now.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+    throw atSession(new UiCallingError("in_progress", "Another attempt is still being checked", 409, true), session);
+  }
+
+  /** Count a wrong attempt. True when the link is locked; only the one that locks it tells the agent. */
+  async function wrongAttempt(session: UiSession): Promise<boolean> {
+    const wrong = await count(session, "verifyFailures", 1, maxVerifyAttempts);
+    if (wrong === undefined) return true;
+    const locked = wrong === maxVerifyAttempts;
+    await recordError(
+      session,
+      locked
+        ? { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
+        : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
+      "action",
+      "verify",
+      "verify their identity",
+    );
+    return locked;
+  }
+
+  /** The verifier's answer, or an error after `verifyTimeoutMs`: one that hangs must not keep the user's attempts. */
+  async function checkTyped(session: UiSession, typed: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, fail) => {
+      timer = setTimeout(() => fail(atSession(new UiCallingError("upstream_error", "The PIN or code couldn't be checked in time", 502, true, "verifier_timeout"), session)), verifyTimeoutMs);
+    });
+    try {
+      return await Promise.race([opts.verifier!.check(session, typed), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const verifyPrompt = (session: UiSession) => ({ kind: opts.verifier!.kind, attemptsLeft: Math.max(0, maxVerifyAttempts - (session.verifyFailures ?? 0)) });
 
   function atSession(err: UiCallingError, session: UiSession) {
@@ -1578,9 +1650,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     async sendCode(token: string): Promise<{ hint?: string }> {
       const session = await sessionFor(token);
       if (!needsVerify(session) || !opts.verifier?.send) return {};
-      if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) {
-        throw atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
-      }
+      if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
       // Counted before sending, so requests at once can't send more. One that fails stays counted: it may have gone out.
       if ((await count(session, "verifySends", 1, MAX_CODES_PER_LINK)) === undefined) {
         throw atSession(new UiCallingError("refused", "No more codes for this link", 422, false, "too_many_codes"), session);
@@ -1607,39 +1677,20 @@ export function createUiCalling(opts: UiCallingOptions) {
     async verify(token: string, typed: string) {
       const session = await sessionFor(token);
       if (!needsVerify(session)) return api.open(token);
-      const tooMany = () => atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
-      // The attempt is taken before checking: many requests at once get `maxVerifyAttempts` checks between them, not
-      // one each. A locked link stays locked: its screen still loads, to say so (`attemptsLeft: 0`).
-      const used = await count(session, "verifyFailures", 1, maxVerifyAttempts);
-      if (used === undefined) throw tooMany();
+      if (!(await takeAttempt(session))) return api.open(token);
       let ok: boolean;
       try {
         // What the user typed goes to the verifier only: bounded, never stored or shown to the agent.
-        ok = typed.length > 0 && typed.length <= 64 && (await opts.verifier!.check(session, typed.trim()));
+        ok = typed.length > 0 && typed.length <= 64 && (await checkTyped(session, typed.trim()));
+        if (ok) await store.updateSession(session.id, { verifiedAt: new Date().toISOString() });
       } catch (err) {
-        // The verifier couldn't tell (it's down): the user didn't get it wrong, so the attempt is theirs again.
-        await count(session, "verifyFailures", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));
+        // The verifier couldn't tell, or the right answer couldn't be stored: not the user's mistake, so the attempt
+        // is theirs again.
+        await count(session, "verifyChecks", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));
         throw err;
       }
-      if (ok) {
-        // The attempt isn't given back: nothing reads the count once the link is verified.
-        await store.updateSession(session.id, { verifiedAt: new Date().toISOString() });
-        return api.open(token);
-      }
-      // Only the attempt that used up the last one says it locked, so the agent hears once. Not when another one sent
-      // at once got it right, or was given back, meanwhile.
-      const now = used >= maxVerifyAttempts ? await store.getSession(session.id) : undefined;
-      const locked = Boolean(now && needsVerify(now) && (now.verifyFailures ?? 0) >= maxVerifyAttempts);
-      await recordError(
-        session,
-        locked
-          ? { code: "verification_locked", message: `Wrong PIN or code ${used} times; this link is locked`, retryable: false }
-          : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
-        "action",
-        "verify",
-        "verify their identity",
-      );
-      if (locked) throw tooMany();
+      if (ok) return api.open(token);
+      if (await wrongAttempt(session)) throw tooManyAttempts(session);
       throw atSession(new UiCallingError("refused", "Wrong PIN or code", 422, true, "wrong_code"), session);
     },
 

@@ -145,7 +145,7 @@ export function mergeLive(current: LiveState | undefined, patch: Record<string, 
 }
 
 /** The session's counters that `addToSession` adds to. */
-export type SessionCounter = "verifyFailures" | "verifySends";
+export type SessionCounter = "verifyChecks" | "verifyFailures" | "verifySends";
 
 /** A counter after adding `by`, or undefined when that's over `max`: what `addToSession` returns. */
 export function addWithin(current: number | undefined, by: number, max?: number): number | undefined {

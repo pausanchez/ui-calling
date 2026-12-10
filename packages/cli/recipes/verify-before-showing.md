@@ -57,7 +57,7 @@ export const twilioVerifier: Verifier = {
 };
 ```
 
-On a trial account, Twilio Verify only texts numbers verified in its console. `check` gets `who.subject`: look up the person the chat is linked to and compare against theirs, never a shared value. Keep a lockout per person in your verifier; the runtime only counts per link. Return `false` for a wrong code, and throw only when you couldn't check (your directory is down): the user gets that attempt back.
+On a trial account, Twilio Verify only texts numbers verified in its console. `check` gets `who.subject`: look up the person the chat is linked to and compare against theirs, never a shared value. Keep a lockout per person in your verifier; the runtime only counts per link. Return `false` for a wrong code, and throw only when you couldn't check (your directory is down): the user gets that attempt back, as when `check` takes longer than `verifyTimeoutMs` (30 seconds).
 
 WhatsApp can't send an authentication template to a BSUID, so on WhatsApp a code goes by SMS or email, or you use a PIN.
 
