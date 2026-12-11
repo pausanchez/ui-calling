@@ -54,6 +54,47 @@ async function contract(name: string, store: UiStore) {
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(await store.claimEventKey!("s-k", "key-3", 5), { status: "claimed" }, "an unfinished claim goes stale");
   });
+  await check(`${name}: a claim belongs to its holder: only it renews it or frees it, and finishing holds for everyone`, async () => {
+    const claim = (key: string, staleMs: number, holder?: string) => store.claimEventKey!("s-h", key, staleMs, holder);
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "claimed" });
+    assert.deepEqual(await claim("key-1", 60_000, "b"), { status: "running" });
+    assert.deepEqual(await claim("key-1", 60_000), { status: "running" }, "nor someone without a name");
+    await pause(60);
+    assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "claimed" }, "its holder renews it");
+    assert.deepEqual(await claim("key-1", 50, "b"), { status: "running" }, "renewed: not stale any more");
+    await store.releaseEventKey!("s-h", "key-1", "b");
+    assert.deepEqual(await claim("key-1", 60_000, "c"), { status: "running" }, "another holder can't free it");
+    await pause(20);
+    assert.deepEqual(await claim("key-1", 5, "b"), { status: "claimed" }, "stale: taken over");
+    await store.releaseEventKey!("s-h", "key-1", "a");
+    assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "running" }, "the one that lost it neither frees nor renews it");
+    await store.releaseEventKey!("s-h", "key-1", "b");
+    assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "claimed" });
+    await store.finishEventKey!("s-h", "key-1", "ev-1");
+    assert.deepEqual(await claim("key-1", 0, "a"), { status: "done", eventId: "ev-1" }, "done, for its holder too");
+    await store.releaseEventKey!("s-h", "key-1", "a");
+    assert.deepEqual(await claim("key-1", 0, "b"), { status: "done", eventId: "ev-1" });
+    // Finished after someone else took it and freed it: it still ran.
+    await store.finishEventKey!("s-h", "key-2", "ev-2");
+    assert.deepEqual(await claim("key-2", 0, "b"), { status: "done", eventId: "ev-2" });
+    // How old is too old is each caller's: the store keeps when a key was claimed, not when it expires.
+    await claim("key-age", 2 ** 31 - 1, "a");
+    await pause(20);
+    assert.deepEqual(await claim("key-age", 2 ** 31 - 1, "b"), { status: "running" });
+    assert.deepEqual(await claim("key-age", 5, "b"), { status: "claimed" });
+    // No event, and nothing of the holder's shows.
+    await claim("key-3", 60_000, "a");
+    await store.finishEventKey!("s-h", "key-3", undefined);
+    assert.deepEqual(await claim("key-3", 0, "b"), { status: "done" });
+    // Claimed without a name (an older runtime): anyone frees it.
+    await claim("key-4", 60_000);
+    assert.deepEqual(await claim("key-4", 60_000), { status: "running" });
+    await store.releaseEventKey!("s-h", "key-4");
+    assert.deepEqual(await claim("key-4", 60_000), { status: "claimed" });
+    await store.releaseEventKey!("s-h", "key-4", "a");
+    assert.deepEqual(await claim("key-4", 60_000), { status: "claimed" }, "by someone with a name too: a wrapper may have dropped it from the claim");
+  });
   await check(`${name}: sessions by token hash and id, partial updates, status queries`, async () => {
     const a = session("s-a");
     await store.createSession(a, "hash-a");

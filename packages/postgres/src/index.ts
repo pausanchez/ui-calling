@@ -195,23 +195,29 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
 
     // One statement claims the key: when it's new, or when a claim that never finished went stale. An upsert that
     // updates nothing returns no row, so what holds the key is read after.
-    async claimEventKey(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim> {
+    // Until a key is done, event_id keeps the claim's holder: no new column, so tables made before holders still work.
+    async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
       const r = await q(
-        `INSERT INTO ui_event_keys (session_id, key, claimed_at) VALUES ($1, $2, now())
-         ON CONFLICT (session_id, key) DO UPDATE SET claimed_at = excluded.claimed_at
-         WHERE NOT ui_event_keys.done AND ui_event_keys.claimed_at <= now() - $3 * interval '1 millisecond'
+        `INSERT INTO ui_event_keys (session_id, key, claimed_at, event_id) VALUES ($1, $2, now(), $4)
+         ON CONFLICT (session_id, key) DO UPDATE SET claimed_at = excluded.claimed_at, event_id = excluded.event_id
+         WHERE NOT ui_event_keys.done
+           AND (ui_event_keys.claimed_at <= now() - $3 * interval '1 millisecond' OR ui_event_keys.event_id = excluded.event_id)
          RETURNING 1`,
-        [sessionId, key, staleMs],
+        [sessionId, key, staleMs, holder ?? null],
       );
       if (r.rows.length) return { status: "claimed" };
       const row = (await q("SELECT done, event_id FROM ui_event_keys WHERE session_id = $1 AND key = $2", [sessionId, key])).rows[0];
       return row?.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
     },
     async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
-      await q("UPDATE ui_event_keys SET done = true, event_id = $3 WHERE session_id = $1 AND key = $2", [sessionId, key, eventId ?? null]);
+      await q(
+        `INSERT INTO ui_event_keys (session_id, key, claimed_at, done, event_id) VALUES ($1, $2, now(), true, $3)
+         ON CONFLICT (session_id, key) DO UPDATE SET done = true, event_id = excluded.event_id`,
+        [sessionId, key, eventId ?? null],
+      );
     },
-    async releaseEventKey(sessionId: string, key: string) {
-      await q("DELETE FROM ui_event_keys WHERE session_id = $1 AND key = $2 AND NOT done", [sessionId, key]);
+    async releaseEventKey(sessionId: string, key: string, holder?: string) {
+      await q("DELETE FROM ui_event_keys WHERE session_id = $1 AND key = $2 AND NOT done AND ($3::text IS NULL OR event_id IS NULL OR event_id = $3)", [sessionId, key, holder ?? null]);
     },
 
     // The database's clock, not each instance's: leases mean the same thing on every machine.

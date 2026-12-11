@@ -46,6 +46,31 @@ export function uneven<S extends UiStore>(inner: S, seed: number, ms = 6): S {
   });
 }
 
+/** The same store until `die()`: from then on nothing it's asked is done or answered, as when an instance dies with requests in flight. */
+export function mortal<S extends UiStore>(inner: S): { store: S; die(): void } {
+  let dead = false;
+  const store = new Proxy(inner, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]) => (dead ? new Promise(() => {}) : v.apply(target, args));
+    },
+  });
+  return { store, die: () => void (dead = true) };
+}
+
+/** A custom store written before claims had a holder: it takes the arguments it knew, and ignores the rest. */
+export function withoutHolders<S extends UiStore>(inner: S): S {
+  return new Proxy(inner, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== "function") return v;
+      const known = prop === "claimEventKey" ? 3 : prop === "releaseEventKey" ? 2 : undefined;
+      return (...args: unknown[]) => v.apply(target, args.slice(0, known));
+    },
+  });
+}
+
 /** The same store without some of its optional operations: what the runtime does with a custom store that lacks them. */
 export function without<S extends UiStore>(inner: S, ...ops: (keyof UiStore)[]): S {
   return new Proxy(inner, {
