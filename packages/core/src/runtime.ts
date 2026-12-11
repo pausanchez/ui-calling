@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { isSniffable, sniffType } from "./sniff";
 import { acceptsType, isZodObject, liveInput, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
-import { MemoryStore, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
+import { MemoryStore, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type EventKeyClaim, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
   SurfaceError,
@@ -76,6 +76,9 @@ const EVENT_KEY = /^[A-Za-z0-9_-]{8,64}$/;
 const OPENED_KEY = "ui-calling:opened";
 /** How long a load waits for another load recording the link's first open. */
 const OPEN_WAIT_MS = 2_000;
+
+/** How many times `eventKeyStaleMs` an attempt still running keeps renewing its key: past that, it's taken for hung. */
+const MAX_RENEWED = 5;
 
 const UNCHANGED = Symbol("ui-calling.unchanged");
 /** What `ctx.unchanged()` returns: a handler's way to say the event changed nothing. */
@@ -327,9 +330,10 @@ export type UiCallingOptions = {
   /** Events one link may record before the screen gets 429s. Default 500. */
   maxEventsPerSession?: number;
   /**
-   * How long a claimed event key may go unfinished before a retry runs the action again: the instance running it
-   * died, or the store failed after the handler ran. Also how long an upload that never ended keeps its place in a
-   * slot. Longer than your slowest handler and your slowest upload to the store. Default 2 minutes.
+   * How long until a retry runs an action again when the instance running it died, or the store failed after the
+   * handler ran. Also how long an upload lost that way keeps its place in a slot. A handler or an upload still running
+   * renews its key every third of this, so it can take longer; past 5 times this it's taken for hung, and a retry runs.
+   * Default 2 minutes.
    */
   eventKeyStaleMs?: number;
   /**
@@ -551,20 +555,62 @@ export function createUiCalling(opts: UiCallingOptions) {
   /** Whether the store can claim a key, so of several instances only one does something. */
   const hasClaims = Boolean(store.claimEventKey && store.finishEventKey && store.releaseEventKey);
 
-  // Claims on a store without them: this process's own.
-  const localClaims = new Map<string, number>();
-  /** Claim a key of the runtime's own for a session. False while someone else holds it and `staleMs` hasn't passed. */
-  async function claim(sessionId: string, key: string, staleMs: number): Promise<boolean> {
-    if (hasClaims) return (await store.claimEventKey!(sessionId, key, staleMs)).status === "claimed";
-    const since = localClaims.get(`${sessionId} ${key}`);
-    if (since !== undefined && since > Date.now() - staleMs) return false;
-    localClaims.set(`${sessionId} ${key}`, Date.now());
-    return true;
-  }
-  /** Free a claim. If this fails, it goes stale. */
-  async function unclaim(sessionId: string, key: string) {
-    if (hasClaims) await store.releaseEventKey!(sessionId, key).catch((err) => console.error("[ui-calling] releaseEventKey failed", err));
-    else localClaims.delete(`${sessionId} ${key}`);
+  // Where the runtime's own claims are kept: on a store without claims, they hold within this process.
+  const keys = (hasClaims ? store : new MemoryStore()) as Required<Pick<UiStore, "claimEventKey" | "finishEventKey" | "releaseEventKey">>;
+  /**
+   * Claim a key for a session, in this attempt's own name: another attempt that takes it later can't lose it to this
+   * one. While the work goes on the claim is renewed, so a slow handler keeps its key and only a dead instance's goes
+   * stale. `stop` (or `finish`, or `release`) when the work ends, however it ends.
+   */
+  async function claimKey(sessionId: string, key: string, { staleMs = eventKeyStaleMs, renew = true } = {}): Promise<Claim> {
+    const holder = randomId(12);
+    const started = Date.now();
+    // When it was last ours for sure. Taken before asking, so it never looks fresher here than in the store.
+    let since = started;
+    const found = await keys.claimEventKey(sessionId, key, staleMs, holder);
+    if (found.status !== "claimed") return found;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let renewing: Promise<void> | undefined;
+    let over = !renew;
+    const stop = () => {
+      over = true;
+      clearTimeout(timer);
+    };
+    const renewOnce = async () => {
+      const asked = Date.now();
+      try {
+        const now = await keys.claimEventKey(sessionId, key, staleMs, holder);
+        if (now.status === "claimed") since = asked;
+      } catch (err) {
+        console.error("[ui-calling] couldn't renew an event key", err);
+      }
+      again();
+    };
+    const again = () => {
+      if (over) return;
+      if (Date.now() - started >= staleMs * MAX_RENEWED) {
+        return console.warn(`[ui-calling] "${key}" has run for ${Date.now() - started} ms without ending: from now on a retry may run it again`);
+      }
+      timer = setTimeout(() => void (renewing = renewOnce()), Math.max(1, staleMs / 3));
+      (timer as { unref?: () => void }).unref?.();
+    };
+    again();
+    return {
+      status: "claimed",
+      stop,
+      async finish(eventId) {
+        stop();
+        await keys.finishEventKey(sessionId, key, eventId);
+      },
+      async release() {
+        stop();
+        // One on its way would claim it again after it's freed.
+        await renewing;
+        // Gone stale: anyone can take it already, and a store that ignores `holder` would free the claim of whoever did.
+        if (Date.now() - since >= staleMs) return;
+        await keys.releaseEventKey(sessionId, key, holder).catch((err) => console.error("[ui-calling] releaseEventKey failed", err));
+      },
+    };
   }
 
   let warnedNoCount = false;
@@ -598,6 +644,7 @@ export function createUiCalling(opts: UiCallingOptions) {
   const maxVerifyAttempts = limit(opts.maxVerifyAttempts, 5);
   const maxEvents = limit(opts.maxEventsPerSession, 500);
   const maxWakes = limit(opts.maxWakesPerMinute, 6);
+  const eventKeyStaleMs = limit(opts.eventKeyStaleMs, 2 * 60_000);
   // No limit is 0, as anything a timer can't hold: setTimeout fires at once for those.
   const timeoutMs = opts.verifyTimeoutMs ?? 30_000;
   const verifyTimeoutMs = timeoutMs > 0 && timeoutMs < 2 ** 31 ? timeoutMs : 0;
@@ -949,13 +996,12 @@ export function createUiCalling(opts: UiCallingOptions) {
     // One key per wake allowed, each free again after a minute: however many ask at once, only `maxWakes` get one.
     const n = await recent();
     let wake = false;
-    let key: string | undefined;
+    let own: Claim | undefined;
     try {
-      for (let i = 0; n < maxWakes && i < maxWakes && !key; i++) {
-        const next = `ui-calling:wake:${(n + i) % maxWakes}`;
-        if (await claim(session.id, next, 60_000)) key = next;
+      for (let i = 0; n < maxWakes && i < maxWakes && own?.status !== "claimed"; i++) {
+        own = await claimKey(session.id, `ui-calling:wake:${(n + i) % maxWakes}`, { staleMs: 60_000, renew: false });
       }
-      wake = key !== undefined;
+      wake = own?.status === "claimed";
     } catch (err) {
       // The action already ran: it's recorded, and the agent woken by what was counted.
       console.error("[ui-calling] claiming a wake failed", err);
@@ -964,7 +1010,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     try {
       return await record(session, { ...e, wake }, held);
     } catch (err) {
-      if (key) await unclaim(session.id, key);
+      if (own?.status === "claimed") await own.release();
       throw err;
     }
   }
@@ -999,8 +1045,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       for (let i = 0; i < places; i++) {
         const place = (start + i) % places;
         const taken = () => files.some((f) => f.place === place);
-        const key = `ui-calling:place:${file.slot}:${place}`;
-        if (taken() || !(await claim(session.id, key, opts.eventKeyStaleMs ?? 2 * 60_000))) continue;
+        if (taken()) continue;
+        const own = await claimKey(session.id, `ui-calling:place:${file.slot}:${place}`);
+        if (own.status !== "claimed") continue;
         try {
           // Whoever held it may have stored its file since the list was read.
           files = await read();
@@ -1011,7 +1058,7 @@ export function createUiCalling(opts: UiCallingOptions) {
           await store.putFile!(placed, bytes);
           return placed;
         } finally {
-          await unclaim(session.id, key);
+          await own.release();
         }
       }
       if (Date.now() >= until) throw atSession(new UiCallingError("in_progress", "Other files are still being stored", 409, true), session);
@@ -1156,22 +1203,22 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (opts.wakeOnError === false || (source === "action" && info.refused)) return save(false);
     if (!hasClaims) return oneAtATime(`errors:${session.id}`, async () => save(!(await isRepeat())));
     const key = fromScreen ? "ui-calling:error:screen" : `ui-calling:error:server:${String(info.code).slice(0, 200)}`;
-    let claimed = true;
+    let own: Claim | undefined;
     try {
-      claimed = await claim(session.id, key, opts.eventKeyStaleMs ?? 2 * 60_000);
+      own = await claimKey(session.id, key);
     } catch (err) {
       console.error("[ui-calling] claiming an error's wake failed", err);
     }
     // Another was stored and woke the agent, or is being stored and will. If that one fails, the next error with this
     // code wakes it: this one is recorded, and the agent reads it on its next turn.
-    if (!claimed) return save(false);
+    if (own && own.status !== "claimed") return save(false);
     try {
       const event = await save(!(await isRepeat()));
-      await store.finishEventKey!(session.id, key, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+      await own?.finish(event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
       return event;
     } catch (err) {
       // Not stored, so the agent wasn't woken: the next one does it.
-      await unclaim(session.id, key);
+      await own?.release();
       throw err;
     }
   }
@@ -1335,9 +1382,9 @@ export function createUiCalling(opts: UiCallingOptions) {
    * snapshot what they saw. So a load is the first open until an `opened` event is stored, and one load at a time
    * may record it (a claim, like an action's key). `t: undefined`: another load is recording it right now.
    */
-  async function firstOpen(session: UiSession): Promise<{ t?: LifecycleEvent; claimed?: boolean }> {
+  async function firstOpen(session: UiSession, held: HeldEvent): Promise<{ t?: LifecycleEvent; own?: OwnClaim }> {
     const openedAt = new Date().toISOString();
-    if (!store.claimEventKey || !store.finishEventKey || !store.releaseEventKey) {
+    if (!hasClaims) {
       // Without claims the move is the lock; a link marked opened with no `opened` stored opens again (two tabs
       // loading at that moment may then both record it).
       if (await moveSession(session.id, "sent", { status: "opened", openedAt })) return { t: "opened" };
@@ -1345,22 +1392,23 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
     const until = Date.now() + OPEN_WAIT_MS;
     for (;;) {
-      const claim = await store.claimEventKey(session.id, OPENED_KEY, opts.eventKeyStaleMs ?? 2 * 60_000);
+      const claim = await claimKey(session.id, OPENED_KEY);
       if (claim.status === "done") return { t: "returned" };
       if (claim.status === "claimed") {
+        held.key = claim;
         try {
           // Stored, but the write answered an error: done, not a second first open.
           if (await hasOpened(session.id)) {
-            await store.finishEventKey(session.id, OPENED_KEY, undefined);
+            await claim.finish();
             return { t: "returned" };
           }
           // Already opened when an earlier try's event wasn't stored: it stays as it is.
           await moveSession(session.id, "sent", { status: "opened", openedAt });
         } catch (err) {
-          await store.releaseEventKey(session.id, OPENED_KEY).catch(() => {});
+          await claim.release();
           throw err;
         }
-        return { t: "opened", claimed: true };
+        return { t: "opened", own: claim };
       }
       // Another load is recording it: wait for how that ends, so this one is `returned` after it, or the first open.
       if (Date.now() >= until) return {};
@@ -1373,6 +1421,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     try {
       return await runEvent(token, type, rawPayload, key, seen, held);
     } finally {
+      // However it ended. One neither finished nor freed (the store failed after the handler ran) goes stale from here.
+      held.key?.stop();
       // Nothing was recorded: a repeat, `ctx.unchanged()`, or a store that failed.
       await giveBack(held);
     }
@@ -1401,7 +1451,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (!CLIENT_LIFECYCLE.has(type)) throw new UiCallingError("unknown_event", `${type} is server-only`);
       if (!(await takeEvent(session, held, stored))) throw tooMany();
       let t: LifecycleEvent | undefined = type as LifecycleEvent;
-      const first = t === "opened" ? await firstOpen(session) : undefined;
+      const first = t === "opened" ? await firstOpen(session, held) : undefined;
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
@@ -1427,13 +1477,13 @@ export function createUiCalling(opts: UiCallingOptions) {
           wake: t === "opened" && !late && opts.wakeOnOpen === true,
         }, held);
         recorded(held);
-        if (first?.claimed) await store.finishEventKey!(session.id, OPENED_KEY, event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
+        await first?.own?.finish(event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
         if (t === "opened") watchAbandon(session.id, session.surface);
         return { event, data: undefined };
       } catch (err) {
         // The first open wasn't stored: free it, so the next load is recorded as `opened`. If this write fails too,
         // the claim goes stale after `eventKeyStaleMs` and the same happens then.
-        if (first?.claimed) await store.releaseEventKey!(session.id, OPENED_KEY).catch(() => {});
+        await first?.own?.release();
         throw err;
       }
     }
@@ -1451,17 +1501,18 @@ export function createUiCalling(opts: UiCallingOptions) {
       : payload;
     // Claim the key before running anything: a retry that arrives while the first try is still running, or after
     // it finished, must not run the handler again.
-    const keyed = key !== undefined && store.claimEventKey ? key : undefined;
-    if (keyed) {
-      const claim = await store.claimEventKey!(session.id, keyed, opts.eventKeyStaleMs ?? 2 * 60_000);
+    let own: OwnClaim | undefined;
+    if (key !== undefined && hasClaims) {
+      const claim = await claimKey(session.id, key);
       if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
       if (claim.status === "done") {
         const event = claim.eventId ? (await store.listEvents({ sessionId: session.id })).find((e) => e.id === claim.eventId) : undefined;
-        trace(session, { step: "event.repeat", type, key: keyed, ...(event ? { eventId: event.id } : {}) });
+        trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
         const data = await ctxOf(session).resolve().catch(() => undefined);
         const live = await freshLive(session);
         return { event, data: shown(session, data, live), live: liveForScreen(live), repeat: true as const };
       }
+      held.key = own = claim;
     }
     // Every file ID the event points at must be this user's, before the handler runs: handlers don't check it
     // themselves. After the key, so a retry of an action that already ran gets its result even if a file is gone since.
@@ -1470,7 +1521,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       try {
         files = await eventFiles(session, def.files, payload as Record<string, unknown>, def.redact);
       } catch (err) {
-        if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+        await own?.release();
         throw err;
       }
     }
@@ -1478,7 +1529,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     try {
       if (!(await takeEvent(session, held, stored))) throw tooMany();
     } catch (err) {
-      if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+      await own?.release();
       throw err;
     }
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
@@ -1495,7 +1546,7 @@ export function createUiCalling(opts: UiCallingOptions) {
         console.warn(`[ui-calling] ${session.surface}: the ${type} handler threw "${err.code}", which the event's reasons don't list`);
       }
       // Nothing happened, so a retry may run it again.
-      if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+      await own?.release();
       // The intent still matters: the agent learns what the user tried and why it didn't happen.
       const info = toErrorInfo(err);
       await recordError(session, info, "action", type, safeDescribe(def, visible, type), held);
@@ -1509,7 +1560,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     finished(isUnchanged(data) ? "unchanged" : "ok");
     // The handler said nothing happened (a repeat): no event, no wake, just the screen's current data.
     if (isUnchanged(data)) {
-      if (keyed) await store.finishEventKey!(session.id, keyed, undefined);
+      await own?.finish();
       const raw = data.data ?? (await ctxOf(session).resolve().catch(() => undefined));
       const live = await freshLive(session);
       return { event: undefined, data: shown(session, raw, live), live: liveForScreen(live) };
@@ -1532,7 +1583,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     }, held);
     recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
-    if (keyed) await store.finishEventKey!(session.id, keyed, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+    await own?.finish(event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
     return { event, data: screen, live: liveForScreen(live) };
   }
 
@@ -1838,43 +1889,45 @@ export function createUiCalling(opts: UiCallingOptions) {
       // Claim the key before counting: a retry of a stored upload must get its file, not `too_many_files`. The key
       // is per slot, and a keyed upload's file ID comes from it, so a retry finds the file even when the first try
       // stored it and then died before recording the key as done.
-      const keyed = input.key !== undefined && store.claimEventKey ? `file:${slotName}:${input.key}` : undefined;
+      const keyed = input.key !== undefined && hasClaims ? `file:${slotName}:${input.key}` : undefined;
       const id = keyed ? await keyedFileId(session.id, keyed) : randomId(12);
-      if (keyed) {
-        const claim = await store.claimEventKey!(session.id, keyed, opts.eventKeyStaleMs ?? 2 * 60_000);
-        if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This upload is still being stored", 409, true), session);
-        const found = await store.getFile!(id);
-        const stored = found && found.file.sessionId === session.id && found.file.slot === slotName ? found.file : undefined;
-        if (claim.status === "done") {
-          // The user removed it since: this upload is over, and the screen already knows.
-          if (!stored) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
-          return fileRef(stored);
-        }
-        if (stored) {
-          await store.finishEventKey!(session.id, keyed, stored.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
-          return fileRef(stored);
-        }
-      }
-      const file: UiFile = {
-        id,
-        sessionId: session.id,
-        slot: slotName,
-        name: cleanFileName(input.name),
-        type,
-        size: input.bytes.byteLength,
-        at: new Date().toISOString(),
-      };
+      let own: OwnClaim | undefined;
       try {
+        if (keyed) {
+          const claim = await claimKey(session.id, keyed);
+          if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This upload is still being stored", 409, true), session);
+          if (claim.status === "claimed") own = claim;
+          const found = await store.getFile!(id);
+          const stored = found && found.file.sessionId === session.id && found.file.slot === slotName ? found.file : undefined;
+          if (claim.status === "done") {
+            // The user removed it since: this upload is over, and the screen already knows.
+            if (!stored) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
+            return fileRef(stored);
+          }
+          if (stored) {
+            await own?.finish(stored.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+            return fileRef(stored);
+          }
+        }
+        const file: UiFile = {
+          id,
+          sessionId: session.id,
+          slot: slotName,
+          name: cleanFileName(input.name),
+          type,
+          size: input.bytes.byteLength,
+          at: new Date().toISOString(),
+        };
         const max = limit(slot.maxFiles, 1);
         await putInSlot(session, max, () => reject("too_many_files", `This slot holds up to ${max} files`), file, input.bytes);
+        // The file is stored and the user gets it: a failure here only means a retry finds it by its ID.
+        await own?.finish(file.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+        return fileRef(file);
       } catch (err) {
         // Nothing was stored, so a retry may store it.
-        if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+        await own?.release();
         throw err;
       }
-      // The file is stored and the user gets it: a failure here only means a retry finds it by its ID.
-      if (keyed) await store.finishEventKey!(session.id, keyed, file.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
-      return fileRef(file);
     },
 
     /** A file uploaded through this link, with its bytes. Another link's file is `not_found`. */
@@ -2123,7 +2176,16 @@ type OnTheirWay = {
   asking: number;
 };
 /** One of a link's `maxEventsPerSession`, taken and not recorded yet. `id`: the event's, once it's being stored. */
-type HeldEvent = { by?: UiSession; here?: OnTheirWay; id?: string };
+type HeldEvent = {
+  by?: UiSession;
+  here?: OnTheirWay;
+  id?: string;
+  /** The request's own claim: on its action's key, or on the link's first open. */
+  key?: OwnClaim;
+};
+/** A key claimed by one attempt. `release` never throws: a claim that couldn't be freed goes stale. */
+type OwnClaim = { status: "claimed"; finish(eventId?: string): Promise<void>; release(): Promise<void>; stop(): void };
+type Claim = OwnClaim | Exclude<EventKeyClaim, { status: "claimed" }>;
 
 /** The store spreads another one whose `addToSession` looks for sessions where this one doesn't keep them. */
 class CountsElsewhere extends Error {

@@ -85,12 +85,17 @@ export interface UiStore {
    * Optional, all three together, and what makes a screen's retries safe. The screen sends a key with each action and
    * sends the same one when it retries. `claimEventKey` must be atomic: it claims the key for this session when no one
    * holds it, or when a claim that never finished is older than `staleMs` (the instance running it died); otherwise it
-   * says what it found. `finishEventKey` marks it done with the event it recorded (none for `ctx.unchanged()`), and
-   * `releaseEventKey` frees it after a failed action, so a retry runs it again. Without them, a retry runs twice.
+   * says what it found. `finishEventKey` marks it done with the event it recorded (none for `ctx.unchanged()`), whoever
+   * holds it and even if no one does: the action ran. `releaseEventKey` frees it after a failed action, so a retry runs
+   * it again. Without them, a retry runs twice.
+   *
+   * `holder` names the attempt, as in `acquireTurn`: claiming a key its holder already has renews it, and releasing
+   * frees only a claim of that holder's. The runtime renews a key while its handler runs. A store that ignores `holder`
+   * still works, but a handler slower than `staleMs` can then run twice at once.
    */
-  claimEventKey?(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim>;
+  claimEventKey?(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim>;
   finishEventKey?(sessionId: string, key: string, eventId: string | undefined): Promise<void>;
-  releaseEventKey?(sessionId: string, key: string): Promise<void>;
+  releaseEventKey?(sessionId: string, key: string, holder?: string): Promise<void>;
   /**
    * Optional. Lets the runtime re-arm abandon timers for screens left open across a restart, `ui.sweep()` find them,
    * and `ui.update(contract, { conversationId })` find a conversation's screens. Honor `conversationId` so that last
@@ -161,7 +166,7 @@ export class MemoryStore implements UiStore {
   private events: UiEvent[] = [];
   private files = new Map<string, { file: UiFile; bytes: Uint8Array }>();
   private turns = new Map<string, { holder: string; until: number }>();
-  private keys = new Map<string, { done: boolean; eventId?: string; at: number }>();
+  private keys = new Map<string, { done: boolean; eventId?: string; at: number; holder?: string }>();
 
   async createSession(session: UiSession, tokenHash: string) {
     this.sessions.set(session.id, session);
@@ -208,12 +213,13 @@ export class MemoryStore implements UiStore {
     this.events.push(event);
   }
 
-  async claimEventKey(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim> {
+  async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
     const k = `${sessionId}:${key}`;
     const found = this.keys.get(k);
     if (found?.done) return { status: "done", ...(found.eventId ? { eventId: found.eventId } : {}) };
-    if (found && found.at > Date.now() - staleMs) return { status: "running" };
-    this.keys.set(k, { done: false, at: Date.now() });
+    const mine = holder !== undefined && found?.holder === holder;
+    if (found && !mine && found.at > Date.now() - staleMs) return { status: "running" };
+    this.keys.set(k, { done: false, at: Date.now(), holder });
     return { status: "claimed" };
   }
 
@@ -221,9 +227,10 @@ export class MemoryStore implements UiStore {
     this.keys.set(`${sessionId}:${key}`, { done: true, eventId, at: Date.now() });
   }
 
-  async releaseEventKey(sessionId: string, key: string) {
+  async releaseEventKey(sessionId: string, key: string, holder?: string) {
     const k = `${sessionId}:${key}`;
-    if (!this.keys.get(k)?.done) this.keys.delete(k);
+    const found = this.keys.get(k);
+    if (found && !found.done && (holder === undefined || found.holder === holder)) this.keys.delete(k);
   }
 
   async countEvents(q: CountQuery) {

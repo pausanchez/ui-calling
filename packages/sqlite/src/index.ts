@@ -150,14 +150,18 @@ function open(path: string) {
       ON CONFLICT (conversation_id) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
       WHERE ui_turns.expires_at <= ? OR ui_turns.holder = excluded.holder`),
     releaseTurn: db.prepare("DELETE FROM ui_turns WHERE conversation_id = ? AND holder = ?"),
-    // One statement, like the lease: a key is claimed when it's new, or when a claim that never finished went stale.
+    // One statement, like the lease: a key is claimed when it's new, when a claim that never finished went stale, or
+    // again by its holder. Until a key is done, event_id keeps the holder: no new column, so a database made before
+    // holders needs no migration.
     claimKey: db.prepare(`
-      INSERT INTO ui_event_keys (session_id, key, claimed_at) VALUES (?, ?, ?)
-      ON CONFLICT (session_id, key) DO UPDATE SET claimed_at = excluded.claimed_at
-      WHERE ui_event_keys.done = 0 AND ui_event_keys.claimed_at <= ?`),
+      INSERT INTO ui_event_keys (session_id, key, claimed_at, event_id) VALUES (?, ?, ?, ?)
+      ON CONFLICT (session_id, key) DO UPDATE SET claimed_at = excluded.claimed_at, event_id = excluded.event_id
+      WHERE ui_event_keys.done = 0 AND (ui_event_keys.claimed_at <= ? OR ui_event_keys.event_id = excluded.event_id)`),
     keyOf: db.prepare("SELECT done, event_id FROM ui_event_keys WHERE session_id = ? AND key = ?"),
-    finishKey: db.prepare("UPDATE ui_event_keys SET done = 1, event_id = ? WHERE session_id = ? AND key = ?"),
-    releaseKey: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ? AND key = ? AND done = 0"),
+    finishKey: db.prepare(`
+      INSERT INTO ui_event_keys (session_id, key, claimed_at, done, event_id) VALUES (?, ?, ?, 1, ?)
+      ON CONFLICT (session_id, key) DO UPDATE SET done = 1, event_id = excluded.event_id`),
+    releaseKey: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ? AND key = ? AND done = 0 AND (? IS NULL OR event_id = ?)"),
     deleteKeysOf: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ?"),
   };
   // One statement per combination of filters, so each query can use the (…, seq) indexes.
@@ -289,17 +293,17 @@ function open(path: string) {
     async fileExists(id: string) {
       return q.fileExists.get(id) !== undefined;
     },
-    async claimEventKey(sessionId: string, key: string, staleMs: number): Promise<EventKeyClaim> {
+    async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
       const now = Date.now();
-      if (Number(q.claimKey.run(sessionId, key, now, now - staleMs).changes) > 0) return { status: "claimed" };
+      if (Number(q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs).changes) > 0) return { status: "claimed" };
       const row = q.keyOf.get(sessionId, key) as { done: number; event_id: string | null };
       return row.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
     },
     async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
-      q.finishKey.run(eventId ?? null, sessionId, key);
+      q.finishKey.run(sessionId, key, Date.now(), eventId ?? null);
     },
-    async releaseEventKey(sessionId: string, key: string) {
-      q.releaseKey.run(sessionId, key);
+    async releaseEventKey(sessionId: string, key: string, holder?: string) {
+      q.releaseKey.run(sessionId, key, holder ?? null, holder ?? null);
     },
     async acquireTurn(conversationId: string, holder: string, ttlMs: number) {
       const now = Date.now();
