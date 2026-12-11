@@ -52,7 +52,10 @@ process.env.UI_CALLING_DB = ":memory:";
 
 let passed = 0;
 async function check(name: string, fn: () => Promise<void>) {
-  await fn();
+  // One that waits for something that never comes fails by name: with nothing else to do, Node would just exit.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`stuck: ${name}`)), 90_000)));
+  await Promise.race([fn(), stuck]).finally(() => clearTimeout(timer));
   passed++;
   console.log(`ok  ${name}`);
 }
@@ -1376,6 +1379,51 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     });
   }
 
+  for (const [kind, as] of [["", (s: UiStore) => s], [" (custom store that ignores holders)", withoutHolders]] as const) {
+    await check(`${name}: an attempt that lost its key to an instance with a longer eventKeyStaleMs doesn't take it back or free it${kind}`, async () => {
+      const inner = await fresh();
+      let cut = false;
+      const cutOff = new Proxy(inner, {
+        get(target, prop) {
+          const v = Reflect.get(target, prop, target);
+          if (prop === "claimEventKey") return async (...args: unknown[]) => (cut ? Promise.reject(new Error("connection refused")) : v.apply(target, args));
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      // While a longer one is being deployed. The second one renews every second, so to the first it looks stale.
+      const [a, b] = [boot(as(cutOff), { eventKeyStaleMs: 60 }), boot(as(inner), { eventKeyStaleMs: 3_000 })];
+      const t = await a.open();
+      const body = { type: "booked", payload: { seats: 1 }, key: "tap-two-ages" };
+      const [ga, gb] = [gate(), gate()];
+      a.behave.hang = ga.opened;
+      a.behave.fail = true;
+      b.behave.hang = gb.opened;
+      const log = console.error;
+      console.error = () => {}; // the renewals that fail are logged: expected here
+      try {
+        const first = a.post(t, body);
+        await until(() => a.runs.length === 1);
+        cut = true;
+        await sleep(20);
+        // As if 3 seconds had gone by: freed, and taken by the second one.
+        const [session] = await inner.listSessions!({});
+        await inner.releaseEventKey!(session!.id, body.key);
+        const second = b.post(t, body);
+        await until(() => b.runs.length === 1);
+        await sleep(120);
+        cut = false; // the store answers the first one again
+        ga.open();
+        assert.equal((await first).status, 502);
+        assert.equal((await b.post(t, body)).status, 409, "the second attempt still runs");
+        gb.open();
+        assert.equal((await second).status, 200);
+        assert.equal(a.runs.length + b.runs.length, 2);
+      } finally {
+        console.error = log;
+      }
+    });
+  }
+
   await check(`${name}: an attempt that lost its key and then works counts as done, though the one that took it failed`, async () => {
     const inner = await fresh();
     const [a, b] = [boot(inner), boot(inner)];
@@ -1470,6 +1518,40 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     await until(() => b.seen.renewals > 0);
     g2.open();
     assert.equal((await Promise.race([stored, sleep(5_000).then(() => ({ status: "no answer" as const }))])).status, 200);
+  });
+
+  await check(`${name}: a store that stops answering claims doesn't hold up an action that fails after eventKeyStaleMs`, async () => {
+    const { store } = renewing(await fresh(), /^tap-/, () => new Promise(() => {}));
+    const s = boot(store, { eventKeyStaleMs: 300 });
+    const t = await s.open();
+    const g = gate();
+    s.behave.hang = g.opened;
+    s.behave.fail = true;
+    const failed = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-no-claims" });
+    await sleep(500);
+    g.open();
+    assert.equal((await Promise.race([failed, sleep(5_000).then(() => ({ status: "no answer" as const }))])).status, 502);
+    assert.equal((await s.ui.events("c1")).filter((e) => e.kind === "error").length, 1, "and the agent hears of it");
+  });
+
+  await check(`${name}: a renewal that lands long after its action failed doesn't hold the key`, async () => {
+    const g2 = gate();
+    const a = renewing(await fresh(), /^tap-/, async (reach) => (await g2.opened, reach()));
+    const s = boot(a.store, { eventKeyStaleMs: 6_000 });
+    const t = await s.open();
+    const body = { type: "booked", payload: { seats: 1 }, key: "tap-late-claim" };
+    const g = gate();
+    s.behave.hang = g.opened;
+    s.behave.fail = true;
+    const failed = s.post(t, body);
+    await until(() => a.seen.renewals > 0);
+    g.open();
+    assert.equal((await failed).status, 502, "answered before the renewal was");
+    g2.open();
+    s.behave.fail = false;
+    const from = Date.now();
+    await until(async () => (await s.post(t, body)).status === 200);
+    assert.ok(Date.now() - from < 2_000, "freed as soon as it lands, not once it's stale");
   });
 
   await check(`${name}: a slow action whose renewals were saved but never confirmed still frees its key when it fails`, async () => {

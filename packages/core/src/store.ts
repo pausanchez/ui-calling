@@ -91,7 +91,7 @@ export interface UiStore {
    *
    * `holder` names the attempt, as in `acquireTurn`: claiming a key its holder already has renews it, and releasing
    * frees only a claim of that holder's, or one with no holder. The runtime renews a key while its handler runs. A store that ignores `holder`
-   * still works, but there a handler slower than `staleMs` can run again while the first one still does.
+   * still works, but there a handler can run again each time `staleMs` goes by, while the first one still does.
    */
   claimEventKey?(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim>;
   finishEventKey?(sessionId: string, key: string, eventId: string | undefined): Promise<void>;
