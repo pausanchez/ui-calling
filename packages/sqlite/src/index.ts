@@ -161,7 +161,7 @@ function open(path: string) {
     finishKey: db.prepare(`
       INSERT INTO ui_event_keys (session_id, key, claimed_at, done, event_id) VALUES (?, ?, ?, 1, ?)
       ON CONFLICT (session_id, key) DO UPDATE SET done = 1, event_id = excluded.event_id`),
-    releaseKey: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ? AND key = ? AND done = 0 AND (? IS NULL OR event_id = ?)"),
+    releaseKey: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ? AND key = ? AND done = 0 AND (? IS NULL OR event_id IS NULL OR event_id = ?)"),
     deleteKeysOf: db.prepare("DELETE FROM ui_event_keys WHERE session_id = ?"),
   };
   // One statement per combination of filters, so each query can use the (…, seq) indexes.
@@ -296,8 +296,9 @@ function open(path: string) {
     async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
       const now = Date.now();
       if (Number(q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs).changes) > 0) return { status: "claimed" };
-      const row = q.keyOf.get(sessionId, key) as { done: number; event_id: string | null };
-      return row.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
+      const row = q.keyOf.get(sessionId, key) as { done: number; event_id: string | null } | undefined;
+      // Gone when another process freed it just now: the next retry gets it.
+      return row?.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
     },
     async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
       q.finishKey.run(sessionId, key, Date.now(), eventId ?? null);

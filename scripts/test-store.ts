@@ -87,6 +87,8 @@ async function contract(name: string, store: UiStore) {
     assert.deepEqual(await claim("key-4", 60_000), { status: "running" });
     await store.releaseEventKey!("s-h", "key-4");
     assert.deepEqual(await claim("key-4", 60_000), { status: "claimed" });
+    await store.releaseEventKey!("s-h", "key-4", "a");
+    assert.deepEqual(await claim("key-4", 60_000), { status: "claimed" }, "by someone with a name too: a wrapper may have dropped it from the claim");
   });
   await check(`${name}: sessions by token hash and id, partial updates, status queries`, async () => {
     const a = session("s-a");

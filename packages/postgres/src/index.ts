@@ -217,7 +217,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       );
     },
     async releaseEventKey(sessionId: string, key: string, holder?: string) {
-      await q("DELETE FROM ui_event_keys WHERE session_id = $1 AND key = $2 AND NOT done AND ($3::text IS NULL OR event_id = $3)", [sessionId, key, holder ?? null]);
+      await q("DELETE FROM ui_event_keys WHERE session_id = $1 AND key = $2 AND NOT done AND ($3::text IS NULL OR event_id IS NULL OR event_id = $3)", [sessionId, key, holder ?? null]);
     },
 
     // The database's clock, not each instance's: leases mean the same thing on every machine.

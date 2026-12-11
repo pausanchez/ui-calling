@@ -79,6 +79,15 @@ const OPEN_WAIT_MS = 2_000;
 
 /** How many times `eventKeyStaleMs` an attempt still running keeps renewing its key: past that, it's taken for hung. */
 const MAX_RENEWED = 5;
+/** How long freeing a key waits for a renewal on its way. If it lands later, the key is held until it goes stale. */
+const RENEWAL_WAIT_MS = 1_000;
+
+/** Wait for something that never fails, but no longer than `ms`. */
+async function atMost(ms: number, it: Promise<void>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([it, new Promise<void>((r) => (timer = setTimeout(r, ms)))]);
+  clearTimeout(timer);
+}
 
 const UNCHANGED = Symbol("ui-calling.unchanged");
 /** What `ctx.unchanged()` returns: a handler's way to say the event changed nothing. */
@@ -332,7 +341,8 @@ export type UiCallingOptions = {
   /**
    * How long until a retry runs an action again when the instance running it died, or the store failed after the
    * handler ran. Also how long an upload lost that way keeps its place in a slot. A handler or an upload still running
-   * renews its key every third of this, so it can take longer; past 5 times this it's taken for hung, and a retry runs.
+   * renews its key every third of this, so it can take longer; one that never ends is taken for hung, and a retry runs
+   * after about 6 times this.
    * Default 2 minutes.
    */
   eventKeyStaleMs?: number;
@@ -571,7 +581,9 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (found.status !== "claimed") return found;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let renewing: Promise<void> | undefined;
-    let over = !renew;
+    let over = !renew || staleMs <= 0;
+    // The store said our own fresh claim is someone's: it ignores `holder`, so it can't renew ours or tell whose it is.
+    let nameless = false;
     const stop = () => {
       over = true;
       clearTimeout(timer);
@@ -581,6 +593,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       try {
         const now = await keys.claimEventKey(sessionId, key, staleMs, holder);
         if (now.status === "claimed") since = asked;
+        else if (now.status === "running" && Date.now() - since < staleMs) nameless = over = true;
       } catch (err) {
         console.error("[ui-calling] couldn't renew an event key", err);
       }
@@ -604,11 +617,18 @@ export function createUiCalling(opts: UiCallingOptions) {
       },
       async release() {
         stop();
-        // One on its way would claim it again after it's freed.
-        await renewing;
-        // Gone stale: anyone can take it already, and a store that ignores `holder` would free the claim of whoever did.
-        if (Date.now() - since >= staleMs) return;
-        await keys.releaseEventKey(sessionId, key, holder).catch((err) => console.error("[ui-calling] releaseEventKey failed", err));
+        try {
+          // One on its way would claim it again after it's freed. Not for long: the user is waiting for their answer.
+          if (renewing) await atMost(RENEWAL_WAIT_MS, renewing);
+          // Stale as far as we know, so another attempt may have it, and a store that ignores `holder` would free that
+          // one's. Ask first: the store may have saved renewals whose answers were lost.
+          if (Date.now() - since >= staleMs) {
+            if (nameless || (await keys.claimEventKey(sessionId, key, staleMs, holder)).status !== "claimed") return;
+          }
+          await keys.releaseEventKey(sessionId, key, holder);
+        } catch (err) {
+          console.error("[ui-calling] releaseEventKey failed", err);
+        }
       },
     };
   }
