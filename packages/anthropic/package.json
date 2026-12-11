@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/anthropic",
-  "version": "0.1.0-preview.7",
+  "version": "0.1.0-preview.8",
   "description": "Use ui-calling surfaces as tools with the Anthropic SDK (tool runner or manual loop).",
   "license": "MIT",
   "repository": {
@@ -49,7 +49,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.7"
+    "@ui-calling/core": "^0.1.0-preview.8"
   },
   "peerDependencies": {
     "@anthropic-ai/sdk": ">=1.0.0"
