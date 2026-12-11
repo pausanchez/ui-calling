@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/openai",
-  "version": "0.1.0-preview.7",
+  "version": "0.1.0-preview.8",
   "description": "Use ui-calling surfaces as function tools with OpenAI's Responses or Chat Completions API. No SDK dependency.",
   "license": "MIT",
   "repository": {
@@ -48,7 +48,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.7"
+    "@ui-calling/core": "^0.1.0-preview.8"
   },
   "publishConfig": {
     "access": "public"
