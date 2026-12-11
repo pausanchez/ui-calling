@@ -582,11 +582,26 @@ export function createUiCalling(opts: UiCallingOptions) {
     const found = await keys.claimEventKey(sessionId, key, staleMs, holder);
     if (found.status !== "claimed") return found;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let renewing: Promise<void> | undefined;
     let over = !renew || staleMs <= 0;
-    // Ours again if it's still in our name, or no one's. Never another attempt's, however old it looks from here: it may
-    // be renewed less often. A store that ignores `holder` answers `running`, and the claim goes stale there.
-    const stillOurs = async () => (await keys.claimEventKey(sessionId, key, NEVER_STALE_MS, holder)).status === "claimed";
+    let freed = false;
+    // Ours again if it's still in our name, or no one's. Never another attempt's: one that took it did so after `since`,
+    // and once that's long ago, however old theirs looks from here (it may be renewed less often). A store that ignores
+    // `holder` answers `running`, and the claim goes stale there.
+    const stillOurs = async () => {
+      const age = Date.now() - since < staleMs ? staleMs : NEVER_STALE_MS;
+      return (await keys.claimEventKey(sessionId, key, age, holder)).status === "claimed";
+    };
+    const free = async () => {
+      freed = true;
+      try {
+        // Stale as far as we know, so another attempt may have it, and a store that ignores `holder` would free that
+        // one's. Ask first: the store may have saved renewals whose answers were lost.
+        if (Date.now() - since >= staleMs && !(await stillOurs())) return;
+        await keys.releaseEventKey(sessionId, key, holder);
+      } catch (err) {
+        console.error("[ui-calling] releaseEventKey failed", err);
+      }
+    };
     const stop = () => {
       over = true;
       clearTimeout(timer);
@@ -594,7 +609,11 @@ export function createUiCalling(opts: UiCallingOptions) {
     const renewOnce = async () => {
       const asked = Date.now();
       try {
-        if (await stillOurs()) since = asked;
+        if (await stillOurs()) {
+          since = asked;
+          // It landed after the key was freed, and took it again.
+          if (freed) await free();
+        }
       } catch (err) {
         console.error("[ui-calling] couldn't renew an event key", err);
       }
@@ -605,7 +624,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (Date.now() - started >= staleMs * MAX_RENEWED) {
         return console.warn(`[ui-calling] "${key}" has run for ${Date.now() - started} ms without ending: from now on a retry may run it again`);
       }
-      timer = setTimeout(() => void (renewing = renewOnce()), Math.max(1, staleMs / 3));
+      timer = setTimeout(() => void renewOnce(), Math.max(1, staleMs / 3));
       (timer as { unref?: () => void }).unref?.();
     };
     again();
@@ -618,18 +637,6 @@ export function createUiCalling(opts: UiCallingOptions) {
       },
       async release() {
         stop();
-        const free = async () => {
-          try {
-            // One on its way would claim it again after it's freed.
-            await renewing;
-            // Stale as far as we know, so another attempt may have it, and a store that ignores `holder` would free that
-            // one's. Ask first: the store may have saved renewals whose answers were lost.
-            if (Date.now() - since >= staleMs && !(await stillOurs())) return;
-            await keys.releaseEventKey(sessionId, key, holder);
-          } catch (err) {
-            console.error("[ui-calling] releaseEventKey failed", err);
-          }
-        };
         // The user is waiting for their answer: a store that takes longer than this frees it behind it.
         await atMost(RELEASE_WAIT_MS, free());
       },

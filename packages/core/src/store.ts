@@ -90,8 +90,10 @@ export interface UiStore {
    * it again. Without them, a retry runs twice.
    *
    * `holder` names the attempt, as in `acquireTurn`: claiming a key its holder already has renews it, and releasing
-   * frees only a claim of that holder's, or one with no holder. The runtime renews a key while its handler runs. A store that ignores `holder`
-   * still works, but there a handler can run again each time `staleMs` goes by, while the first one still does.
+   * frees only a claim of that holder's, or one with no holder. Save when a key was claimed and compare it with the
+   * `staleMs` of each call, which changes and can be very large: don't save when it expires. The runtime renews a key
+   * while its handler runs. A store that ignores `holder` still works, but there a handler can run again each time
+   * `staleMs` goes by, while the first one still does.
    */
   claimEventKey?(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim>;
   finishEventKey?(sessionId: string, key: string, eventId: string | undefined): Promise<void>;

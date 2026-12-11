@@ -710,6 +710,45 @@ async function verifyScenarios(name: string, fresh: Fresh) {
 
 /** The PIN limits on stores and options that don't fit the usual shape. */
 async function verifyOddities() {
+  await check("a custom store that saves when a claim expires: an instance that dies after renewing doesn't hold its key for long", async () => {
+    const inner = new MemoryStore();
+    const rows = new Map<string, { holder?: string; until: number; done?: string | true }>();
+    const at = (id: string, key: string) => `${id} ${key}`;
+    const expiring: Partial<UiStore> = {
+      async claimEventKey(id, key, staleMs, holder) {
+        const row = rows.get(at(id, key));
+        if (row?.done) return { status: "done", ...(row.done === true ? {} : { eventId: row.done }) };
+        if (row && row.until > Date.now() && row.holder !== holder) return { status: "running" };
+        rows.set(at(id, key), { holder, until: Date.now() + staleMs });
+        return { status: "claimed" };
+      },
+      async finishEventKey(id, key, eventId) {
+        rows.set(at(id, key), { until: 0, done: eventId ?? true });
+      },
+      async releaseEventKey(id, key, holder) {
+        const row = rows.get(at(id, key));
+        if (row && !row.done && row.holder === holder) rows.delete(at(id, key));
+      },
+    };
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(expiring, prop) ?? Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const dying = mortal(store);
+    const [a, b] = [boot(dying.store, { eventKeyStaleMs: 300 }), boot(store, { eventKeyStaleMs: 300 })];
+    const t = await a.open();
+    const body = { type: "booked", payload: { seats: 1 }, key: "tap-expiring" };
+    a.behave.hang = new Promise(() => {});
+    void a.post(t, body);
+    await sleep(700);
+    assert.equal((await b.post(t, body)).status, 409, "renewed while it ran");
+    dying.die();
+    await until(async () => (await b.post(t, body)).status === 200);
+    assert.equal(b.runs.length, 1);
+  });
+
   await check("verify: any size of maxVerifyAttempts works on every store", async () => {
     for (const [, fresh] of stores) {
       for (const [maxVerifyAttempts, left] of [[Infinity, 2 ** 31 - 2], [Number.MAX_SAFE_INTEGER, 2 ** 31 - 2], [4.5, 4], [1, 0]] as const) {
@@ -1477,7 +1516,7 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
   /** The store, with what a key's claims after the first (its renewals) do: `reach` runs the real one. */
   const renewing = (inner: UiStore, key: RegExp, renewal: (reach: () => Promise<unknown>) => Promise<unknown>) => {
     const seen = { renewals: 0 };
-    const claimed = new Set<string>();
+    const claimed = new Set<string>(); // by attempt: a retry's first claim is its own
     const store = new Proxy(inner, {
       get(target, prop) {
         const v = Reflect.get(target, prop, target);
@@ -1485,7 +1524,8 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
         return (...args: unknown[]) => {
           const reach = () => v.apply(target, args);
           if (!key.test(String(args[1]))) return reach();
-          if (!claimed.has(String(args[1]))) return claimed.add(String(args[1])), reach();
+          const attempt = `${args[1]} ${args[3]}`;
+          if (!claimed.has(attempt)) return claimed.add(attempt), reach();
           seen.renewals++;
           return renewal(reach);
         };
@@ -1508,6 +1548,8 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     const late = sleep(5_000).then(() => ({ status: "no answer" as const }));
     assert.equal((await Promise.race([failed, late])).status, 502);
     assert.equal((await s.ui.events("c1")).filter((e) => e.kind === "error").length, 1, "and the agent hears of it");
+    s.behave.fail = false;
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-no-answer" })).status, 200, "its key is free too");
 
     const b = renewing(await fresh(), /^ui-calling:place:/, never);
     const u = bootUploads(b.store, { eventKeyStaleMs: 3_000 });

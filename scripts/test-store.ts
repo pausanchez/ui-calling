@@ -78,6 +78,11 @@ async function contract(name: string, store: UiStore) {
     // Finished after someone else took it and freed it: it still ran.
     await store.finishEventKey!("s-h", "key-2", "ev-2");
     assert.deepEqual(await claim("key-2", 0, "b"), { status: "done", eventId: "ev-2" });
+    // How old is too old is each caller's: the store keeps when a key was claimed, not when it expires.
+    await claim("key-age", 2 ** 31 - 1, "a");
+    await pause(20);
+    assert.deepEqual(await claim("key-age", 2 ** 31 - 1, "b"), { status: "running" });
+    assert.deepEqual(await claim("key-age", 5, "b"), { status: "claimed" });
     // No event, and nothing of the holder's shows.
     await claim("key-3", 60_000, "a");
     await store.finishEventKey!("s-h", "key-3", undefined);
