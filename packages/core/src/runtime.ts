@@ -328,7 +328,8 @@ export type UiCallingOptions = {
   maxEventsPerSession?: number;
   /**
    * How long a claimed event key may go unfinished before a retry runs the action again: the instance running it
-   * died, or the store failed after the handler ran. Longer than your slowest handler. Default 2 minutes.
+   * died, or the store failed after the handler ran. Also how long an upload that never ended keeps its place in a
+   * slot. Longer than your slowest handler and your slowest upload to the store. Default 2 minutes.
    */
   eventKeyStaleMs?: number;
   /**
@@ -547,7 +548,31 @@ export function createUiCalling(opts: UiCallingOptions) {
   const updateSession = (id: string, patch: Partial<UiSession>) =>
     store.mergeLive && store.addToSession ? store.updateSession(id, patch) : oneAtATime(id, () => store.updateSession(id, patch));
 
+  /** Whether the store can claim a key, so of several instances only one does something. */
+  const hasClaims = Boolean(store.claimEventKey && store.finishEventKey && store.releaseEventKey);
+
+  // Claims on a store without them: this process's own.
+  const localClaims = new Map<string, number>();
+  /** Claim a key of the runtime's own for a session. False while someone else holds it and `staleMs` hasn't passed. */
+  async function claim(sessionId: string, key: string, staleMs: number): Promise<boolean> {
+    if (hasClaims) return (await store.claimEventKey!(sessionId, key, staleMs)).status === "claimed";
+    const since = localClaims.get(`${sessionId} ${key}`);
+    if (since !== undefined && since > Date.now() - staleMs) return false;
+    localClaims.set(`${sessionId} ${key}`, Date.now());
+    return true;
+  }
+  /** Free a claim. If this fails, it goes stale. */
+  async function unclaim(sessionId: string, key: string) {
+    if (hasClaims) await store.releaseEventKey!(sessionId, key).catch((err) => console.error("[ui-calling] releaseEventKey failed", err));
+    else localClaims.delete(`${sessionId} ${key}`);
+  }
+
   let warnedNoCount = false;
+  function warnNoCount(why = "The store has no addToSession, so the limits on PIN attempts, codes sent and events recorded hold only within this process") {
+    if (warnedNoCount) return;
+    warnedNoCount = true;
+    console.warn(`[ui-calling] ${why}`);
+  }
   /** Add to a session's counter, unless that goes over `max` (undefined, and nothing changes). */
   async function count(session: UiSession, counter: SessionCounter, by: number, max?: number): Promise<number | undefined> {
     if (store.addToSession) {
@@ -555,12 +580,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       // Undefined is "over max" or "no such session". Adding 0 with no max tells them apart.
       if (next !== undefined || max === undefined || (await store.addToSession(session.id, counter, 0)) !== undefined) return next;
       if (!(await store.getSession(session.id))) throw new UiCallingError("not_found", "Unknown link");
-      throw new Error("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+      throw new CountsElsewhere();
     }
-    if (!warnedNoCount) {
-      warnedNoCount = true;
-      console.warn("[ui-calling] The store has no addToSession, so the limits on PIN attempts and codes sent hold only within this process");
-    }
+    warnNoCount();
     return oneAtATime(session.id, async () => {
       const current = await store.getSession(session.id);
       if (!current) throw new UiCallingError("not_found", "Unknown link");
@@ -571,7 +593,11 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   // A whole number a database column takes, whatever "no limit" was written as (Infinity, MAX_SAFE_INTEGER).
-  const maxVerifyAttempts = Math.min(Math.ceil(opts.maxVerifyAttempts ?? 5), 2 ** 31 - 1);
+  // NaN (an environment variable that isn't set) is the default.
+  const limit = (value: number | undefined, normal: number) => Math.min(Math.ceil(value === undefined || Number.isNaN(value) ? normal : value), 2 ** 31 - 1);
+  const maxVerifyAttempts = limit(opts.maxVerifyAttempts, 5);
+  const maxEvents = limit(opts.maxEventsPerSession, 500);
+  const maxWakes = limit(opts.maxWakesPerMinute, 6);
   // No limit is 0, as anything a timer can't hold: setTimeout fires at once for those.
   const timeoutMs = opts.verifyTimeoutMs ?? 30_000;
   const verifyTimeoutMs = timeoutMs > 0 && timeoutMs < 2 ** 31 ? timeoutMs : 0;
@@ -625,7 +651,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     const wrong = await count(session, "verifyFailures", 1, maxVerifyAttempts);
     if (wrong === undefined) return true;
     const locked = wrong === maxVerifyAttempts;
-    await recordError(
+    // The link locks once, and the agent has to know: it's recorded even past `maxEventsPerSession`.
+    await (locked ? storeError : recordError)(
       session,
       locked
         ? { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
@@ -684,7 +711,9 @@ export function createUiCalling(opts: UiCallingOptions) {
         const info = toErrorInfo(err);
         // resolve runs on every load and after every event: one report per code, not one per run.
         const previous = await store.listEvents({ sessionId: session.id });
-        if (previous.some((e) => e.kind === "error" && (e.payload as { code?: string }).code === info.code)) return;
+        // One recorded quietly told the agent nothing, unless errors never wake it.
+        const told = (e: UiEvent) => e.wake || opts.wakeOnError === false;
+        if (previous.some((e) => e.kind === "error" && told(e) && (e.payload as { code?: string }).code === info.code)) return;
         await recordError(session, info, "partial", undefined, attempted);
       },
     };
@@ -819,7 +848,6 @@ export function createUiCalling(opts: UiCallingOptions) {
       const action = known ? `upload:${slotName}` : "upload";
       const code = err.reason ?? "invalid_file";
       const events = await store.listEvents({ sessionId: session.id });
-      if (events.length >= (opts.maxEventsPerSession ?? 500)) return;
       const sinceStep = events.slice(events.findLastIndex((e) => e.kind === "domain") + 1);
       if (sinceStep.some((e) => e.kind === "error" && (e.payload as { action?: string }).action === action && (e.payload as { code?: string }).code === code)) return;
       // The browser declares the type: quoted like any value it sends, and only when it's shaped like one.
@@ -839,10 +867,157 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
   }
 
-  /** Whether this link may still wake the agent this minute (see `maxWakesPerMinute`). */
-  async function wakesLeft(session: UiSession) {
-    const since = new Date(Date.now() - 60_000).toISOString();
-    return (await countEvents({ sessionId: session.id, kind: "domain", wake: true, since })) < (opts.maxWakesPerMinute ?? 6);
+  /**
+   * Take one of the link's `maxEventsPerSession` before doing anything the event would record, so requests sent at once
+   * share them. False when none is left. `held` keeps it until the event is `recorded`, or it's given back.
+   */
+  async function takeEvent(session: UiSession, held: HeldEvent, stored?: number): Promise<boolean> {
+    if (store.addToSession && !countsElsewhere) {
+      stored ??= await countEvents({ sessionId: session.id });
+      if (stored >= maxEvents) return false;
+      try {
+        // Stored without taking one, by an older version or by the runtime itself (`abandoned`): count them in. `max` is
+        // what they come to, so of two requests at once only one does.
+        const uncounted = stored - (session.eventsTaken ?? 0);
+        if (uncounted > 0) await count(session, "eventsTaken", uncounted, stored);
+        if ((await count(session, "eventsTaken", 1, maxEvents)) === undefined) return false;
+        held.by = session;
+        return true;
+      } catch (err) {
+        // A PIN limit that can't be kept lets no PIN through. Not being able to count events doesn't stop every action.
+        if (!(err instanceof CountsElsewhere)) throw err;
+        countsElsewhere = true;
+        warnNoCount(`${err.message}: until then, the limit on events recorded holds only within this process`);
+      }
+    }
+    warnNoCount();
+    // Without the atomic count, nothing is written to the session: the events stored, and those on their way here.
+    const here = onTheirWay.get(session.id) ?? { held: new Set(), stored: [], asking: 0 };
+    onTheirWay.set(session.id, here);
+    here.asking++;
+    const take = () => {
+      here.held.add(held);
+      held.by = session;
+      held.here = here;
+      return true;
+    };
+    try {
+      // Those stored while counting may not be in the count, so they're added.
+      let from = here.stored.length;
+      const counted = await countEvents({ sessionId: session.id });
+      if (counted >= maxEvents) return false;
+      if (counted + here.held.size + here.stored.length - from < maxEvents) return take();
+      // Close to the limit, one in the count may also be held, until its request hears it's stored: go by their IDs.
+      from = here.stored.length;
+      const ids = new Set((await store.listEvents({ sessionId: session.id })).map((e) => e.id));
+      const others = [...[...here.held].map((h) => h.id), ...here.stored.slice(from)].filter((id) => !id || !ids.has(id));
+      return ids.size + others.length < maxEvents && take();
+    } finally {
+      here.asking--;
+      forgetOnTheirWay(session.id, here);
+    }
+  }
+  let countsElsewhere = false;
+  const onTheirWay = new Map<string, OnTheirWay>();
+  function forgetOnTheirWay(sessionId: string, here: OnTheirWay) {
+    if (here.asking) return;
+    here.stored = [];
+    if (!here.held.size) onTheirWay.delete(sessionId);
+  }
+
+  /** The event taken is stored, or given back. With an `id`, the store was asked to save it: it may have, even if it answered an error. */
+  function recorded(held: HeldEvent) {
+    const { by, here, id } = held;
+    held.by = held.here = held.id = undefined;
+    if (!by || !here) return;
+    here.held.delete(held);
+    if (id) here.stored.push(id);
+    forgetOnTheirWay(by.id, here);
+  }
+
+  /** Give back an event taken and not recorded. If this fails, the link can record one fewer. */
+  async function giveBack(held: HeldEvent) {
+    const { by, here } = held;
+    recorded(held);
+    if (by && !here) await count(by, "eventsTaken", -1).catch((err) => console.error("[ui-calling] giving back an event failed", err));
+  }
+
+  /** Record an event that wakes the agent, or a quiet one when the link already woke it `maxWakesPerMinute` times this minute. */
+  async function recordWaking(session: UiSession, e: Parameters<typeof record>[1], held: HeldEvent) {
+    const recent = () => countEvents({ sessionId: session.id, kind: "domain", wake: true, since: new Date(Date.now() - 60_000).toISOString() });
+    if (!hasClaims) return oneAtATime(`wakes:${session.id}`, async () => record(session, { ...e, wake: (await recent()) < maxWakes }, held));
+    // One key per wake allowed, each free again after a minute: however many ask at once, only `maxWakes` get one.
+    const n = await recent();
+    let wake = false;
+    let key: string | undefined;
+    try {
+      for (let i = 0; n < maxWakes && i < maxWakes && !key; i++) {
+        const next = `ui-calling:wake:${(n + i) % maxWakes}`;
+        if (await claim(session.id, next, 60_000)) key = next;
+      }
+      wake = key !== undefined;
+    } catch (err) {
+      // The action already ran: it's recorded, and the agent woken by what was counted.
+      console.error("[ui-calling] claiming a wake failed", err);
+      wake = n < maxWakes;
+    }
+    try {
+      return await record(session, { ...e, wake }, held);
+    } catch (err) {
+      if (key) await unclaim(session.id, key);
+      throw err;
+    }
+  }
+
+  /**
+   * Store a file if its slot has room, whatever else is being uploaded into it on any instance. Each file takes one of
+   * the slot's `max` places: claimed while it's being stored, then held by the file itself (`UiFile.place`) until it's
+   * deleted. When the places left are all claimed by uploads that haven't ended, it waits for one; past
+   * `UPLOAD_WAIT_MS`, `in_progress` (the screen retries).
+   */
+  async function putInSlot(session: UiSession, max: number, full: () => Error, file: UiFile, bytes: Uint8Array): Promise<UiFile> {
+    const until = Date.now() + UPLOAD_WAIT_MS;
+    const read = async () => {
+      const files = (await store.listFiles!(session.id)).filter((f) => f.slot === file.slot);
+      if (files.length >= max) throw full();
+      return files;
+    };
+    for (let wait = 0; ; ) {
+      let files = await read();
+      // Files without a place (stored by an older version) or on one past the last (a `maxFiles` lowered since) each
+      // take one of the last places, which can leave another past the last.
+      const last = () => {
+        for (let end = max; ; ) {
+          const next = max - files.filter((f) => f.place === undefined || f.place >= end).length;
+          if (next >= end) return end;
+          end = next;
+        }
+      };
+      // From any of them, so uploads sent together don't all try the same ones first.
+      const places = last();
+      const start = Math.floor(Math.random() * Math.min(places, 100));
+      for (let i = 0; i < places; i++) {
+        const place = (start + i) % places;
+        const taken = () => files.some((f) => f.place === place);
+        const key = `ui-calling:place:${file.slot}:${place}`;
+        if (taken() || !(await claim(session.id, key, opts.eventKeyStaleMs ?? 2 * 60_000))) continue;
+        try {
+          // Whoever held it may have stored its file since the list was read.
+          files = await read();
+          if (taken() || place >= last()) continue;
+          // The link may have ended while waiting.
+          if (wait) usable(await store.getSession(session.id), "Unknown link");
+          const placed = { ...file, place };
+          await store.putFile!(placed, bytes);
+          return placed;
+        } finally {
+          await unclaim(session.id, key);
+        }
+      }
+      if (Date.now() >= until) throw atSession(new UiCallingError("in_progress", "Other files are still being stored", 409, true), session);
+      wait = Math.min(wait ? wait * 2 : 50, 1_000);
+      await new Promise((r) => setTimeout(r, wait));
+    }
   }
 
   async function countEvents(q: CountQuery) {
@@ -858,7 +1033,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     return true;
   }
 
-  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">) {
+  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent) {
     const ev: UiEvent = {
       id: randomId(10),
       sessionId: session.id,
@@ -869,6 +1044,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       ...(session.traceparent ? { traceparent: session.traceparent } : {}),
       ...e,
     };
+    if (held) held.id = ev.id;
     await store.appendEvent(ev);
     trace(session, { step: "event.recorded", type: ev.type, eventId: ev.id, wake: ev.wake });
     // The event is stored: the agent's handler can't undo it, slow it down or fail the user's action.
@@ -929,35 +1105,75 @@ export function createUiCalling(opts: UiCallingOptions) {
     render: "The screen crashed while rendering",
   };
 
-  /** Record a failure for the agent. Wakes it once per session for each code (the screen's own errors: once). */
-  async function recordError(session: UiSession, info: ErrorInfo, source: ErrorSource, action?: string, attempted?: string) {
-    const previous = await store.listEvents({ sessionId: session.id });
+  /**
+   * Record a failure for the agent, if the link may still record events. Wakes it once per session for each code (the
+   * screen's own errors: once), also when several fail at once. `held`: an event the caller already took.
+   */
+  async function recordError(session: UiSession, info: ErrorInfo, source: ErrorSource, action?: string, attempted?: string, held: HeldEvent = {}) {
+    if (!held.by && !(await takeEvent(session, held))) {
+      console.warn(`[ui-calling] ${session.surface} ${source} error ${info.code}, not recorded (this link reached maxEventsPerSession): ${info.message}`);
+      return undefined;
+    }
+    try {
+      const event = await storeError(session, info, source, action, attempted, held);
+      recorded(held);
+      return event;
+    } finally {
+      await giveBack(held);
+    }
+  }
+
+  async function storeError(session: UiSession, info: ErrorInfo, source: ErrorSource, action?: string, attempted?: string, held?: HeldEvent) {
+    console.warn(`[ui-calling] ${session.surface} ${source} error ${info.code}: ${info.message}`);
     // The screen picks its own error codes, so a client could wake the agent at will with new ones:
     // client and render errors wake it once per session. Server errors wake it once per code, whichever way they
     // came: a carrier outage that fails an action and then the reload is one thing to tell the agent, not two.
     const fromScreen = source === "client" || source === "render";
-    const repeat = previous.some((e) => {
-      const p = e.payload as { source?: string; code?: string; action?: string };
-      if (e.kind !== "error") return false;
-      if (fromScreen) return p.source === "client" || p.source === "render";
-      return p.source !== "client" && p.source !== "render" && p.code === info.code;
-    });
-    console.warn(`[ui-calling] ${session.surface} ${source} error ${info.code}: ${info.message}`);
-    return record(session, {
-      type: "error",
-      kind: "error",
-      payload: { source, action, ...info },
-      description: fromScreen
-        ? // Text from the browser is quoted as data, never written as the runtime's own words.
-          `${ERROR_TEXT[source]}. ${JSON.stringify(info.code)}${info.retryable ? ", retryable" : ""}: ${JSON.stringify(info.message)}` +
-          (attempted ? ` (while ${JSON.stringify(attempted)})` : "")
-        : // `attempted` is the event's describe(): what the user asked for, not something that happened.
-          `${ERROR_TEXT[source]}.${attempted ? (source === "partial" ? ` While ${attempted}.` : ` Attempted: ${attempted}.`) : ""} ` +
-          `${info.code}${info.retryable ? ", retryable" : ""}: ${info.message}`,
-      // A refused action (wrong code, shift full) is explained by the screen, where the user still is: waking the
-      // agent would post a stale reply behind their back. It's recorded, so the agent reads it on its next turn.
-      wake: (opts.wakeOnError ?? true) && !repeat && !(source === "action" && info.refused),
-    });
+    const isRepeat = async () =>
+      (await store.listEvents({ sessionId: session.id })).some((e) => {
+        const p = e.payload as { source?: string; code?: string; action?: string };
+        // One recorded quietly told the agent nothing.
+        if (e.kind !== "error" || !e.wake) return false;
+        if (fromScreen) return p.source === "client" || p.source === "render";
+        return p.source !== "client" && p.source !== "render" && p.code === info.code;
+      });
+    const save = (wake: boolean) =>
+      record(session, {
+        type: "error",
+        kind: "error",
+        payload: { source, action, ...info },
+        description: fromScreen
+          ? // Text from the browser is quoted as data, never written as the runtime's own words.
+            `${ERROR_TEXT[source]}. ${JSON.stringify(info.code)}${info.retryable ? ", retryable" : ""}: ${JSON.stringify(info.message)}` +
+            (attempted ? ` (while ${JSON.stringify(attempted)})` : "")
+          : // `attempted` is the event's describe(): what the user asked for, not something that happened.
+            `${ERROR_TEXT[source]}.${attempted ? (source === "partial" ? ` While ${attempted}.` : ` Attempted: ${attempted}.`) : ""} ` +
+            `${info.code}${info.retryable ? ", retryable" : ""}: ${info.message}`,
+        wake,
+      }, held);
+    // A refused action (wrong code, shift full) is explained by the screen, where the user still is: waking the
+    // agent would post a stale reply behind their back. It's recorded, so the agent reads it on its next turn.
+    if (opts.wakeOnError === false || (source === "action" && info.refused)) return save(false);
+    if (!hasClaims) return oneAtATime(`errors:${session.id}`, async () => save(!(await isRepeat())));
+    const key = fromScreen ? "ui-calling:error:screen" : `ui-calling:error:server:${String(info.code).slice(0, 200)}`;
+    let claimed = true;
+    try {
+      claimed = await claim(session.id, key, opts.eventKeyStaleMs ?? 2 * 60_000);
+    } catch (err) {
+      console.error("[ui-calling] claiming an error's wake failed", err);
+    }
+    // Another was stored and woke the agent, or is being stored and will. If that one fails, the next error with this
+    // code wakes it: this one is recorded, and the agent reads it on its next turn.
+    if (!claimed) return save(false);
+    try {
+      const event = await save(!(await isRepeat()));
+      await store.finishEventKey!(session.id, key, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+      return event;
+    } catch (err) {
+      // Not stored, so the agent wasn't woken: the next one does it.
+      await unclaim(session.id, key);
+      throw err;
+    }
   }
 
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
@@ -1153,25 +1369,37 @@ export function createUiCalling(opts: UiCallingOptions) {
   }
 
   async function emitEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void) {
+    const held: HeldEvent = {};
+    try {
+      return await runEvent(token, type, rawPayload, key, seen, held);
+    } finally {
+      // Nothing was recorded: a repeat, `ctx.unchanged()`, or a store that failed.
+      await giveBack(held);
+    }
+  }
+
+  async function runEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void, held: HeldEvent) {
     if (key !== undefined && !EVENT_KEY.test(key)) throw new UiCallingError("invalid_payload", "The event key must be 8–64 letters, digits, - or _");
     let session = await verifiedSession(token);
     seen(session);
     const impl = impls.get(session.surface)!;
     // Whoever holds the link can post events: cap them so a loop or a script can't flood the agent.
-    if ((await countEvents({ sessionId: session.id })) >= (opts.maxEventsPerSession ?? 500)) {
-      throw new UiCallingError("too_many_events", "This screen has sent too many events");
-    }
+    const tooMany = () => new UiCallingError("too_many_events", "This screen has sent too many events");
+    const stored = await countEvents({ sessionId: session.id });
+    if (stored >= maxEvents) throw tooMany();
 
     if (type === "error") {
       const parsed = CLIENT_ERROR.safeParse(rawPayload);
       if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
       const { source, context, ...info } = parsed.data;
-      const event = await recordError(session, info, source, undefined, context);
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
+      const event = await recordError(session, info, source, undefined, context, held);
       return { event, data: undefined };
     }
 
     if ((LIFECYCLE_EVENTS as readonly string[]).includes(type)) {
       if (!CLIENT_LIFECYCLE.has(type)) throw new UiCallingError("unknown_event", `${type} is server-only`);
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
       let t: LifecycleEvent | undefined = type as LifecycleEvent;
       const first = t === "opened" ? await firstOpen(session) : undefined;
       if (first) t = first.t;
@@ -1197,7 +1425,8 @@ export function createUiCalling(opts: UiCallingOptions) {
           state,
           // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
           wake: t === "opened" && !late && opts.wakeOnOpen === true,
-        });
+        }, held);
+        recorded(held);
         if (first?.claimed) await store.finishEventKey!(session.id, OPENED_KEY, event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
         if (t === "opened") watchAbandon(session.id, session.surface);
         return { event, data: undefined };
@@ -1245,6 +1474,13 @@ export function createUiCalling(opts: UiCallingOptions) {
         throw err;
       }
     }
+    // Before the handler: an action that couldn't be recorded doesn't run.
+    try {
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
+    } catch (err) {
+      if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
+      throw err;
+    }
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
     let data: unknown;
     const started = Date.now();
@@ -1262,7 +1498,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
       // The intent still matters: the agent learns what the user tried and why it didn't happen.
       const info = toErrorInfo(err);
-      await recordError(session, info, "action", type, safeDescribe(def, visible, type));
+      await recordError(session, info, "action", type, safeDescribe(def, visible, type), held);
       throw atSession(
         info.refused
           ? new UiCallingError("refused", "That action was refused", 422, info.retryable, info.code)
@@ -1283,17 +1519,18 @@ export function createUiCalling(opts: UiCallingOptions) {
     const screen = data ? shown(session, data, live) : undefined;
     // If recording fails from here on, the request fails and the key stays claimed: the screen never shows a
     // success the agent can't see, and a retry after `eventKeyStaleMs` runs the handler again with the same key.
-    const event = await record(session, {
+    const event = await (def.wake ? recordWaking : record)(session, {
       type,
       kind: "domain",
       payload: visible,
       description: safeDescribe(def, visible, type),
       // The outcome of the action, so the agent knows what the user now sees (e.g. the new ticket number).
       state: screen ? safeSummary(impl, screen, { after: { type, payload: visible } as never, time }) : undefined,
-      wake: (def.wake ?? false) && (await wakesLeft(session)),
+      wake: def.wake ?? false,
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
-    });
+    }, held);
+    recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     if (keyed) await store.finishEventKey!(session.id, keyed, event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
     return { event, data: screen, live: liveForScreen(live) };
@@ -1628,9 +1865,8 @@ export function createUiCalling(opts: UiCallingOptions) {
         at: new Date().toISOString(),
       };
       try {
-        const inSlot = (await store.listFiles!(session.id)).filter((f) => f.slot === slotName);
-        if (inSlot.length >= (slot.maxFiles ?? 1)) throw reject("too_many_files", `This slot holds up to ${slot.maxFiles ?? 1} files`);
-        await store.putFile!(file, input.bytes);
+        const max = limit(slot.maxFiles, 1);
+        await putInSlot(session, max, () => reject("too_many_files", `This slot holds up to ${max} files`), file, input.bytes);
       } catch (err) {
         // Nothing was stored, so a retry may store it.
         if (keyed) await store.releaseEventKey!(session.id, keyed).catch(() => {});
@@ -1877,6 +2113,27 @@ export type UiCalling = ReturnType<typeof createUiCalling>;
 
 /** What `ui.update` takes for a surface whose contract has no `live` fields: nothing fits. */
 type NotLive = { "This surface isn't live: list the fields the agent may set in its contract's `live`": never };
+
+/** Events of one link being recorded on this instance, for a store without the atomic count. */
+type OnTheirWay = {
+  held: Set<HeldEvent>;
+  /** IDs of those that ended while someone is counting, stored or maybe stored. */
+  stored: string[];
+  /** Requests counting right now. */
+  asking: number;
+};
+/** One of a link's `maxEventsPerSession`, taken and not recorded yet. `id`: the event's, once it's being stored. */
+type HeldEvent = { by?: UiSession; here?: OnTheirWay; id?: string };
+
+/** The store spreads another one whose `addToSession` looks for sessions where this one doesn't keep them. */
+class CountsElsewhere extends Error {
+  constructor() {
+    super("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+  }
+}
+
+/** How long an upload waits for others into its slot before the screen is told to retry. */
+const UPLOAD_WAIT_MS = 10_000;
 
 /** How often a waiting `ui.waitForUpdate` reads the store for an update made on another instance. */
 const LIVE_CHECK_MS = 1_000;

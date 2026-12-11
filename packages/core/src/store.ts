@@ -69,8 +69,9 @@ export interface UiStore {
    * Optional, and needed for several instances: add `by` to one of the session's counters (0 until it's set) and
    * return the new value, atomically. With `max`, only if the new value isn't over it: otherwise change nothing and
    * return undefined, as when there's no such session. The runtime takes an attempt from the limit with it *before*
-   * checking a PIN or sending a code, so requests sent at once can't get past `maxVerifyAttempts`. Without it, the
-   * runtime reads, then writes, one at a time per session and instance, and warns. As with `live`, `updateSession`
+   * checking a PIN, sending a code or running an action, so requests sent at once can't get past `maxVerifyAttempts` or
+   * `maxEventsPerSession`. Without it, the limits hold within one instance, with a warning: attempts and codes are read,
+   * then written, one at a time per session, and events are counted in memory. As with `live`, `updateSession`
    * must never write back an older count.
    */
   addToSession?(id: string, counter: SessionCounter, by: number, max?: number): Promise<number | undefined>;
@@ -98,7 +99,8 @@ export interface UiStore {
   listSessions?(query: { status?: SessionStatus; conversationId?: string; subject?: string }): Promise<UiSession[]>;
   /**
    * Optional, all four together: needed only by surfaces that declare `files`. Bytes can live elsewhere
-   * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order.
+   * (e.g. object storage) as long as `getFile` returns them. `listFiles` returns a session's files in upload order, each
+   * as `putFile` got it: the runtime keeps in `place` which of the slot's `maxFiles` places it holds.
    */
   putFile?(file: UiFile, bytes: Uint8Array): Promise<void>;
   getFile?(id: string): Promise<{ file: UiFile; bytes: Uint8Array } | undefined>;
@@ -145,7 +147,7 @@ export function mergeLive(current: LiveState | undefined, patch: Record<string, 
 }
 
 /** The session's counters that `addToSession` adds to. */
-export type SessionCounter = "verifyChecks" | "verifyFailures" | "verifySends";
+export type SessionCounter = "verifyChecks" | "verifyFailures" | "verifySends" | "eventsTaken";
 
 /** A counter after adding `by`, or undefined when that's over `max`: what `addToSession` returns. */
 export function addWithin(current: number | undefined, by: number, max?: number): number | undefined {
