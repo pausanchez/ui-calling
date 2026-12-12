@@ -61,8 +61,12 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
   };
 }
 
-/** The most of an unread request body read and dropped to keep its connection usable. */
-const DRAIN_LIMIT = 8 * 1024 * 1024;
+/**
+ * The most of an unread request body read and dropped to keep its connection usable. Past it the connection is cut,
+ * which resets a client still sending and loses its answer: high enough that an upload over its slot's `maxBytes`
+ * still hears its 413 (file_too_large), not a network error.
+ */
+const DRAIN_LIMIT = 32 * 1024 * 1024;
 
 function drain(req: IncomingMessage) {
   let read = 0;

@@ -1092,8 +1092,8 @@ await check("server: uiCallingNodeHandler answers the next request on a connecti
       3000,
     );
     assert.deepEqual(statuses(sent.text), [404, 404], "both requests are answered");
-    // A 3 MB upload too: read and dropped, so the next request still gets its answer.
-    const huge = Buffer.alloc(3 * 1024 * 1024, "a");
+    // A 20 MB upload too, over any slot's limit: read and dropped, so it hears its answer and the next request its own.
+    const huge = Buffer.alloc(20 * 1024 * 1024, "a");
     const after = await exchange(
       Buffer.concat([
         Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/files/photos HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: ${huge.length}\r\n\r\n`),
@@ -1103,8 +1103,8 @@ await check("server: uiCallingNodeHandler answers the next request on a connecti
       5000,
     );
     assert.deepEqual(statuses(after.text), [404, 404]);
-    // Past 8 MB it isn't worth reading: the connection is cut, never left hanging.
-    const endless = Buffer.alloc(9 * 1024 * 1024, "a");
+    // Past 32 MB it isn't worth reading: the connection is cut, never left hanging.
+    const endless = Buffer.alloc(33 * 1024 * 1024, "a");
     const cut = await exchange(
       Buffer.concat([
         Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${endless.length}\r\n\r\n`),
