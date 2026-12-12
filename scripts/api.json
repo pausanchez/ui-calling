@@ -15,13 +15,16 @@
     "defineSurface",
     "event",
     "failureOf",
+    "findEventIn",
     "formatEventsForAgent",
     "implement",
     "isZodObject",
     "liveInput",
     "matchesCount",
+    "matchesEvent",
     "matchesForget",
     "mergeLive",
+    "payloadValues",
     "pickLocalized"
   ],
   "@ui-calling/core/whatsapp": [

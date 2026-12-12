@@ -22,6 +22,73 @@ export function matchesCount(event: UiEvent, q: CountQuery): boolean {
 }
 
 /**
+ * Which of a session's events `findEvent` looks for. Every field given must hold; a list means any of its values (an
+ * empty one matches nothing).
+ * - `since`: at or after this ISO time. `after`: appended after this session's event with this ID, as in `listEvents`
+ *   (it orders events with the same time too); the store throws `UnknownEventError` if the session has no such event.
+ * - `payload`: fields of the event's payload, which must be an object with each one as its own field, equal and of
+ *   the same JSON type: the number 1 doesn't match the string "1", nor `true`. Keys are field names, not paths.
+ * - `last`: the newest match instead of the oldest.
+ */
+export type EventMatch = {
+  sessionId: string;
+  id?: string;
+  type?: string | string[];
+  kind?: UiEvent["kind"] | UiEvent["kind"][];
+  wake?: boolean;
+  since?: string;
+  after?: string;
+  payload?: Record<string, PayloadValue | PayloadValue[]>;
+  last?: boolean;
+};
+
+/** A payload field's value `findEvent` can compare. */
+export type PayloadValue = string | number | boolean;
+
+/**
+ * The values a payload field of an `EventMatch` can match: strings, booleans and finite numbers. Others (NaN, null, an
+ * object, from an untyped caller) never match, so every store answers alike. None left: the field matches nothing.
+ */
+export function payloadValues(want: PayloadValue | PayloadValue[]): PayloadValue[] {
+  return (Array.isArray(want) ? want : [want]).filter(
+    (v) => typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v)),
+  );
+}
+
+/**
+ * Whether an event matches `q`, all but `after` (which needs the order events were appended in: see `findEventIn`).
+ * Stores can use it to stay consistent with each other.
+ */
+export function matchesEvent(event: UiEvent, q: EventMatch): boolean {
+  const anyOf = <T>(want: T | T[] | undefined, got: unknown) => want === undefined || (Array.isArray(want) ? want.includes(got as T) : want === got);
+  if (
+    event.sessionId !== q.sessionId ||
+    (q.id !== undefined && event.id !== q.id) ||
+    !anyOf(q.type, event.type) ||
+    !anyOf(q.kind, event.kind) ||
+    (q.wake !== undefined && event.wake !== q.wake) ||
+    (q.since !== undefined && !(event.at >= q.since))
+  )
+    return false;
+  const wanted = q.payload ? Object.entries(q.payload) : [];
+  if (!wanted.length) return true;
+  const p = event.payload;
+  if (typeof p !== "object" || p === null || Array.isArray(p)) return false;
+  return wanted.every(([k, v]) => Object.hasOwn(p, k) && payloadValues(v).includes((p as Record<string, unknown>)[k] as PayloadValue));
+}
+
+/** `findEvent` over events read with `listEvents` (in append order): what the runtime does for a store without it. */
+export function findEventIn(events: UiEvent[], q: EventMatch): UiEvent | undefined {
+  let from = 0;
+  if (q.after !== undefined) {
+    from = events.findIndex((e) => e.id === q.after) + 1;
+    if (from === 0) throw new UnknownEventError(q.after);
+  }
+  const rest = events.slice(from);
+  return q.last ? rest.findLast((e) => matchesEvent(e, q)) : rest.find((e) => matchesEvent(e, q));
+}
+
+/**
  * What `claimEventKey` found for a screen's idempotency key: no one had it (`claimed`, run the action), another
  * request is still running it (`running`), or it already ran (`done`, with the event it recorded, if any).
  */
@@ -100,6 +167,11 @@ export interface UiStore {
   listEvents(query: EventQuery): Promise<UiEvent[]>;
   /** Optional: how many of a session's events match, without reading them. Without it, the runtime counts `listEvents`. */
   countEvents?(query: CountQuery): Promise<number>;
+  /**
+   * Optional: a session's first event that matches (or its last, with `last`), without reading them all. Without it,
+   * the runtime reads `listEvents`. `matchesEvent` and `findEventIn` say what matches.
+   */
+  findEvent?(query: EventMatch): Promise<UiEvent | undefined>;
   /**
    * Optional, all three together, and what makes a screen's retries safe. The screen sends a key with each action and
    * sends the same one when it retries. `claimEventKey` must be atomic: it claims the key for this session when no one
@@ -256,6 +328,10 @@ export class MemoryStore implements UiStore {
 
   async countEvents(q: CountQuery) {
     return this.events.filter((e) => matchesCount(e, q)).length;
+  }
+
+  async findEvent(q: EventMatch) {
+    return findEventIn(this.events.filter((e) => e.sessionId === q.sessionId), q);
   }
 
   async putFile(file: UiFile, bytes: Uint8Array) {

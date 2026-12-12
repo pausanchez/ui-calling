@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { UnknownEventError, addWithin, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventQuery, type ForgetFilter, type SessionCounter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
+import { UnknownEventError, addWithin, findEventIn, payloadValues, matchesForget, mergeLive, type CountQuery, type EventKeyClaim, type EventMatch, type EventQuery, type ForgetFilter, type SessionCounter, type SessionStatus, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
 
 /**
  * Sessions and events in a SQLite file, on Node's built-in `node:sqlite`: nothing to install, nothing
@@ -38,6 +38,7 @@ export function sqliteStore(path = DEFAULT_PATH()): SqliteStore {
     appendEvent: lazy("appendEvent"),
     listEvents: lazy("listEvents"),
     countEvents: lazy("countEvents"),
+    findEvent: lazy("findEvent"),
     listSessions: lazy("listSessions"),
     putFile: lazy("putFile"),
     getFile: lazy("getFile"),
@@ -130,6 +131,7 @@ function open(path: string) {
     sessionsOfSubject: db.prepare("SELECT json FROM ui_sessions WHERE json_extract(json, '$.subject') = ?"),
     insertEvent: db.prepare("INSERT INTO ui_events (id, session_id, conversation_id, json) VALUES (?, ?, ?, ?)"),
     seqOf: db.prepare("SELECT seq FROM ui_events WHERE id = ?"),
+    seqInSession: db.prepare("SELECT seq FROM ui_events WHERE id = ? AND session_id = ?"),
     // Plain ?, each value twice: before Node 22.20 and 24.7, node:sqlite takes a numbered ?2 for a named parameter.
     countEvents: db.prepare(`
       SELECT count(*) AS n FROM ui_events WHERE session_id = ?
@@ -173,6 +175,16 @@ function open(path: string) {
       eventQueries.set(key, db.prepare(`SELECT json FROM ui_events ${where} ORDER BY seq LIMIT ?`));
     }
     return eventQueries.get(key)!;
+  };
+  // findEvent's statements, by their SQL: a handful of shapes in practice, bounded all the same.
+  const findQueries = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+  const prepared = (sql: string) => {
+    let stmt = findQueries.get(sql);
+    if (!stmt) {
+      if (findQueries.size >= 200) findQueries.clear();
+      findQueries.set(sql, (stmt = db.prepare(sql)));
+    }
+    return stmt;
   };
   /**
    * A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
@@ -242,6 +254,68 @@ function open(path: string) {
       const [k, w, at] = [kind ?? null, wake === undefined ? null : Number(wake), since ?? null];
       const row = q.countEvents.get(sessionId, k, k, w, w, at, at) as { n: number };
       return Number(row.n);
+    },
+    async findEvent(m: EventMatch) {
+      // node:sqlite turns a lone surrogate into U+FFFD when it binds it, which could match another event: read the log.
+      if (!bindsAsIs(m)) return findEventIn(await store.listEvents({ sessionId: m.sessionId }), m);
+      const where = ["session_id = ?"];
+      const params: (string | number)[] = [m.sessionId];
+      // A list goes in as one JSON array (json_each), so a long one needs no more variables than a short one.
+      const inList = (expr: string, list: (string | number)[]) => {
+        where.push(`${expr} IN (SELECT value FROM json_each(?))`);
+        params.push(JSON.stringify(list));
+      };
+      const anyOf = (expr: string, want: string | string[] | undefined) => {
+        if (want === undefined) return true;
+        const list = typeof want === "string" ? [want] : want;
+        if (!list.length) return false;
+        inList(expr, list);
+        return true;
+      };
+      if (m.id !== undefined) {
+        where.push("id = ?");
+        params.push(m.id);
+      }
+      if (!anyOf("json_extract(json, '$.type')", m.type) || !anyOf("json_extract(json, '$.kind')", m.kind)) return undefined;
+      if (m.wake !== undefined) {
+        // json_type, not json_extract: true and false come out of json_extract as 1 and 0.
+        where.push("json_type(json, '$.wake') = ?");
+        params.push(m.wake ? "true" : "false");
+      }
+      if (m.since !== undefined) {
+        where.push("json_extract(json, '$.at') >= ?");
+        params.push(m.since);
+      }
+      if (m.after !== undefined) {
+        const row = q.seqInSession.get(m.after, m.sessionId) as { seq: number } | undefined;
+        if (!row) throw new UnknownEventError(m.after);
+        where.push("seq > ?");
+        params.push(row.seq);
+      }
+      const fields = Object.entries(m.payload ?? {});
+      if (fields.length) where.push("json_type(json, '$.payload') = 'object'");
+      for (const [key, want] of fields) {
+        // json_each, not a path: a key with a dot or a quote is a field name. Its type column keeps JSON's types apart.
+        const values = payloadValues(want);
+        if (!values.length) return undefined;
+        const texts = values.filter((v) => typeof v === "string");
+        const numbers = values.filter((v) => typeof v === "number");
+        const alts: string[] = [];
+        const listed: string[] = [];
+        if (texts.length) {
+          alts.push("(p.type = 'text' AND p.value IN (SELECT value FROM json_each(?)))");
+          listed.push(JSON.stringify(texts));
+        }
+        if (numbers.length) {
+          alts.push("(p.type IN ('integer', 'real') AND p.value IN (SELECT value FROM json_each(?)))");
+          listed.push(JSON.stringify(numbers));
+        }
+        for (const b of [true, false]) if (values.includes(b)) alts.push(`p.type = '${b}'`);
+        where.push(`EXISTS (SELECT 1 FROM json_each(ui_events.json, '$.payload') AS p WHERE p.key = ? AND (${alts.join(" OR ")}))`);
+        params.push(key, ...listed);
+      }
+      const sql = `SELECT json FROM ui_events WHERE ${where.join(" AND ")} ORDER BY seq ${m.last ? "DESC" : "ASC"} LIMIT 1`;
+      return one<UiEvent>(prepared(sql).get(...params));
     },
     async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {
       let from = 0;
@@ -334,5 +408,10 @@ function open(path: string) {
     },
   };
   return store;
+}
+/** Whether every string in a findEvent query reaches SQLite as it is: none has a lone surrogate. */
+function bindsAsIs(m: EventMatch): boolean {
+  const strings = [m.sessionId, m.id, m.since, m.after, m.type, m.kind, Object.entries(m.payload ?? {})].flat(3);
+  return strings.every((v) => typeof v !== "string" || v.isWellFormed());
 }
 export { sqliteIdentity, type SqliteIdentity, type VerifyResult } from "./identity";

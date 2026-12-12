@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineSurface, event, implement, type UiCallingOptions, type UiEvent, type UiSession, type UiStore } from "@ui-calling/core";
+import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineSurface, event, findEventIn, implement, type EventMatch, type UiCallingOptions, type UiEvent, type UiSession, type UiStore } from "@ui-calling/core";
 import { sqliteIdentity, sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
@@ -260,6 +260,151 @@ async function contract(name: string, store: UiStore) {
     assert.equal(await store.countEvents!({ sessionId: "s-c", kind: "domain", since: "2026-11-24T10:01:00.000Z" }), 1);
     assert.equal(await store.countEvents!({ sessionId: "nope" }), 0);
   });
+  await findEventContract(name, store);
+}
+
+// findEvent: one event of a session, the oldest match or the newest, without reading the log.
+async function findEventContract(name: string, store: UiStore) {
+  const s = session("s-f");
+  const other = session("s-f-other");
+  const at = (m: number) => `2026-11-24T10:${String(m).padStart(2, "0")}:00.000Z`;
+  const e = (id: string, type: string, kind: UiEvent["kind"], wake: boolean, m: number, payload: unknown, of = s): UiEvent => ({
+    ...ev(id, of, type), kind, wake, at: at(m), payload,
+  });
+  const events = [
+    e("f1", "opened", "lifecycle", false, 0, {}),
+    e("f2", "error", "error", true, 1, { code: "carrier_down", source: "load", attempts: 1 }),
+    e("f3", "picked", "domain", false, 2, { slot: 1, ok: true, "a.b": "dot", 'q"k': "quote" }),
+    e("f4", "error", "error", false, 2, { code: "carrier_down", source: "client", attempts: "1" }),
+    e("f5", "submitted", "domain", true, 3, { slot: "1", ok: "true", n: 1.5 }),
+    e("f6", "error", "error", true, 4, { code: "bad_file", action: "upload:photo", source: "action", ok: false }),
+    e("f7", "left", "lifecycle", false, 5, ["code", "carrier_down"]),
+    e("f8", "error", "error", true, 5, null),
+  ];
+  // Interleaved with another session's events that match everything, so a leak shows.
+  for (const x of events) {
+    await store.appendEvent(x);
+    await store.appendEvent({ ...x, id: `o-${x.id}`, sessionId: other.id });
+  }
+  const find = store.findEvent!.bind(store);
+  const id = async (q: EventMatch) => (await find(q))?.id;
+  await check(`${name}: findEvent returns the whole event, the oldest match by default and the newest with last`, async () => {
+    assert.deepEqual(await find({ sessionId: s.id }), events[0]);
+    assert.equal(await id({ sessionId: s.id, last: true }), "f8");
+    assert.equal(await id({ sessionId: s.id, type: "error" }), "f2");
+    assert.equal(await id({ sessionId: s.id, type: "error", last: true }), "f8");
+    assert.equal(await id({ sessionId: other.id, last: true }), "o-f8");
+  });
+  await check(`${name}: findEvent filters by id, type, kind and wake, alone and together, with arrays as any of`, async () => {
+    assert.equal(await id({ sessionId: s.id, id: "f5" }), "f5");
+    assert.equal(await id({ sessionId: s.id, id: "o-f5" }), undefined, "another session's event, by id");
+    assert.equal(await id({ sessionId: s.id, id: "nope" }), undefined);
+    assert.equal(await id({ sessionId: s.id, kind: "domain" }), "f3");
+    assert.equal(await id({ sessionId: s.id, kind: "domain", last: true }), "f5");
+    assert.equal(await id({ sessionId: s.id, wake: true }), "f2");
+    assert.equal(await id({ sessionId: s.id, wake: false, kind: "error" }), "f4");
+    assert.equal(await id({ sessionId: s.id, kind: "domain", wake: true }), "f5");
+    assert.equal(await id({ sessionId: s.id, type: ["submitted", "picked"] }), "f3");
+    assert.equal(await id({ sessionId: s.id, type: ["submitted", "picked"], last: true }), "f5");
+    assert.equal(await id({ sessionId: s.id, kind: ["domain", "lifecycle"], last: true }), "f7");
+    assert.equal(await id({ sessionId: s.id, type: [] }), undefined, "an empty list matches nothing");
+    assert.equal(await id({ sessionId: s.id, kind: [] }), undefined);
+    assert.equal(await id({ sessionId: s.id, id: "f5", type: "picked" }), undefined);
+    assert.equal(await id({ sessionId: "nope" }), undefined);
+  });
+  await check(`${name}: findEvent's since is at or after a time, after is after an event in append order`, async () => {
+    assert.equal(await id({ sessionId: s.id, since: at(2) }), "f3", "at the boundary");
+    assert.equal(await id({ sessionId: s.id, since: at(2), kind: "error" }), "f4");
+    assert.equal(await id({ sessionId: s.id, since: "2026-11-24T10:05:00.001Z" }), undefined);
+    assert.equal(await id({ sessionId: s.id, after: "f3" }), "f4", "f4 has f3's time and still comes after it");
+    assert.equal(await id({ sessionId: s.id, after: "f3", type: "error", payload: { code: "carrier_down" } }), "f4");
+    assert.equal(await id({ sessionId: s.id, after: "f4", payload: { code: "carrier_down" } }), undefined);
+    assert.equal(await id({ sessionId: s.id, after: "f8" }), undefined, "nothing after the last");
+    await assert.rejects(find({ sessionId: s.id, after: "o-f3" }), UnknownEventError, "after is one of the session's own events");
+    assert.equal(await id({ sessionId: s.id, after: "f2", since: at(3), last: true, kind: "domain" }), "f5");
+    await assert.rejects(find({ sessionId: s.id, after: "nope" }), UnknownEventError, "an unknown cursor throws, as in listEvents");
+  });
+  await check(`${name}: findEvent's payload fields must be equal with the same JSON type, and an object's own`, async () => {
+    assert.equal(await id({ sessionId: s.id, payload: { code: "carrier_down" } }), "f2");
+    assert.equal(await id({ sessionId: s.id, payload: { code: "carrier_down" }, last: true }), "f4");
+    assert.equal(await id({ sessionId: s.id, payload: { code: "carrier_down", source: "client" } }), "f4");
+    assert.equal(await id({ sessionId: s.id, payload: { code: "carrier_down", source: ["load", "partial", "action"] }, last: true }), "f2");
+    assert.equal(await id({ sessionId: s.id, payload: { source: [] } }), undefined);
+    assert.equal(await id({ sessionId: s.id, payload: { attempts: 1 }, last: true }), "f2", "the number 1, not the string");
+    assert.equal(await id({ sessionId: s.id, payload: { attempts: "1" } }), "f4", "the string, not the number");
+    assert.equal(await id({ sessionId: s.id, payload: { slot: 1 }, last: true }), "f3");
+    assert.equal(await id({ sessionId: s.id, payload: { slot: "1" } }), "f5");
+    assert.equal(await id({ sessionId: s.id, payload: { ok: true }, last: true }), "f3", "true, not \"true\" nor 1");
+    assert.equal(await id({ sessionId: s.id, payload: { ok: "true" } }), "f5");
+    assert.equal(await id({ sessionId: s.id, payload: { ok: false } }), "f6");
+    assert.equal(await id({ sessionId: s.id, payload: { ok: 1 } }), undefined);
+    assert.equal(await id({ sessionId: s.id, payload: { slot: true } }), undefined, "1 isn't true");
+    assert.equal(await id({ sessionId: s.id, payload: { n: 1.5 } }), "f5");
+    assert.equal(await id({ sessionId: s.id, payload: { n: 1 } }), undefined);
+    assert.equal(await id({ sessionId: s.id, payload: { "a.b": "dot" } }), "f3", "keys aren't paths");
+    assert.equal(await id({ sessionId: s.id, payload: { 'q"k': "quote" } }), "f3");
+    assert.equal(await id({ sessionId: s.id, payload: { a: "dot" } }), undefined);
+    assert.equal(await id({ sessionId: s.id, payload: { "0": "code" } }), undefined, "an array payload has no fields");
+    assert.equal(await id({ sessionId: s.id, payload: { toString: "x" } }), undefined, "only the payload's own fields");
+    assert.equal(await id({ sessionId: s.id, payload: { code: "bad_file", action: "upload:photo" } }), "f6");
+    assert.equal(await id({ sessionId: s.id, payload: { code: "bad_file", action: "upload:other" } }), undefined);
+    assert.equal(await id({ sessionId: s.id, payload: {}, last: true }), "f8", "no fields: no condition");
+  });
+  await check(`${name}: findEvent answers like findEventIn on NULs, lone surrogates, long lists and values that aren't JSON scalars`, async () => {
+    const o = session("s-f-odd");
+    await store.appendEvent(e("u0", "t", "domain", false, 0, { x: "a\u0000", code: "nul" }, o));
+    await store.appendEvent(e("u1", "t", "domain", false, 1, { code: "\ud800", a: null }, o));
+    await store.appendEvent(e("u2", "t", "domain", false, 2, { code: "�", a: 1 }, o));
+    const all = await store.listEvents({ sessionId: o.id });
+    const same = async (q: EventMatch) => assert.deepEqual((await find(q))?.id, findEventIn(all, q)?.id, JSON.stringify(q));
+    await same({ sessionId: o.id, type: "t", last: true });
+    await same({ sessionId: o.id, payload: { code: "nul" } });
+    await same({ sessionId: o.id, payload: { code: "u2" }, type: "t" });
+    await same({ sessionId: o.id, payload: { x: "a\u0000" } });
+    await same({ sessionId: o.id, type: "a\u0000" });
+    await same({ sessionId: o.id, payload: { code: "\ud800" } });
+    await same({ sessionId: o.id, payload: { code: "�" } });
+    await same({ sessionId: o.id, id: "\ud800" });
+    const many = Array.from({ length: 5000 }, (_, i) => (i % 2 ? `v${i}` : i));
+    await same({ sessionId: o.id, payload: { a: many } });
+    await same({ sessionId: o.id, payload: { a: [...many, 1] } });
+    await same({ sessionId: o.id, type: [...many.map(String), "t"] });
+    // Not allowed by the types, so only an untyped caller sends them: they never match, anywhere.
+    const loose = (payload: Record<string, unknown>): EventMatch => ({ sessionId: o.id, payload: payload as EventMatch["payload"] });
+    assert.equal(await id(loose({ a: null })), undefined);
+    assert.equal(await id(loose({ a: [null, 1] })), "u2");
+    assert.equal(await id(loose({ a: undefined })), undefined);
+    assert.equal(await id(loose({ a: { b: 1 } })), undefined);
+  });
+  await check(`${name}: findEvent agrees with findEventIn(listEvents) on random queries`, async () => {
+    const r = random(7);
+    const pick = <T>(xs: T[]) => xs[Math.floor(r() * xs.length)]!;
+    const values: (string | number | boolean)[] = ["carrier_down", "bad_file", "load", "client", "action", 1, "1", 1.5, true, "true", false, 0];
+    const keys = ["code", "source", "attempts", "slot", "ok", "n", "action", "a.b"];
+    const rs = session("s-f-rand");
+    for (let i = 0; i < 60; i++) {
+      const payload = r() < 0.15 ? pick([null, "x", [1, 2], 3]) : Object.fromEntries(keys.filter(() => r() < 0.4).map((k) => [k, pick(values)]));
+      await store.appendEvent(e(`r${i}`, pick(["opened", "error", "picked", "left"]), pick(["lifecycle", "domain", "error"] as const), r() < 0.5, Math.floor(r() * 20), payload, rs));
+    }
+    const all = await store.listEvents({ sessionId: rs.id });
+    for (let i = 0; i < 300; i++) {
+      const q: EventMatch = { sessionId: rs.id };
+      if (r() < 0.1) q.id = `r${Math.floor(r() * 70)}`;
+      if (r() < 0.3) q.type = r() < 0.5 ? pick(["opened", "error", "picked"]) : ["error", "left"];
+      if (r() < 0.3) q.kind = r() < 0.5 ? pick(["lifecycle", "domain", "error"] as const) : ["domain", "error"];
+      if (r() < 0.3) q.wake = r() < 0.5;
+      if (r() < 0.2) q.since = at(Math.floor(r() * 20));
+      if (r() < 0.2) q.after = `r${Math.floor(r() * 60)}`;
+      if (r() < 0.5) q.payload = Object.fromEntries(keys.filter(() => r() < 0.3).map((k) => [k, r() < 0.2 ? [pick(values), pick(values)] : pick(values)]));
+      if (r() < 0.5) q.last = true;
+      assert.deepEqual(await find(q), findEventIn(all, q), JSON.stringify(q));
+    }
+  });
+}
+
+// A seeded generator, so a failure repeats.
+function random(seed: number) {
+  return () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
 }
 
 await contract("memory", new MemoryStore());
@@ -589,6 +734,27 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
     assert.deepEqual((await a.listSessions!({ status: "opened" })).map((x) => x.id), ["s-live"], "the status column moved with the data");
   });
 }
+
+await check("postgres: findEvent on a session with a stored NUL or lone surrogate never fails, inside a transaction too", async () => {
+  const db = new PGlite();
+  const base = postgresStore(db);
+  const o = session("s-nul");
+  const at = new Date().toISOString();
+  await base.appendEvent({ ...ev("n0", o, "t"), at, payload: { code: "a" } });
+  await base.appendEvent({ ...ev("n1", o, "t"), at, payload: { x: "a\u0000", code: "b" } });
+  await base.appendEvent({ ...ev("n2", o, "t"), at, payload: { x: "\ud800", code: "b" } });
+  await base.appendEvent({ ...ev("n3", o, "t"), at, payload: { code: "b" } });
+  await db.transaction(async (tx) => {
+    const store = postgresStore(tx, { createTables: false });
+    assert.equal((await store.findEvent!({ sessionId: o.id, payload: { code: "a" } }))?.id, "n0", "the first match comes before them");
+    assert.equal((await store.findEvent!({ sessionId: o.id, payload: { code: "b" } }))?.id, "n1");
+    assert.equal((await store.findEvent!({ sessionId: o.id, payload: { code: "b" }, after: "n1" }))?.id, "n2");
+    assert.equal((await store.findEvent!({ sessionId: o.id, type: "t", last: true }))?.id, "n3");
+    assert.equal(await store.findEvent!({ sessionId: o.id, payload: { code: "c" } }), undefined);
+    assert.equal((await store.listEvents({ sessionId: o.id })).length, 4, "the transaction is still usable");
+  });
+  await db.close();
+});
 
 await check("postgres: a failed table setup isn't kept, the next query tries again", async () => {
   const inner = new PGlite();

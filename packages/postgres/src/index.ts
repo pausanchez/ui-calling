@@ -1,7 +1,10 @@
 import {
   UnknownEventError,
+  findEventIn,
+  payloadValues,
   type CountQuery,
   type EventKeyClaim,
+  type EventMatch,
   type EventQuery,
   type ForgetFilter,
   type ForgetResult,
@@ -58,7 +61,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
   const changed = (r: { rowCount?: number | null; affectedRows?: number }) => Number(r.rowCount ?? r.affectedRows ?? 0);
   const fileOf = (row: { data: UiFile; bytes: Uint8Array }) => ({ file: row.data, bytes: new Uint8Array(row.bytes) });
 
-  return {
+  const store: UiStore & { ready: Promise<void> } = {
     get ready() {
       return ready();
     },
@@ -154,6 +157,64 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       );
       return Number(r.rows[0].n);
     },
+    async findEvent(m: EventMatch) {
+      // Postgres's text can't hold a NUL or a lone surrogate. A query with one reads the log. An event with one stored
+      // (escaped in its JSON) makes json operators fail, and inside a transaction that error would end it: such an event
+      // skips them and counts as a match, and when it's the one found, the log answers instead.
+      const fromLog = async () => findEventIn(await store.listEvents({ sessionId: m.sessionId }), m);
+      if (!fitsText(m)) return fromLog();
+      const params: unknown[] = [];
+      const p = (v: unknown) => `$${params.push(v)}`;
+      const where = [`session_id = ${p(m.sessionId)}`];
+      const anyOf = (expr: string, want: string | string[] | undefined) => {
+        if (want === undefined) return true;
+        const list = typeof want === "string" ? [want] : want;
+        if (!list.length) return false;
+        where.push(`${expr} = ANY(${p(list)}::text[])`);
+        return true;
+      };
+      if (m.id !== undefined) where.push(`id = ${p(m.id)}`);
+      const columns = where.length;
+      if (!anyOf("data ->> 'type'", m.type)) return undefined;
+      const typed = where.splice(columns);
+      if (!anyOf("kind", m.kind)) return undefined;
+      if (m.wake !== undefined) where.push(`wake = ${p(m.wake)}::boolean`);
+      if (m.since !== undefined) where.push(`at >= ${p(m.since)}::text`);
+      if (m.after !== undefined) {
+        const row = (await q("SELECT seq FROM ui_events WHERE id = $1 AND session_id = $2", [m.after, m.sessionId])).rows[0];
+        if (!row) throw new UnknownEventError(m.after);
+        where.push(`seq > ${p(String(row.seq))}::bigint`);
+      }
+      const json = [...typed];
+      const fields = Object.entries(m.payload ?? {});
+      if (fields.length) json.push("json_typeof(data -> 'payload') = 'object'");
+      for (const [key, want] of fields) {
+        // -> with the key as a parameter: a key with a dot or a quote is a field name. json_typeof keeps JSON's types
+        // apart; CASE, so a string is never cast to a number.
+        const field = `(data -> 'payload' -> ${p(key)}::text)`;
+        // One array parameter per JSON type, so a long list needs no more parameters than a short one.
+        const values = payloadValues(want);
+        if (!values.length) return undefined;
+        const texts = values.filter((v) => typeof v === "string");
+        const numbers = values.filter((v) => typeof v === "number").map(String);
+        const alts: string[] = [];
+        if (texts.length) alts.push(`(json_typeof(${field}) = 'string' AND ${field} #>> '{}' = ANY(${p(texts)}::text[]))`);
+        if (numbers.length)
+          alts.push(`(CASE WHEN json_typeof(${field}) = 'number' THEN ${field}::text::numeric = ANY(${p(numbers)}::numeric[]) ELSE false END)`);
+        for (const b of [true, false]) if (values.includes(b)) alts.push(`(json_typeof(${field}) = 'boolean' AND ${field}::text = '${b}')`);
+        json.push(`(${alts.join(" OR ")})`);
+      }
+      const risky = `data::text ~ ${p(ESCAPED_OUTSIDE_TEXT)}`;
+      // CASE, so the json operators never run on a risky event.
+      if (json.length) where.push(`(CASE WHEN ${risky} THEN true ELSE ${json.join(" AND ")} END)`);
+      const r = await q(
+        `SELECT data, ${risky} AS risky FROM ui_events WHERE ${where.join(" AND ")} ORDER BY seq ${m.last ? "DESC" : "ASC"} LIMIT 1`,
+        params,
+      );
+      const row = r.rows[0];
+      if (row?.risky) return fromLog();
+      return row ? parseJson<UiEvent>(row.data) : undefined;
+    },
 
     // Bytes in a bytea column: fine for photos and documents. For large files, implement these four on object storage.
     async putFile(file: UiFile, bytes: Uint8Array) {
@@ -235,6 +296,19 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       await q("DELETE FROM ui_turns WHERE conversation_id = $1 AND holder = $2", [conversationId, holder]);
     },
   };
+  return store;
+}
+
+/**
+ * A NUL or a lone surrogate, escaped in an event's JSON (\u0000, \ud800…), which json operators can't turn into text.
+ * Also an escaped backslash before "u0000", and surrogate pairs another writer escaped: those only read the log for nothing.
+ */
+const ESCAPED_OUTSIDE_TEXT = "\\\\u(0000|[dD][89a-fA-F])";
+
+/** Whether every string in a findEvent query fits in Postgres's text: no NUL, no lone surrogate. */
+function fitsText(m: EventMatch): boolean {
+  const strings = [m.sessionId, m.id, m.since, m.after, m.type, m.kind, Object.entries(m.payload ?? {})].flat(3);
+  return strings.every((v) => typeof v !== "string" || (v.isWellFormed() && !v.includes("\0")));
 }
 
 // Drivers return json columns parsed, except where a type parser is turned off: accept both.
