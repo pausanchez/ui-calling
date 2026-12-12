@@ -234,6 +234,16 @@ try {
   run(kept, "new", "shift-picker", "--replace");
   assert.doesNotMatch(read("force-keeps-changes", "ui-calling/shift-picker.server.ts"), /\/\/ my data/);
   assert.ok(backups().some(([f, s]) => f === "ui-calling/shift-picker.server.ts.bak" && s.includes("// my data")));
+  // A flag init refuses, after --force: nothing is rewritten, so nothing of yours is lost.
+  edit("ui-calling/ui.ts", "abandonAfterMs: 10 * 60_000,", "abandonAfterMs: 5 * 60_000, // mine before a typo");
+  assert.match(fails(kept, "init", "--force", "--store", "mysql"), /--store/);
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine before a typo/);
+  // A port no address can have is refused too.
+  assert.match(fails(kept, "init", "--base-url", "http://localhost:99999"), /--base-url/);
+  // ui.ts is what runs: a time zone you set there by hand survives --force, though ui-calling.json says another.
+  edit("ui-calling/ui.ts", 'timeZone: "America/New_York"', 'timeZone: "Asia/Tokyo"');
+  run(kept, "init", "--force");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /timeZone: "Asia\/Tokyo"/);
   // init --replace is --force for init's files: saved, and the registrations come back.
   edit("ui-calling/ui.ts", "abandonAfterMs: 10 * 60_000,", "abandonAfterMs: 5 * 60_000, // mine again");
   run(kept, "init", "--replace");

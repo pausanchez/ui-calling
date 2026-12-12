@@ -78,6 +78,13 @@ function backUp(target, before) {
   backedUp.push([target, copyTo]);
   return copyTo;
 }
+/** A copy made before writing, of a file that came out the same: nothing to keep. */
+function dropBackup(copyTo) {
+  rmSync(copyTo);
+  backedUp.splice(backedUp.findIndex(([, c]) => c === copyTo), 1);
+  // Empty folders left behind, up to .ui-calling/backup.
+  for (let d = dirname(copyTo); d.startsWith(dirname(backupDir)) && !readdirSync(d).length; d = dirname(d)) rmSync(d, { recursive: true });
+}
 process.on("exit", () => {
   if (!backedUp.length) return;
   const n = backedUp.length === 1 ? "1 file you had changed" : `${backedUp.length} files you had changed`;
@@ -582,9 +589,17 @@ function init() {
   // Set up already: what the first init chose (ui-calling.json, else ui.ts itself) stays unless a flag changes it.
   const previous = existsSync(runtime) ? readFileSync(runtime, "utf8") : "";
   const chosen = (option) => previous.match(SETTINGS[option][1])?.[3];
-  const deliver = flag("--deliver", raw?.deliver ?? chosen("--deliver") ?? "button");
+  // ui.ts first: it's what runs, and you may have edited it by hand.
+  const deliver = flag("--deliver", chosen("--deliver") ?? raw?.deliver ?? "button");
   const baseUrlFlag = flag("--base-url");
-  if (baseUrlFlag !== undefined && !/^https?:\/\/[^/\s]+/.test(baseUrlFlag)) {
+  const isAddress = (v) => {
+    try {
+      return /^https?:$/.test(new URL(v).protocol) && !/["'`\\\s]/.test(v);
+    } catch {
+      return false;
+    }
+  };
+  if (baseUrlFlag !== undefined && !isAddress(baseUrlFlag)) {
     console.error(`--base-url is an address like http://localhost:3000, not "${baseUrlFlag}".`);
     process.exit(1);
   }
@@ -605,16 +620,24 @@ function init() {
   const guessedPort = devScriptPort(pkg) ?? (framework === "vite" || framework === "react-router" ? "5173" : "3000");
   const devUrl = flag("--base-url", raw?.devUrl ?? `http://localhost:${guessedPort}`);
   // The zone times are written in for the agent: --time-zone, else this machine's (usually the business's).
-  const timeZone = flag("--time-zone", raw?.timeZone ?? chosen("--time-zone") ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+  const timeZone = flag("--time-zone", chosen("--time-zone") ?? raw?.timeZone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+  // Every flag is checked before anything is written. Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
+  // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
+  const storeFlag = flag("--store", raw?.store ?? (deps["@ui-calling/postgres"] && !deps["@ui-calling/sqlite"] ? "postgres" : "sqlite"));
+  if (!["sqlite", "postgres"].includes(storeFlag)) {
+    console.error(`--store is "sqlite" or "postgres", not "${storeFlag}".`);
+    process.exit(1);
+  }
   const todo = [];
-  // --force rewrites ui.ts and surface-screen.tsx: keep the surfaces `new` and `add` registered there.
+  // --replace is --force for init's own files.
+  const rewrite = force || replace;
+  // --force rewrites ui.ts and surface-screen.tsx: keep the surfaces `new` and `add` registered there. Copied before
+  // they're written over (a crash midway loses nothing); a copy is dropped at the end if the file came out the same.
   const registered = [runtime, screen].map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : undefined]);
-  // Saved after the registrations are back, so a file you never edited isn't counted as changed.
+  const copies = rewrite ? registered.filter(([, before]) => before !== undefined).map(([file, before]) => [file, before, backUp(file, before)]) : [];
   write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone) }), { backup: false });
   // "use client" is a Next.js directive: elsewhere it only reads as if this were Next-only.
   write(screen, framework === "next" ? fill("surface-screen.tsx", {}) : fill("surface-screen.tsx", {}).replace(/^"use client";\n/, ""), { backup: false });
-  // --replace is --force for init's own files.
-  const rewrite = force || replace;
   if (rewrite) {
     for (const [file, before] of registered) if (before !== undefined) keepRegistrations(file, before);
   } else if (previous) {
@@ -623,13 +646,6 @@ function init() {
     if (framework === "vite" && baseUrlFlag && raw?.devUrl && new URL(devUrl).port !== new URL(raw.devUrl).port) {
       todo.push(`Make Vite listen on ${devUrl}: server.port in vite.config (and strictPort: true).`);
     }
-  }
-  // Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
-  // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
-  const storeFlag = flag("--store", raw?.store ?? (deps["@ui-calling/postgres"] && !deps["@ui-calling/sqlite"] ? "postgres" : "sqlite"));
-  if (!["sqlite", "postgres"].includes(storeFlag)) {
-    console.error(`--store is "sqlite" or "postgres", not "${storeFlag}".`);
-    process.exit(1);
   }
   const postgres = storeFlag === "postgres";
   // Switching stores (init --store sqlite on a Postgres setup) rewrites store.ts without --force: it's the point.
@@ -661,8 +677,9 @@ function init() {
   if (framework === "react-router") setUpReactRouter({ runtime, screen, done, todo });
   // Compared once the framework's own lines are back in (React Router's env loading), so a file you never edited
   // isn't counted as changed.
-  if (rewrite) for (const [file, before] of registered) {
-    if (before !== undefined && readFileSync(file, "utf8") !== before) console.log(`  saved  ${shown(file)} as ${shown(backUp(file, before))}`);
+  for (const [file, before, copyTo] of copies) {
+    if (readFileSync(file, "utf8") !== before) console.log(`  saved  ${shown(file)} as ${shown(copyTo)}`);
+    else dropBackup(copyTo);
   }
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
