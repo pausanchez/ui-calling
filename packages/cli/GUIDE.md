@@ -703,7 +703,7 @@ A surface isn't a page of your website. The user is mid-conversation, on a phone
   | `errorCode === "refused"` | `resolve` said no (`refused: true`): a message for `errorReason` (e.g. `account_not_linked`: "verify in the chat first") and a way back |
   | After the action | The outcome, "your assistant already knows", and a way back to the chat (or "Finish" without `returnUrl`) that calls `complete()` |
   | `completed` | "All done here" and a way back (`surface-screen.tsx` from `init` handles it) |
-  | `expired` | Ask the assistant for a new link |
+  | `expired` | Ask the assistant for a new link (also when a deploy removed the screen's surface: `surface_removed`) |
   | `error`, not `upstream_error` | `not_found`: the link isn't valid. `network`: couldn't load, try again (`surface-screen.tsx` handles both) |
 
 - **Write like the conversation.** Short, in the user's language and your brand's voice. Never show error codes or upstream messages: the agent gets those, the user gets a plain sentence.
@@ -1348,7 +1348,7 @@ Errors are `{ error, message, retryable, reason }`. Once the link is known (`exp
 | 400 | `bad_request` | `uiCallingNodeHandler` only: the request isn't valid HTTP for a URL (a malformed `Host`) |
 | 400 | `invalid_file` | An upload was refused; `reason` says why (`file_too_large`, `file_type_not_allowed`, `file_type_mismatch`, `too_many_files`…) |
 | 404 | `not_found`, `unknown_surface` | No such link; for `POST /dev/links`, no such surface |
-| 410 | `expired`, `completed` | The link ran out, or the user already finished |
+| 410 | `expired`, `completed` | The link ran out, or the user already finished. `expired` with `reason: "surface_removed"`: a deploy removed or renamed the link's surface while the link still worked. A link under 15 minutes old to a surface this instance doesn't have gets 502 `upstream_error`, `reason: "surface_unavailable"`, retryable instead: during a rolling deploy that adds a surface, the next request may reach an instance that has it |
 | 403 | `dev_key_required` | `/dev/*` only: the dev key is missing or isn't this machine's |
 | 403 | `other_device` | A `bindToDevice` link was already opened on another device |
 | 403 | `verification_required`, `verification_locked` | A `verify` link acted on before the PIN, or locked after too many wrong ones. A wrong one is 422 `refused` with `reason: "wrong_code"` |
