@@ -123,7 +123,9 @@ wss.on("connection", (ws) => {
         onInterrupt: (heard, turn) => keepHeard(turn, heard),
       });
     },
-    // One turn at a time, with the screen's comments too: they never write to the history at once.
+    // One turn at a time, with the screen's comments too: they never write to the history at once. A turn stuck past
+    // timeoutMs (3 min) is stopped; to cut the model call there too, pass ui.turn's `signal` (and `turn.signal` in
+    // woken) to it.
     onPrompt: (text) => void (who && ui.turn(who.conversationId, () => answer(text)).catch(console.error)),
     // The caller cut in, or a screen comment replaced the end of a reply, maybe after its turn ended. A reply queued
     // behind the one they cut into gets "": none of it played.

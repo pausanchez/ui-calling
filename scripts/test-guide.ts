@@ -13,7 +13,7 @@ import { generateText, stepCountIs } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import ts from "typescript";
 import { aiSdkTools } from "@ui-calling/ai-sdk";
-import { STAY_SILENT, createUiCalling, defineSurface, event, implement, type SurfaceLink } from "@ui-calling/core";
+import { STAY_SILENT, TurnAbortedError, createUiCalling, defineSurface, event, implement, type SurfaceLink } from "@ui-calling/core";
 
 const root = resolve(import.meta.dirname, "..");
 const guide = readFileSync(join(root, "packages/cli/GUIDE.md"), "utf8");
@@ -52,6 +52,7 @@ const makeUi = () => createUiCalling({
 /**
  * What the fake model answers, one per call: tool calls by name ("open", "open+open", "open+quiet"), with some text
  * first ("say+open"), "cut" (text and a tool call the token limit cut short), "" (nothing), or its text. "down" fails.
+ * In the agent module, "hang" never answers until the call's abort signal fires.
  */
 type Step = string;
 const CALLS: Record<string, { name: string; input: object }> = {
@@ -395,9 +396,18 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       if (step === "down") throw new Error("model down");
       return { step, calls: callsOf(step, ++asked), text: textOf(step) };
     };
+    let hung = 0;
+    /** A model call that never ends: only the turn's signal stops it, so one without it hangs the test. */
+    const hang = async (signal?: AbortSignal) => {
+      script.shift();
+      hung++;
+      if (!signal) throw new Error("the model call got no abort signal");
+      return new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    };
     const client = {
       messages: {
-        create: async ({ messages, tools }: { messages: unknown; tools: { name: string }[] }) => {
+        create: async ({ messages, tools }: { messages: unknown; tools: { name: string }[] }, options?: { signal?: AbortSignal }) => {
+          if (script[0] === "hang") return hang(options?.signal);
           assert.deepEqual(tools.map((t) => t.name), ["show_ticket", STAY_SILENT], "the same list on every turn");
           const { step, calls, text } = next(messages);
           return {
@@ -408,7 +418,8 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       },
     };
     const model = new MockLanguageModelV4({
-      doGenerate: async ({ prompt }) => {
+      doGenerate: async ({ prompt, abortSignal }) => {
+        if (script[0] === "hang") return hang(abortSignal);
         const { step, calls, text } = next(prompt);
         return {
           content: [
@@ -485,6 +496,28 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       assert.match(read(), /my order is late/);
       assert.match(read(), /hello\?/);
       assert.deepEqual(roles(), ["user", "assistant", "user"], "what they were told is in the history too");
+      assert.deepEqual(sent.map((s) => s.text), ["Looking into it"]);
+    });
+
+    await check(`agent module, ${sdk}: a turn that hangs is stopped through its signal, sends nothing, and the next one answers`, async () => {
+      const { turn } = ui;
+      ui.turn = ((id, fn, o) => turn(id, fn, { ...o, timeoutMs: 100 })) as typeof ui.turn;
+      try {
+        hung = 0;
+        script = ["hang"];
+        sent.length = requests.length = 0;
+        console.error = () => {};
+        await assert.rejects(onUserMessage("hung", "user-1", "my order is late"), TurnAbortedError);
+        await new Promise((r) => setTimeout(r, 50)); // the stopped turn winds down
+        console.error = error;
+        assert.equal(hung, 1);
+        assert.equal(sent.length, 0, "a stopped turn doesn't answer: the next one does");
+      } finally {
+        ui.turn = turn;
+        console.error = error;
+      }
+      await say("hung", "hello?", ["Looking into it"]);
+      assert.match(read(), /my order is late/, "their words weren't lost");
       assert.deepEqual(sent.map((s) => s.text), ["Looking into it"]);
     });
 

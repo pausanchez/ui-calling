@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, SurfaceError, TurnAbortedError, TurnBusyError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
@@ -1860,6 +1860,209 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** ui.turn: one agent turn per conversation, and a turn that hangs, nests or loses its lease never blocks it (UIC-99). */
+async function turnScenarios(name: string, fresh: Fresh) {
+  const boot = (store: UiStore) => createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [] });
+  const never = () => new Promise<never>(() => {});
+  const setups = [
+    ["two instances", async () => { const { store, another } = await fresh(); return [boot(store), boot(another())]; }],
+    ["store without a lease", async () => {
+      const store = without((await fresh()).store, "acquireTurn", "releaseTurn");
+      const [a, b] = [boot(store), boot(store)];
+      // Each runtime warns once that it serializes turns only within its process: expected here.
+      const warn = mock.method(console, "warn", () => {});
+      await Promise.all([a, b].map((ui) => ui.turn("c-warm", () => {})));
+      warn.mock.restore();
+      return [a, b];
+    }],
+  ] as const;
+  for (const [how, uis] of setups) {
+    await check(`${name}: a turn that never ends is cut at timeoutMs, its signal aborts, and the next turn runs (${how})`, async () => {
+      const [a, b] = await uis();
+      let signal: AbortSignal | undefined;
+      const hung = a.turn("c-hung", (t) => ((signal = t.signal), never()), { timeoutMs: 100 });
+      const next = a.turn("c-hung", (t) => (assert.equal(t.signal.aborted, false), "next"));
+      const elsewhere = b.turn("c-hung", () => "elsewhere");
+      await assert.rejects(hung, (e: unknown) => e instanceof TurnAbortedError && e.reason === "timeout" && e.conversationId === "c-hung");
+      assert.equal(signal?.aborted, true);
+      assert.ok(signal?.reason instanceof TurnAbortedError, "the signal says why");
+      assert.equal(await next, "next");
+      assert.equal(await elsewhere, "elsewhere");
+    });
+
+    await check(`${name}: turns queued behind several that hang all run, however long they wait: none is dropped (${how})`, async () => {
+      const [a] = await uis();
+      const hung = [0, 1, 2].map(() => a.turn("c-queue", never, { timeoutMs: 60, waitMs: 100 }));
+      const last = a.turn("c-queue", () => "answered", { waitMs: 100 });
+      for (const h of hung) await assert.rejects(h, TurnAbortedError);
+      assert.equal(await last, "answered", "it waited about 180 ms behind this instance's turns: waitMs is for other instances");
+    });
+
+    await check(`${name}: timeoutMs and waitMs of Infinity mean no limit, not one that fires at once (${how})`, async () => {
+      const [a] = await uis();
+      const warn = mock.method(process, "emitWarning", () => {});
+      try {
+        let end!: () => void;
+        const first = a.turn("c-inf", () => new Promise<string>((r) => (end = () => r("first"))), { timeoutMs: Infinity });
+        const second = a.turn("c-inf", () => "second", { waitMs: Infinity, timeoutMs: 2 ** 40 });
+        const longLease = a.turn("c-inf-lease", () => new Promise<string>((r) => setTimeout(() => r("long lease"), 30)), { ttlMs: Infinity });
+        const hugeLease = a.turn("c-huge-lease", () => new Promise<string>((r) => setTimeout(() => r("huge lease"), 30)), { ttlMs: 2 ** 32 });
+        await new Promise((r) => setTimeout(r, 30));
+        end();
+        assert.equal(await first, "first");
+        assert.equal(await second, "second");
+        assert.equal(await longLease, "long lease");
+        assert.equal(await hugeLease, "huge lease");
+        assert.equal(warn.mock.callCount(), 0, "no TimeoutOverflowWarning");
+      } finally {
+        warn.mock.restore();
+      }
+    });
+
+    await check(`${name}: a turn that awaits a ui.turn of its own conversation is cut at timeoutMs, and the error says why (${how})`, async () => {
+      const [a] = await uis();
+      const nested = a.turn("c-nest", () => a.turn("c-nest", () => "inner"), { timeoutMs: 100 });
+      await assert.rejects(nested, (e: unknown) => e instanceof TurnAbortedError && e.reason === "timeout" && /started inside it/.test(e.message));
+      assert.equal(await a.turn("c-nest", () => "free"), "free", "the conversation is free again");
+      // Another conversation inside a turn runs at once.
+      assert.equal(await a.turn("c-nest2", () => a.turn("c-other", () => "fine")), "fine");
+    });
+
+    await check(`${name}: a ui.turn started inside a turn without awaiting it runs after it (${how})`, async () => {
+      const [a] = await uis();
+      const order: string[] = [];
+      let later!: Promise<void>;
+      await a.turn("c-follow", async () => {
+        later = a.turn("c-follow", () => void order.push("follow-up"));
+        await new Promise((r) => setTimeout(r, 20));
+        order.push("first");
+      });
+      await later;
+      assert.deepEqual(order, ["first", "follow-up"]);
+    });
+  }
+
+  await check(`${name}: a turn that loses its lease is aborted, so two turns never run at once (renewal refused)`, async () => {
+    const { store, another } = await fresh();
+    let refuse = false;
+    // Another instance took the lease, e.g. after this process stalled past ttlMs: renewals answer false.
+    const stolen = new Proxy(store, { get: (t, p) => (p === "acquireTurn" ? (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => (refuse ? Promise.resolve(false) : t.acquireTurn!(...args)) : Reflect.get(t, p, t)) }) as UiStore;
+    const [a, b] = [boot(stolen), boot(another())];
+    let signal: AbortSignal | undefined;
+    const held = a.turn("c-lost", (t) => ((signal = t.signal), (refuse = true), never()), { ttlMs: 90, timeoutMs: 0 });
+    await assert.rejects(held, (e: unknown) => e instanceof TurnAbortedError && e.reason === "lease_lost");
+    assert.equal(signal?.aborted, true);
+    refuse = false;
+    assert.equal(await b.turn("c-lost", () => "other instance"), "other instance");
+  });
+
+  await check(`${name}: a turn whose lease renewal never answers is stopped before the lease runs out`, async () => {
+    const { store, another } = await fresh();
+    let hang = false;
+    let acquired = 0;
+    const stuck = new Proxy(store, {
+      get: (t, p) => (p === "acquireTurn" ? (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => (hang ? new Promise<boolean>(() => {}) : ((acquired = Date.now()), t.acquireTurn!(...args))) : Reflect.get(t, p, t)),
+    }) as UiStore;
+    const [a, b] = [boot(stuck), boot(another())];
+    const held = a.turn("c-stuck-renew", () => ((hang = true), never()), { ttlMs: 300, timeoutMs: 0 });
+    await assert.rejects(held, (e: unknown) => e instanceof TurnAbortedError && e.reason === "lease_lost");
+    // The store's lease runs out 300 ms after it was last taken.
+    assert.ok(Date.now() - acquired < 300, `stopped ${Date.now() - acquired} ms after the lease was taken: before another instance could take it`);
+    assert.equal(await b.turn("c-stuck-renew", () => "other", { waitMs: 2000 }), "other");
+  });
+
+  await check(`${name}: a slow first acquire doesn't delay the stop past the store's lease`, async () => {
+    const { store } = await fresh();
+    let calls = 0;
+    let sent = 0;
+    const late = new Proxy(store, {
+      get: (t, p) =>
+        p === "acquireTurn"
+          ? async (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => {
+              if (++calls > 1) return new Promise<boolean>(() => {}); // renewals never answer
+              sent = Date.now();
+              const ok = await t.acquireTurn!(...args);
+              await new Promise((r) => setTimeout(r, 45)); // the store took the lease; its answer arrives 45 ms later
+              return ok;
+            }
+          : Reflect.get(t, p, t),
+    }) as UiStore;
+    await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 300, timeoutMs: 0 }), TurnAbortedError);
+    // 5/6 of ttlMs after the lease was taken, with room for timers: not on a grid shifted by the acquire's answer.
+    assert.ok(Date.now() - sent < 275, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 300`);
+  });
+
+  await check(`${name}: one renewal that fails or is slow doesn't stop a turn whose lease is still good`, async () => {
+    const { store } = await fresh();
+    for (const trouble of ["fails", "slow"] as const) {
+      let calls = 0;
+      const once = new Proxy(store, {
+        get: (t, p) =>
+          p === "acquireTurn"
+            ? async (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => {
+                // The first renewal (the second call): a transient error, or an answer that takes longer than ttlMs/3.
+                if (++calls === 2) {
+                  if (trouble === "fails") throw new Error("connection reset");
+                  await new Promise((r) => setTimeout(r, 130));
+                }
+                return t.acquireTurn!(...args);
+              }
+            : Reflect.get(t, p, t),
+      }) as UiStore;
+      const err = mock.method(console, "error", () => {});
+      try {
+        const ui = boot(once);
+        assert.equal(await ui.turn(`c-once-${trouble}`, () => new Promise((r) => setTimeout(() => r("done"), 900)), { ttlMs: 300, timeoutMs: 0 }), "done", trouble);
+      } finally {
+        err.mock.restore();
+      }
+    }
+  });
+
+  await check(`${name}: a renewal that answers after the turn released its lease doesn't leave the lease held`, async () => {
+    const { store, another } = await fresh();
+    // Its renewals hang, so the turn is stopped and releases its lease; then they land, and would take it again.
+    let stall = false;
+    const pending: (() => void)[] = [];
+    const stalled = new Proxy(store, {
+      get: (t, p) =>
+        p === "acquireTurn"
+          ? (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => (stall ? new Promise<boolean>((r) => pending.push(() => void t.acquireTurn!(...args).then(r))) : t.acquireTurn!(...args))
+          : Reflect.get(t, p, t),
+    }) as UiStore;
+    const [a, b] = [boot(stalled), boot(another())];
+    await assert.rejects(a.turn("c-late", () => ((stall = true), never()), { ttlMs: 300, timeoutMs: 0 }), TurnAbortedError);
+    stall = false;
+    for (const land of pending) land();
+    await new Promise((r) => setTimeout(r, 30));
+    const started = Date.now();
+    assert.equal(await b.turn("c-late", () => "next", { waitMs: 2000 }), "next");
+    assert.ok(Date.now() - started < 200, `the next turn waited ${Date.now() - started} ms for a lease nobody holds`);
+  });
+
+  await check(`${name}: a turn whose lease can't be renewed for ttlMs is aborted (renewal failing)`, async () => {
+    const { store } = await fresh();
+    let failing = false;
+    const flaky = new Proxy(store, { get: (t, p) => (p === "acquireTurn" ? (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => (failing ? Promise.reject(new Error("db down")) : t.acquireTurn!(...args)) : Reflect.get(t, p, t)) }) as UiStore;
+    const a = boot(flaky);
+    const err = mock.method(console, "error", () => {});
+    try {
+      await assert.rejects(a.turn("c-flaky", () => ((failing = true), never()), { ttlMs: 90, timeoutMs: 0 }), (e: unknown) => e instanceof TurnAbortedError && e.reason === "lease_lost");
+    } finally {
+      err.mock.restore();
+      failing = false;
+    }
+  });
+
+  await check(`${name}: a turn that ends normally gets a signal that never aborts`, async () => {
+    const a = boot((await fresh()).store);
+    let signal: AbortSignal | undefined;
+    assert.equal(await a.turn("c-ok", (t) => ((signal = t.signal), "done"), { timeoutMs: 50 }), "done");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(signal?.aborted, false, "the timer stops with the turn");
+  });
+}
+
 /** What one link may do, whatever arrives at once: wake the agent, record events, upload files (UIC-96). */
 async function limitScenarios(name: string, fresh: Fresh) {
   const setups = [
@@ -2549,6 +2752,7 @@ try {
     await verifyScenarios(name, fresh);
     await limitScenarios(name, fresh);
     await limitsWhenUneven(name, fresh);
+    await turnScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());

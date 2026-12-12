@@ -4,6 +4,7 @@
     "MemoryStore",
     "STAY_SILENT",
     "SurfaceError",
+    "TurnAbortedError",
     "TurnBusyError",
     "UiCallingError",
     "UnknownEventError",

@@ -443,16 +443,17 @@ declare const SYSTEM_PROMPT: string; // see "Prompting the agent"
 const TIME_ZONE = "Europe/Madrid";
 
 // A screen woke the agent. The event names the user (`subject`), so the turn can run the tools for them.
-// ui.turn runs one turn per conversation at a time, on every instance that shares the store.
+// ui.turn runs one turn per conversation at a time, on every instance that shares the store. Its `signal` aborts
+// when the turn must stop: it ran past `timeoutMs` (3 min) or lost its lease.
 ui.onEvent((e) => {
-  if (e.wake) ui.turn(e.conversationId, () => runTurn(e.conversationId, e.subject)).catch(console.error);
+  if (e.wake) ui.turn(e.conversationId, ({ signal }) => runTurn(e.conversationId, e.subject, signal)).catch(console.error);
 });
 
 // Your chat route or webhook calls this for every message the user writes.
 export const onUserMessage = (conversationId: string, subject: string, text: string) =>
-  ui.turn(conversationId, () => runTurn(conversationId, subject, text));
+  ui.turn(conversationId, ({ signal }) => runTurn(conversationId, subject, signal, text));
 
-async function runTurn(conversationId: string, subject: string, userText?: string) {
+async function runTurn(conversationId: string, subject: string, signal: AbortSignal, userText?: string) {
   const convo: Conversation = db.get(conversationId) ?? { id: conversationId, subject, messages: [], unanswered: [] };
   convo.unanswered ??= []; // stored before this field existed
   // Save their words before anything can fail: if this turn dies, the next one answers them.
@@ -476,7 +477,9 @@ async function runTurn(conversationId: string, subject: string, userText?: strin
   const messages = dropOldImages(history, { removed: await ui.removedImages(history) });
 
   const turn: Turn = { woken, added: [], text: "", links: [], silent: false };
-  await ask(messages, { conversationId, subject }, turn).catch((err) => console.error("The agent's turn failed", err));
+  await ask(messages, { conversationId, subject }, turn, signal).catch((err) => console.error("The agent's turn failed", err));
+  // Stopped: ui.turn already let the next turn start, and it answers the user. Saving or sending now would race it.
+  if (signal.aborted) return;
 
   // No text when the model failed, was cut short, hit the round limit or wrote nothing. The user gets an answer
   // anyway, and so does a screen that was opened: its link needs a message. Write these in their language.
@@ -512,9 +515,10 @@ type Turn = {
   silent: boolean;
 };
 
-async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn) {
+async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn, signal: AbortSignal) {
   await generateText({
     model: anthropic("claude-sonnet-5-5"),
+    abortSignal: signal, // a stopped turn stops here, and doesn't run its tools
     instructions: SYSTEM_PROMPT,
     messages,
     // stay_silent ends the turn at once: no extra model call to hear it say nothing. Not if a screen was opened too:
@@ -544,12 +548,12 @@ import { anthropicContent as content, anthropicDropOldImages as dropOldImages, a
 type Message = Anthropic.MessageParam;
 const client = new Anthropic();
 
-async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn) {
+async function ask(messages: Message[], who: { conversationId: string; subject: string }, turn: Turn, signal: AbortSignal) {
   for (let round = 0; round < 6; round++) {
     const reply = await client.messages.create({
       model: "claude-opus-5-5", max_tokens: 16000, system: SYSTEM_PROMPT,
       messages: [...messages, ...turn.added], tools: anthropicTools(ui, undefined, { woken: turn.woken }),
-    });
+    }, { signal });
     if (reply.stop_reason !== "tool_use") {
       // A reply cut short can hold a tool call that never ran: in the history, it would make every later request fail.
       const said = reply.content.filter((b) => b.type !== "tool_use");
@@ -587,7 +591,8 @@ OpenAI and Bedrock follow the Anthropic version: their loop from "Wiring the age
   - **Listed on every turn, works only on woken ones.** `stay_silent` is in the tool list whether `woken` is `true` or `false`, so the list never changes between turns: Claude models with preserved thinking (Fable 5.x, Opus 5.5, Sonnet 5.5, Haiku 5.5) reject or drop earlier reasoning when the tool list changes mid-conversation. On a turn the user wrote it's refused, so they always get an answer: the adapters do this from `woken`; with the run helpers (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `bedrockToolResult`, `ui.runTool`) pass the turn in `who`, `{ ...who, woken }`. `filter` doesn't remove it.
   - **The same goes for `filter`.** Changing which surfaces the list offers mid-conversation (e.g. the rest once the user is linked) changes the tool list too. With those Claude models, keep the list whole and pass `filter` only to the run helper, which refuses what it excludes.
   - **Say when, with `formatEventsForAgent(events, { woken: true })`.** Silence is right after a success the screen showed, and wrong after a failure, a reported problem or a flow left unfinished. Models that only see the tool tend to stay silent in all of them. On WhatsApp and other chats that are the user's record, pass `confirmSuccess: true` too: a success then gets a one-sentence confirmation with its reference, and `stay_silent` is left for wakes that would only repeat the agent's last message. In evals on the demo's job application, the default left the agent silent after every send (1 of 8 scenes passed); with the option, 7 of 8 did.
-- **One turn at a time, everywhere.** `ui.turn` waits for the conversation's running turn, then runs yours with a lease in the store (`acquireTurn`/`releaseTurn`; `sqliteStore()`, `postgresStore()` and `MemoryStore` have them). The lease is renewed while the turn runs and expires `ttlMs` (60 s) after a process dies mid-turn, so a crash doesn't block the conversation. A turn that waits longer than `waitMs` (5 min) for another instance throws `TurnBusyError`. Read the cursor inside the turn, as `runTurn` does: then a wake event recorded while another turn ran is picked up by the next one, never handled twice.
+- **One turn at a time, everywhere.** `ui.turn` waits for the conversation's running turn, then runs yours with a lease in the store (`acquireTurn`/`releaseTurn`; `sqliteStore()`, `postgresStore()` and `MemoryStore` have them). The lease is renewed while the turn runs and expires `ttlMs` (60 s) after a process dies mid-turn, so a crash doesn't block the conversation. A turn that waits longer than `waitMs` (5 min) for another instance throws `TurnBusyError`; turns on the same instance wait for each other, each bounded by `timeoutMs`. Read the cursor inside the turn, as `runTurn` does: then a wake event recorded while another turn ran is picked up by the next one, never handled twice.
+- **A turn that hangs or loses its lease is stopped.** Past `timeoutMs` (3 min; `0` for none), or when the lease may be lost (a renewal refused, or none landing for 5/6 of `ttlMs`, so before the store lets another instance take it; one renewal that fails or is slow is forgiven), the turn's `signal` aborts and `ui.turn` rejects with `TurnAbortedError` (`reason`: `"timeout"` or `"lease_lost"`). The next turn starts at once, even if your code ignores the signal. So pass `signal` to the model call, and after it, check `signal.aborted` before saving or sending anything, as `runTurn` does: a stopped turn that went on to reply would answer twice. Never await `ui.turn` for the same conversation inside a turn: it waits for the turn it's in until `timeoutMs` stops that one (the error says why), and only then runs. Started without awaiting it (from `onEvent`, a timer or a queue), it runs after the turn ends.
 - **Show that it's thinking.** A woken turn starts while the user is on the screen. Count turns waiting or running per conversation around `ui.turn` and show "typing…" in your chat while it's above zero.
 - **The agent module must be loaded for its `ui.onEvent` to run.** Where routes load lazily (React Router, serverless functions), a server that just restarted has no listener until something imports the agent, and a screen event's wake is lost (its context isn't: the cursor picks it up on the next message). Import the agent module from the route that mounts the API.
 - **`onEvent` never holds up the screen.** The user's request returns without waiting for the promise you return, and if `onEvent` throws, the error is logged and the action still counts. So start the turn and return; don't do the work inline.
@@ -1251,7 +1256,7 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `ui.update(contract, link, fields, { release? })` | For surfaces with `live` fields: sets some of them (typed by the contract) over what `resolve` and handlers return, or hands them back (`release`); stored, and shown on the open screen within a moment. `link` is a `sessionId`, which returns `{ revision }` (how many updates the screen has had), or `{ conversationId }`, which changes every open link to the surface in the conversation and returns `{ updated: [{ sessionId, revision }] }`; with none open, it throws. Throws `invalid_payload`, `not_found`, `expired` or `completed` |
 | `ui.events(conversationId, { after?, limit? })` | The conversation's events, oldest first; with `after` (an event ID), only newer ones. Throws `UnknownEventError` for an unknown `after` |
 | `ui.onEvent(handler)` | Get every event from code that imports `ui` (your agent module), like the `onEvent` option. Returns an unsubscribe function |
-| `ui.turn(conversationId, fn, { ttlMs?, waitMs? })` | What `fn` returns, after running it as the conversation's only agent turn, here and on instances sharing the store. Throws `TurnBusyError` after waiting `waitMs` (default 5 min) |
+| `ui.turn(conversationId, fn, { ttlMs?, waitMs?, timeoutMs? })` | What `fn({ conversationId, signal })` returns, after running it as the conversation's only agent turn, here and on instances sharing the store. Throws `TurnBusyError` after waiting `waitMs` (default 5 min), `TurnAbortedError` when the turn runs past `timeoutMs` (default 3 min) or loses its lease (`signal` aborts too) |
 | `ui.onSilentWake(handler)` | Like the `onSilentWake` option, from code that imports `ui`. Returns an unsubscribe function |
 | `ui.forget({ conversationId } \| { subject } \| { expiredBefore })` | Deletes matching sessions with their events and files: a deletion request, or a retention policy run on a schedule. Returns the counts. It only calls the store's `forget`: files on object storage are deleted only if that does it ("Persistence") |
 | `ui.ready` | Resolves once abandon timers from before a restart are re-armed |
