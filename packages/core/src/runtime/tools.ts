@@ -3,6 +3,7 @@ import { UiCallingError } from "../types";
 import type { ErrorInfo, SilentWake, SurfaceLink, ToolRun, ToolSpec, Who } from "../runtime";
 import type { RuntimeContext } from "./context";
 import { STAY_SILENT } from "./util";
+import type { Called } from "./links";
 
 /** Added to every surface's tool schema so the screen speaks the conversation's language. */
 export const LOCALE = z
@@ -25,9 +26,6 @@ const STAY_SILENT_SPEC: ToolSpec = {
     required: ["reason"],
   },
 };
-
-/** What `ui.call` returns: what `runTool` turns into the model's tool result. */
-type Called = { url: string; sessionId: string; surface: string; locale: string; ctaLabel: string; expiresAt: string; summary: string | undefined };
 
 /** What the tools module needs from the rest of the runtime, until those parts are modules of their own. */
 export type ToolsDeps = {
