@@ -57,8 +57,9 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     const { issue } = await ui.device(token, getCookie(c, DEVICE_COOKIE));
     if (issue) give(c, DEVICE_COOKIE, token, issue);
     if (await verifyAgain(c, token)) {
-      const rest = c.req.path.slice(c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length);
-      if (rest === "" || rest === "/") return c.json(await internal!.promptFor(token));
+      // Without a trailing slash, which some hosts add (Next.js's trailingSlash).
+      const rest = c.req.path.slice(c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length).replace(/\/+$/, "");
+      if (rest === "") return c.json(await internal!.promptFor(token));
       if (rest !== "/verify" && rest !== "/verify/send") throw new UiCallingError("verification_required", "Verify first");
     }
     await next();
