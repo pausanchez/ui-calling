@@ -1068,7 +1068,7 @@ await check("server: every route answers the same with a trailing slash, as Next
   assert.ok(run.ok && !run.silent);
   const t = run.link.url.split("/s/")[1]!;
   const fetchHandler = uiCallingHandler(ui);
-  // Mounted in the app's own Hono, as `init` does for Vite: there the app's router decides, so it needs strict: false too.
+  // Mounted in the app's own Hono, as `init` writes it for Vite: there the app's router decides, so it needs strict: false too.
   const mounted = new Hono({ strict: false });
   mounted.route("/api/ui", uiCallingRoutes(ui));
   const routes: [string, string, unknown?][] = [
