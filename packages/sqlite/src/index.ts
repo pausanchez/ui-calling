@@ -67,6 +67,11 @@ function DEFAULT_PATH() {
   return process.env.NODE_ENV === "production" ? ".ui-calling/ui-calling.db" : "node_modules/.cache/ui-calling/ui-calling.db";
 }
 
+/** How long a read-then-write waits for another process holding the file's write lock. */
+const WRITE_WAIT_MS = 30_000;
+// SQLITE_BUSY and its extended codes (BUSY_RECOVERY, BUSY_SNAPSHOT, …).
+const isBusy = (err: unknown) => ((err as { errcode?: number }).errcode ?? 0) % 256 === 5;
+
 function open(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
@@ -118,6 +123,7 @@ function open(path: string) {
   `);
 
   const q = {
+    busyTimeout: db.prepare("PRAGMA busy_timeout"),
     insertSession: db.prepare("INSERT INTO ui_sessions (id, token_hash, conversation_id, status, json) VALUES (?, ?, ?, ?, ?)"),
     byToken: db.prepare("SELECT json FROM ui_sessions WHERE token_hash = ?"),
     byId: db.prepare("SELECT json FROM ui_sessions WHERE id = ?"),
@@ -187,20 +193,39 @@ function open(path: string) {
     return stmt;
   };
   /**
-   * A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
-   * file can't write in between (and lose this write, or have it lose theirs); it waits up to busy_timeout.
+   * Runs a write when no other process holds the file's write lock. While another does, it asks again between short
+   * pauses, for up to WRITE_WAIT_MS: SQLite's own wait (busy_timeout) would block this whole process meanwhile, and
+   * gives up after it even when the other process kept taking the lock back in turn (UIC-139). Your own busy_timeout
+   * on `store.db` is kept for your queries.
    */
-  const atomic = <T>(fn: () => T): T => {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = fn();
-      db.exec("COMMIT");
-      return out;
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
+  const whenFree = async <T>(fn: () => T, transaction: boolean): Promise<T> => {
+    const until = Date.now() + WRITE_WAIT_MS;
+    for (let pause = 2; ; pause = Math.min(pause * 2, 100)) {
+      const own = (q.busyTimeout.get() as { timeout: number }).timeout;
+      db.exec("PRAGMA busy_timeout = 0");
+      try {
+        if (!transaction) return fn();
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const out = fn();
+          db.exec("COMMIT");
+          return out;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      } catch (err) {
+        if (!isBusy(err) || Date.now() >= until) throw err;
+      } finally {
+        db.exec(`PRAGMA busy_timeout = ${own}`);
+      }
+      await new Promise((r) => setTimeout(r, pause / 2 + Math.random() * pause));
     }
   };
+  /** A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
+   * file can't write in between (and lose this write, or have it lose theirs). */
+  const atomic = <T>(fn: () => T) => whenFree(fn, true);
+  const write = <T>(fn: () => T) => whenFree(fn, false);
   const one = <T>(row: unknown) => (row ? (JSON.parse((row as { json: string }).json) as T) : undefined);
   const many = <T>(rows: unknown[]) => rows.map((r) => JSON.parse((r as { json: string }).json) as T);
 
@@ -210,7 +235,7 @@ function open(path: string) {
     close: () => db.close(),
 
     async createSession(session: UiSession, tokenHash: string) {
-      q.insertSession.run(session.id, tokenHash, session.conversationId, session.status, JSON.stringify(session));
+      await write(() => q.insertSession.run(session.id, tokenHash, session.conversationId, session.status, JSON.stringify(session)));
     },
     async getSessionByTokenHash(tokenHash: string) {
       return one<UiSession>(q.byToken.get(tokenHash));
@@ -219,7 +244,7 @@ function open(path: string) {
       return one<UiSession>(q.byId.get(id));
     },
     async updateSession(id: string, patch: Partial<UiSession>) {
-      atomic(() => {
+      await atomic(() => {
         const current = one<UiSession>(q.byId.get(id));
         if (!current) return;
         const next = { ...current, ...patch };
@@ -227,7 +252,7 @@ function open(path: string) {
       });
     },
     async updateSessionIf(id: string, status: SessionStatus, patch: Partial<UiSession>) {
-      return Number(q.updateSessionIf.run(patch.status ?? status, JSON.stringify(patch), id, status).changes) > 0;
+      return Number((await write(() => q.updateSessionIf.run(patch.status ?? status, JSON.stringify(patch), id, status))).changes) > 0;
     },
     async mergeLive(id: string, patch: Record<string, unknown>, at: string, release?: string[]) {
       return atomic(() => {
@@ -247,7 +272,7 @@ function open(path: string) {
       });
     },
     async appendEvent(event: UiEvent) {
-      q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event));
+      await write(() => q.insertEvent.run(event.id, event.sessionId, event.conversationId, JSON.stringify(event)));
     },
     async countEvents({ sessionId, kind, wake, since }: CountQuery) {
       // JSON booleans come out of json_extract as 1 and 0.
@@ -352,7 +377,7 @@ function open(path: string) {
     // Files sit in the same database as blobs: fine for screenshots and photos on one machine.
     // For larger files or several servers, implement these four on object storage.
     async putFile(file: UiFile, bytes: Uint8Array) {
-      q.insertFile.run(file.id, file.sessionId, JSON.stringify(file), bytes);
+      await write(() => q.insertFile.run(file.id, file.sessionId, JSON.stringify(file), bytes));
     },
     async getFile(id: string) {
       const row = q.fileById.get(id) as { json: string; bytes: Uint8Array } | undefined;
@@ -362,48 +387,50 @@ function open(path: string) {
       return many<UiFile>(q.filesBySession.all(sessionId));
     },
     async deleteFile(id: string) {
-      q.deleteFile.run(id);
+      await write(() => q.deleteFile.run(id));
     },
     async fileExists(id: string) {
       return q.fileExists.get(id) !== undefined;
     },
     async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
-      const now = Date.now();
-      if (Number(q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs).changes) > 0) return { status: "claimed" };
+      // The time is read once the file is free: a wait for another process doesn't age the claim.
+      const claimed = await write(() => {
+        const now = Date.now();
+        return q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs);
+      });
+      if (Number(claimed.changes) > 0) return { status: "claimed" };
       const row = q.keyOf.get(sessionId, key) as { done: number; event_id: string | null } | undefined;
       // Gone when another process freed it just now: the next retry gets it.
       return row?.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
     },
     async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
-      q.finishKey.run(sessionId, key, Date.now(), eventId ?? null);
+      await write(() => q.finishKey.run(sessionId, key, Date.now(), eventId ?? null));
     },
     async releaseEventKey(sessionId: string, key: string, holder?: string) {
-      q.releaseKey.run(sessionId, key, holder ?? null, holder ?? null);
+      await write(() => q.releaseKey.run(sessionId, key, holder ?? null, holder ?? null));
     },
     async acquireTurn(conversationId: string, holder: string, ttlMs: number) {
-      const now = Date.now();
-      return Number(q.acquireTurn.run(conversationId, holder, now + ttlMs, now).changes) > 0;
+      const taken = await write(() => {
+        const now = Date.now();
+        return q.acquireTurn.run(conversationId, holder, now + ttlMs, now);
+      });
+      return Number(taken.changes) > 0;
     },
     async releaseTurn(conversationId: string, holder: string) {
-      q.releaseTurn.run(conversationId, holder);
+      await write(() => q.releaseTurn.run(conversationId, holder));
     },
     async forget(filter: ForgetFilter) {
       // The session's subject and expiry live in its JSON: pick the sessions in code, then delete by ID.
       const ids = many<UiSession>(q.allSessions.all()).filter((s) => matchesForget(s, filter)).map((s) => s.id);
       const result = { sessions: 0, events: 0, files: 0 };
-      db.exec("BEGIN");
-      try {
+      await atomic(() => {
         for (const id of ids) {
           result.events += Number(q.deleteEventsOf.run(id).changes);
           result.files += Number(q.deleteFilesOf.run(id).changes);
           q.deleteKeysOf.run(id);
           result.sessions += Number(q.deleteSession.run(id).changes);
         }
-        db.exec("COMMIT");
-      } catch (err) {
-        db.exec("ROLLBACK");
-        throw err;
-      }
+      });
       return result;
     },
   };
