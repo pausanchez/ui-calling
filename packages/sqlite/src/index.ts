@@ -67,6 +67,10 @@ function DEFAULT_PATH() {
   return process.env.NODE_ENV === "production" ? ".ui-calling/ui-calling.db" : "node_modules/.cache/ui-calling/ui-calling.db";
 }
 
+/** How long a read-then-write waits for another process holding the file's write lock. */
+const WRITE_WAIT_MS = 30_000;
+const isBusy = (err: unknown) => (err as { errcode?: number }).errcode === 5;
+
 function open(path: string) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
@@ -188,10 +192,24 @@ function open(path: string) {
   };
   /**
    * A read then a write as one step. IMMEDIATE takes the write lock before reading, so another process sharing the
-   * file can't write in between (and lose this write, or have it lose theirs); it waits up to busy_timeout.
+   * file can't write in between (and lose this write, or have it lose theirs). While another holds it, this one asks
+   * again between short pauses, for up to WRITE_WAIT_MS: SQLite's own wait (busy_timeout) would block this process
+   * meanwhile, and gives up after 5 s even when the other process kept taking the lock back in turn (UIC-139).
    */
-  const atomic = <T>(fn: () => T): T => {
-    db.exec("BEGIN IMMEDIATE");
+  const atomic = async <T>(fn: () => T): Promise<T> => {
+    const until = Date.now() + WRITE_WAIT_MS;
+    for (let pause = 2; ; pause = Math.min(pause * 2, 100)) {
+      db.exec("PRAGMA busy_timeout = 0");
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (err) {
+        if (!isBusy(err) || Date.now() >= until) throw err;
+      } finally {
+        db.exec("PRAGMA busy_timeout = 5000");
+      }
+      await new Promise((r) => setTimeout(r, pause / 2 + Math.random() * pause));
+    }
     try {
       const out = fn();
       db.exec("COMMIT");
@@ -219,7 +237,7 @@ function open(path: string) {
       return one<UiSession>(q.byId.get(id));
     },
     async updateSession(id: string, patch: Partial<UiSession>) {
-      atomic(() => {
+      await atomic(() => {
         const current = one<UiSession>(q.byId.get(id));
         if (!current) return;
         const next = { ...current, ...patch };
