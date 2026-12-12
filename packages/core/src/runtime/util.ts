@@ -21,3 +21,8 @@ export async function sha256(s: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+/** What marks `ctx.unchanged()`'s answer. */
+export const UNCHANGED = Symbol("ui-calling.unchanged");
+/** Whether a handler returned `ctx.unchanged()`. */
+export const isUnchanged = (v: unknown): v is { readonly [UNCHANGED]: true; data?: unknown } => typeof v === "object" && v !== null && UNCHANGED in v;

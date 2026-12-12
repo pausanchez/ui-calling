@@ -1,0 +1,312 @@
+import { z } from "zod";
+import type { AnySurface, SurfaceInput } from "../surface";
+import { LIFECYCLE_EVENTS, SurfaceError, UiCallingError, type LifecycleEvent, type UiFile, type UiFileRef, type UiSession } from "../types";
+import type { SurfaceContext, TraceStep, Unchanged } from "../runtime";
+import type { createAbandon } from "./abandon";
+import { LIFECYCLE_TEXT, eventFinder, type Claim, type HeldEvent, type OwnClaim, type RuntimeContext } from "./context";
+import type { createEvents } from "./events";
+import { fileRef, type createFiles } from "./files";
+import type { createLive } from "./live";
+import { safeDescribe, safeSummary } from "./summary";
+import { EVENT_KEY, UNCHANGED, isUnchanged } from "./util";
+import type { createVerify } from "./verify";
+
+type Events = ReturnType<typeof createEvents>;
+type Live = ReturnType<typeof createLive>;
+type Files = ReturnType<typeof createFiles>;
+
+/** What the emit module needs from the rest of the runtime, until those parts are modules of their own. */
+export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
+  Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
+  Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon"> &
+  Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
+    hasClaims: boolean;
+    claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
+    maxEvents: number;
+    atSession(err: UiCallingError, session: UiSession): UiCallingError;
+    updateSession(id: string, patch: Partial<UiSession>): Promise<void>;
+  };
+
+/** What the screen may report about its own failures (e.g. a third-party API it calls from the browser). */
+const CLIENT_ERROR = z.object({
+  source: z.enum(["client", "render"]).default("client"),
+  code: z.string().max(60).default("client_error"),
+  message: z.string().max(500),
+  retryable: z.boolean().default(false),
+  /** What the user was doing, e.g. "loading the carrier map". */
+  context: z.string().max(200).optional(),
+});
+
+/** The claim on a link's first `opened`: not a valid screen key (`:`), so no action's key can take it. */
+const OPENED_KEY = "ui-calling:opened";
+/** How long a load waits for another load recording the link's first open. */
+const OPEN_WAIT_MS = 2_000;
+
+const CLIENT_LIFECYCLE = new Set<string>(["opened", "left", "completed"]);
+
+/**
+ * What the screen sends: an action (its handler, its key, the event the agent reads), a lifecycle step (the first
+ * open, recorded once however many loads race for it), or an error the screen reports. Also the context handlers
+ * and `resolve` get (`ctxOf`).
+ */
+export function createEmit(
+  { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
+  {
+    hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
+    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon,
+  }: EmitDeps,
+) {
+  function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
+    const ctx: SurfaceContext = {
+      ...(eventKey ? { eventKey } : {}),
+      session,
+      input: session.input as SurfaceInput<AnySurface>,
+      subject: session.subject,
+      conversationId: session.conversationId,
+      locale: session.locale,
+      files: async (ids) => {
+        const own = (await store.listFiles?.(session.id)) ?? [];
+        if (!ids) return own.map(fileRef);
+        // By ID, files from this user's earlier links to the same screen count too: a draft outlives its link.
+        const found = await Promise.all(ids.map(async (id) => own.find((f) => f.id === id) ?? (await usableFile(session, id))?.file));
+        return found.filter((f): f is UiFile => Boolean(f)).map(fileRef);
+      },
+      resolve: () => impls.get(session.surface)!.resolve(session.input as never, ctx),
+      unchanged: (data) => ({ [UNCHANGED]: true, data }) as Unchanged,
+      release: async (...fields) => {
+        const own = liveFields(session.surface) ?? [];
+        const names = (fields as string[]).filter((f) => own.includes(f));
+        if (stored && names.length) await writeLive(session, {}, names);
+      },
+      reportError: async (err, attempted) => {
+        if (!stored) return;
+        const info = toErrorInfo(err);
+        // resolve runs on every load and after every event: one report per code, not one per run.
+        // One recorded quietly told the agent nothing, unless errors never wake it.
+        const told = opts.wakeOnError === false ? {} : { wake: true };
+        if (await eventFinder(store, session.id)({ kind: "error", ...told, payload: { code: info.code } })) return;
+        await recordError(session, info, "partial", undefined, attempted);
+      },
+    };
+    return ctx;
+  }
+
+  /** Whether this link's first `opened` is stored. */
+  async function hasOpened(sessionId: string) {
+    return Boolean(await eventFinder(store, sessionId)({ type: "opened" }));
+  }
+
+  /**
+   * Whether a load is the link's first open. The link being marked opened isn't enough: the `opened` event is a second
+   * write, which can fail (or the instance can die) after the first, and then no later load would wake the agent or
+   * snapshot what they saw. So a load is the first open until an `opened` event is stored, and one load at a time
+   * may record it (a claim, like an action's key). `t: undefined`: another load is recording it right now.
+   */
+  async function firstOpen(session: UiSession, held: HeldEvent): Promise<{ t?: LifecycleEvent; own?: OwnClaim }> {
+    const openedAt = new Date().toISOString();
+    if (!hasClaims) {
+      // Without claims the move is the lock; a link marked opened with no `opened` stored opens again (two tabs
+      // loading at that moment may then both record it).
+      if (await moveSession(session.id, "sent", { status: "opened", openedAt })) return { t: "opened" };
+      return { t: (await hasOpened(session.id)) ? "returned" : "opened" };
+    }
+    const until = Date.now() + OPEN_WAIT_MS;
+    for (;;) {
+      const claim = await claimKey(session.id, OPENED_KEY);
+      if (claim.status === "done") return { t: "returned" };
+      if (claim.status === "claimed") {
+        held.key = claim;
+        try {
+          // Stored, but the write answered an error: done, not a second first open.
+          if (await hasOpened(session.id)) {
+            await claim.finish();
+            return { t: "returned" };
+          }
+          // Already opened when an earlier try's event wasn't stored: it stays as it is.
+          await moveSession(session.id, "sent", { status: "opened", openedAt });
+        } catch (err) {
+          await claim.release();
+          throw err;
+        }
+        return { t: "opened", own: claim };
+      }
+      // Another load is recording it: wait for how that ends, so this one is `returned` after it, or the first open.
+      if (Date.now() >= until) return {};
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  async function emitEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void) {
+    const held: HeldEvent = {};
+    try {
+      return await runEvent(token, type, rawPayload, key, seen, held);
+    } finally {
+      // However it ended. One neither finished nor freed (the store failed after the handler ran) goes stale from here.
+      held.key?.stop();
+      // Nothing was recorded: a repeat, `ctx.unchanged()`, or a store that failed.
+      await giveBack(held);
+    }
+  }
+
+  async function runEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void, held: HeldEvent) {
+    if (key !== undefined && !EVENT_KEY.test(key)) throw new UiCallingError("invalid_payload", "The event key must be 8–64 letters, digits, - or _");
+    let session = await verifiedSession(token);
+    seen(session);
+    const impl = impls.get(session.surface)!;
+    // Whoever holds the link can post events: cap them so a loop or a script can't flood the agent.
+    const tooMany = () => new UiCallingError("too_many_events", "This screen has sent too many events");
+    const stored = await countEvents({ sessionId: session.id });
+    if (stored >= maxEvents) throw tooMany();
+
+    if (type === "error") {
+      const parsed = CLIENT_ERROR.safeParse(rawPayload);
+      if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
+      const { source, context, ...info } = parsed.data;
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
+      const event = await recordError(session, info, source, undefined, context, held);
+      return { event, data: undefined };
+    }
+
+    if ((LIFECYCLE_EVENTS as readonly string[]).includes(type)) {
+      if (!CLIENT_LIFECYCLE.has(type)) throw new UiCallingError("unknown_event", `${type} is server-only`);
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
+      let t: LifecycleEvent | undefined = type as LifecycleEvent;
+      const first = t === "opened" ? await firstOpen(session, held) : undefined;
+      if (first) t = first.t;
+      // Another load is recording this link's first open right now: it speaks for this one too.
+      if (!t) return { event: undefined, data: undefined };
+      if (t === "completed") await updateSession(session.id, { status: "completed" });
+      try {
+        session = (await store.getSession(session.id))!;
+        // On first open, capture what the user is looking at: data may have changed since the link was sent.
+        // A load failure was already recorded by open(); here it only means no snapshot.
+        const state =
+          t === "opened"
+            ? await impl.resolve(session.input as never, ctxOf(session)).then((d) => safeSummary(impl, shown(session, d, session.live), { time }), () => undefined)
+            : undefined;
+        // A first open stored only after they acted on the screen (its first try failed, and the screen doesn't
+        // send it again): the agent already heard about those actions, so it isn't "they just opened it".
+        const late = t === "opened" && (await countEvents({ sessionId: session.id, kind: "domain" })) > 0;
+        const event = await record(session, {
+          type: t,
+          kind: "lifecycle",
+          payload: late ? { late: true } : {},
+          description: late ? `${LIFECYCLE_TEXT.opened} (recorded late: they had already acted on it)` : LIFECYCLE_TEXT[t],
+          state,
+          // Only the first open: `returned` and `left` are steps the agent reads on its next turn.
+          wake: t === "opened" && !late && opts.wakeOnOpen === true,
+        }, held);
+        recorded(held);
+        await first?.own?.finish(event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
+        if (t === "opened") watchAbandon(session.id, session.surface);
+        return { event, data: undefined };
+      } catch (err) {
+        // The first open wasn't stored: free it, so the next load is recorded as `opened`. If this write fails too,
+        // the claim goes stale after `eventKeyStaleMs` and the same happens then.
+        await first?.own?.release();
+        throw err;
+      }
+    }
+
+    // Own keys only: "constructor" or "__proto__" aren't events.
+    const def = Object.hasOwn(impl.surface.events, type) ? impl.surface.events[type] : undefined;
+    if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
+    const parsed = def.payload.safeParse(rawPayload);
+    if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
+    const payload = def.files?.length ? withFileIds(session, def.files, parsed.data) : parsed.data;
+
+    // Redacted fields go to the handler only: never to storage, describe() or the agent.
+    const visible = def.redact?.length
+      ? { ...(payload as object), ...Object.fromEntries(def.redact.map((k: string) => [k, "[redacted]"])) }
+      : payload;
+    // Claim the key before running anything: a retry that arrives while the first try is still running, or after
+    // it finished, must not run the handler again.
+    let own: OwnClaim | undefined;
+    if (key !== undefined && hasClaims) {
+      const claim = await claimKey(session.id, key);
+      if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
+      if (claim.status === "done") {
+        const event = claim.eventId ? await eventFinder(store, session.id)({ id: claim.eventId }) : undefined;
+        trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
+        const data = await ctxOf(session).resolve().catch(() => undefined);
+        const live = await freshLive(session);
+        return { event, data: shown(session, data, live), live: liveForScreen(live), repeat: true as const };
+      }
+      held.key = own = claim;
+    }
+    // Every file ID the event points at must be this user's, before the handler runs: handlers don't check it
+    // themselves. After the key, so a retry of an action that already ran gets its result even if a file is gone since.
+    let files: UiFileRef[] | undefined;
+    if (def.files?.length) {
+      try {
+        files = await eventFiles(session, def.files, payload as Record<string, unknown>, def.redact);
+      } catch (err) {
+        await own?.release();
+        throw err;
+      }
+    }
+    // Before the handler: an action that couldn't be recorded doesn't run.
+    try {
+      if (!(await takeEvent(session, held, stored))) throw tooMany();
+    } catch (err) {
+      await own?.release();
+      throw err;
+    }
+    const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
+    let data: unknown;
+    const started = Date.now();
+    const finished = (outcome: TraceStep["outcome"]) =>
+      handler && trace(session, { step: "handler.finished", type, ...(key ? { key } : {}), ms: Date.now() - started, outcome });
+    try {
+      data = handler ? await handler(payload, ctxOf(session, key)) : undefined;
+    } catch (err) {
+      finished("failed");
+      // A code the contract doesn't list: the screen has no message for it.
+      if (def.reasons && err instanceof SurfaceError && !def.reasons.includes(err.code)) {
+        console.warn(`[ui-calling] ${session.surface}: the ${type} handler threw "${err.code}", which the event's reasons don't list`);
+      }
+      // Nothing happened, so a retry may run it again.
+      await own?.release();
+      // The intent still matters: the agent learns what the user tried and why it didn't happen.
+      const info = toErrorInfo(err);
+      await recordError(session, info, "action", type, safeDescribe(def, visible, type), held);
+      throw atSession(
+        info.refused
+          ? new UiCallingError("refused", "That action was refused", 422, info.retryable, info.code)
+          : new UiCallingError("upstream_error", "That action couldn't be completed", 502, info.retryable, info.code),
+        session,
+      );
+    }
+    finished(isUnchanged(data) ? "unchanged" : "ok");
+    // The handler said nothing happened (a repeat): no event, no wake, just the screen's current data.
+    if (isUnchanged(data)) {
+      await own?.finish();
+      const raw = data.data ?? (await ctxOf(session).resolve().catch(() => undefined));
+      const live = await freshLive(session);
+      return { event: undefined, data: shown(session, raw, live), live: liveForScreen(live) };
+    }
+    // What the screen will show: the handler's data, with what the agent set (ui.update) still over it.
+    const live = await freshLive(session);
+    const screen = data ? shown(session, data, live) : undefined;
+    // If recording fails from here on, the request fails and the key stays claimed: the screen never shows a
+    // success the agent can't see, and a retry after `eventKeyStaleMs` runs the handler again with the same key.
+    const event = await (def.wake ? recordWaking : record)(session, {
+      type,
+      kind: "domain",
+      payload: visible,
+      description: safeDescribe(def, visible, type),
+      // The outcome of the action, so the agent knows what the user now sees (e.g. the new ticket number).
+      state: screen ? safeSummary(impl, screen, { after: { type, payload: visible } as never, time }) : undefined,
+      wake: def.wake ?? false,
+      ...(def.includePayload === false ? { payloadForAgent: false } : {}),
+      ...(files?.length ? { files } : {}),
+    }, held);
+    recorded(held);
+    // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
+    await own?.finish(event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+    return { event, data: screen, live: liveForScreen(live) };
+  }
+
+  return { ctxOf, emitEvent };
+}
