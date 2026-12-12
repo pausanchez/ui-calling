@@ -17,11 +17,12 @@ export type UiSession = {
   /** For `bindToDevice` surfaces: the hash of the secret the first browser to open the link got as a cookie. */
   deviceHash?: string;
   /**
-   * For `bindToDevice` surfaces: a random value drawn with the link. The device secret is derived from it and the
-   * link's token, so every instance hands out the same one. Links created before it existed don't have it.
+   * For `bindToDevice` and `verify` surfaces: a random value drawn with the link. The device secret, and the cookie
+   * of a browser that typed the right PIN or code, are derived from it and the link's token, so every instance hands
+   * out the same ones. Links created before it existed don't have it.
    */
   deviceNonce?: string;
-  /** For `verify` surfaces: when the user proved who they are on this link. */
+  /** For `verify` surfaces: when the user first proved who they are on this link (each browser proves it again). */
   verifiedAt?: string;
   /** For `verify` surfaces: wrong PINs or codes typed on this link. */
   verifyFailures?: number;

@@ -385,6 +385,9 @@ export type TurnContext = {
   signal: AbortSignal;
 };
 
+/** How long a new link to a surface this instance doesn't have counts as a deploy still rolling out (UIC-134). */
+const SURFACE_ROLLOUT_MS = 15 * 60_000;
+
 export function createUiCalling(opts: UiCallingOptions) {
   const store = opts.store ?? new MemoryStore();
   const ttl = opts.ttlSeconds ?? 60 * 60;
@@ -439,6 +442,15 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (Date.parse(session.expiresAt) < Date.now()) throw atSession(new UiCallingError("expired", "This link has expired"), session);
     // Once the user finishes, the link stops working: a tab left open, or a forwarded link, can't act again.
     if (session.status === "completed") throw atSession(new UiCallingError("completed", "This screen is already done"), session);
+    // This instance doesn't have the link's surface. A new link most likely comes from a newer instance while a deploy
+    // rolls out: retryable, the next request may reach one that has it. An older one's surface was removed or renamed:
+    // to the screen, as good as expired.
+    if (!impls.has(session.surface)) {
+      if (Date.now() - Date.parse(session.createdAt) < SURFACE_ROLLOUT_MS) {
+        throw atSession(new UiCallingError("upstream_error", "This screen isn't available on this server yet", 502, true, "surface_unavailable"), session);
+      }
+      throw atSession(new UiCallingError("expired", "This screen no longer exists", 410, false, "surface_removed"), session);
+    }
     return session;
   }
 
@@ -581,7 +593,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     { listeners, hasClaims, maxEvents, maxWakes, count, warnNoCount, claimKey, oneAtATime, updateSession },
   );
   const ctx: RuntimeContext = { opts, store, impls, time, moveSession, record, trace };
-  const { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device } = createVerify(ctx, {
+  const { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device, browserVerified, promptFor } = createVerify(ctx, {
     sessionFor,
     atSession,
     count,
@@ -911,7 +923,20 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
   };
   // What @ui-calling/server and the repo's tests need that isn't the API: not enumerable, not on the UiCalling type.
-  Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters, baseUrl: opts.baseUrl } satisfies UiCallingInternal });
+  Object.defineProperty(api, INTERNAL, {
+    value: {
+      waitForUpdate,
+      liveWaiters,
+      baseUrl: opts.baseUrl,
+      browserVerified,
+      promptFor,
+      async verifyBrowser(token: string, typed: string, again: boolean) {
+        const { issue } = await verify(token, typed, again);
+        return { issue, screen: await api.open(token) };
+      },
+      sendCodeAgain: (token: string) => sendCode(token, true),
+    } satisfies UiCallingInternal,
+  });
   return api;
 }
 
@@ -927,6 +952,17 @@ export type UiCallingInternal = {
   liveWaiters: Map<string, Set<() => void>>;
   /** `createUiCalling`'s `baseUrl`: an https one makes the device cookie Secure even when TLS ends at a proxy. */
   baseUrl: string;
+  /**
+   * `verify` surfaces: whether this browser sent the link's cookie, the one the right PIN or code gave it, whether
+   * or not the link is verified yet. True for every other surface, and for links without `deviceNonce`.
+   */
+  browserVerified(token: string, presented?: string): Promise<boolean>;
+  /** What `open` answers a browser that must verify a link another one has: the PIN step, no data. */
+  promptFor(token: string): Promise<Awaited<ReturnType<UiCalling["open"]>>>;
+  /** `ui.verify` for a browser (`again`: one that must verify a link another one has), and the cookie to give it. */
+  verifyBrowser(token: string, typed: string, again: boolean): Promise<{ issue?: string; screen: Awaited<ReturnType<UiCalling["open"]>> }>;
+  /** `ui.sendCode` for a browser that must verify a link another one has. */
+  sendCodeAgain(token: string): Promise<{ hint?: string }>;
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;
