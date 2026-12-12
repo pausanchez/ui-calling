@@ -941,8 +941,8 @@ export type UiCallingInternal = {
   /** `createUiCalling`'s `baseUrl`: an https one makes the device cookie Secure even when TLS ends at a proxy. */
   baseUrl: string;
   /**
-   * `verify` surfaces: whether this browser, by the cookie it sent, may use a link verified in another one. True for
-   * links not yet verified (the runtime asks for the PIN itself) and for every other surface.
+   * `verify` surfaces: whether this browser sent the link's cookie, the one the right PIN or code gave it, whether
+   * or not the link is verified yet. True for every other surface, and for links without `deviceNonce`.
    */
   browserVerified(token: string, presented?: string): Promise<boolean>;
   /** What `open` answers a browser that must verify a link another one has: the PIN step, no data. */

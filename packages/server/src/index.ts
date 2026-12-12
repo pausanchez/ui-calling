@@ -44,12 +44,14 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     const path = c.req.path.slice(0, c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length);
     setCookie(c, name, value, { path, httpOnly: true, sameSite: "Strict", secure: secure(c) });
   };
-  // Each route asks itself, from the cookie: nothing carried from the gate can get lost on the way and let a wrong PIN
-  // in. A core from before per-browser verification has no such links: every browser may use them.
+  // Whether this browser lacks the link's verified cookie. Not whether the link is verified: that can change while a
+  // request is on its way, and a browser without the cookie would get in on the user's PIN. Each route asks itself:
+  // nothing carried from the gate can get lost. A core from before per-browser verification: every browser may.
   const verifyAgain = async (c: Context, token: string) =>
     typeof internal?.browserVerified === "function" && !(await internal.browserVerified(token, getCookie(c, VERIFIED_COOKIE)));
-  // Surfaces with `verify`: a link verified in one browser is verified there only. Another browser (the link was
-  // forwarded) gets the PIN step on open, and nothing else but typing it or asking for a code.
+  // Surfaces with `verify`: only a browser with the cookie the right PIN gave it gets past the PIN step. Any other
+  // (before anyone verified, or the link was forwarded) gets that step on open, and nothing else but typing the PIN
+  // or asking for a code, which are always checked as its own.
   const gate = async (c: Context, next: Next) => {
     const token = c.req.param("token")!;
     const { issue } = await ui.device(token, getCookie(c, DEVICE_COOKIE));

@@ -38,13 +38,25 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     if (needsVerify(session)) throw atSession(new UiCallingError("verification_required", "Verify first"), session);
     return session;
   }
+  // When this runtime started: a `verify` link created since then without its nonce lost it in the store.
+  const startedAt = new Date().toISOString();
+  let warnedNoNonce = false;
   /**
-   * Whether this browser may use a verified link: the one that typed the right PIN or code carries its cookie, and
-   * any other has to type it too. Links created before `deviceNonce` existed stay verified for whoever holds them.
+   * Whether this browser carries the cookie of a `verify` link, the one given for typing the right PIN or code. It
+   * doesn't depend on whether the link is verified yet, which can change while a request is on its way: the cookie
+   * can only have come from the right answer. True for other surfaces, and for links created before `deviceNonce`
+   * existed, which stay verified for whoever holds them.
    */
   async function browserVerified(token: string, presented?: string): Promise<boolean> {
     const session = await sessionFor(token);
-    if (!impls.get(session.surface)?.surface.verify || !session.verifiedAt || !session.deviceNonce) return true;
+    if (!impls.get(session.surface)?.surface.verify) return true;
+    if (!session.deviceNonce) {
+      if (!warnedNoNonce && session.createdAt >= startedAt) {
+        warnedNoNonce = true;
+        console.warn("[ui-calling] a verify link came back from the store without deviceNonce: it's verified for anyone holding it, not per browser. Keep every UiSession field your store is given.");
+      }
+      return true;
+    }
     if (!presented) return false;
     // Compared as hashes: the time it takes says nothing about the secret.
     return (await sha256(presented)) === (await sha256(await verifiedSecret(token, session.deviceNonce)));
@@ -99,7 +111,10 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     await (locked ? storeError : recordError)(
       session,
       locked
-        ? { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
+        ? session.verifiedAt
+          ? // Typed in another browser the link reached: the one that verified keeps working.
+            { code: "verification_locked", message: "Too many wrong PINs or codes in another browser; this link takes no more, but the browser that verified it still opens it", retryable: false }
+          : { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
         : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
       "action",
       "verify",

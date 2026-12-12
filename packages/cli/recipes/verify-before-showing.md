@@ -78,6 +78,7 @@ Nothing to write. `SurfaceProvider` shows its own step, in the user's language (
 ## Watch out
 
 - **Once per browser and link.** The browser that typed the right PIN or code gets a cookie for this link, so reloading doesn't ask again. The same link forwarded to another phone asks again, and its attempts and codes are the link's, not new ones: a wrong PIN there counts toward the lock. A new link asks again. That's the point on a shared phone.
+- **A forwarded link can still lock.** Wrong PINs in another browser count toward the link's limit: the browser that verified keeps working, and the agent hears the lock came from another browser.
 - **The chat's own browser is another browser.** A link verified inside the chat app and opened later in the phone's browser asks again; with codes, that spends one of the link's 3.
 - **Codes are limited to 3 per link,** so a script holding the link can't spend your SMS budget. One that failed to send counts too: it may have gone out.
 - **Both limits hold when requests arrive at once:** each takes its attempt before your `verifier` runs. On your own store, implement `addToSession` so that's also true across instances ([GUIDE.md](../GUIDE.md#persistence)).
