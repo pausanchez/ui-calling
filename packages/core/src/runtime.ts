@@ -581,7 +581,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     { listeners, hasClaims, maxEvents, maxWakes, count, warnNoCount, claimKey, oneAtATime, updateSession },
   );
   const ctx: RuntimeContext = { opts, store, impls, time, moveSession, record, trace };
-  const { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device } = createVerify(ctx, {
+  const { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device, browserVerified, promptFor } = createVerify(ctx, {
     sessionFor,
     atSession,
     count,
@@ -911,7 +911,20 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
   };
   // What @ui-calling/server and the repo's tests need that isn't the API: not enumerable, not on the UiCalling type.
-  Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters, baseUrl: opts.baseUrl } satisfies UiCallingInternal });
+  Object.defineProperty(api, INTERNAL, {
+    value: {
+      waitForUpdate,
+      liveWaiters,
+      baseUrl: opts.baseUrl,
+      browserVerified,
+      promptFor,
+      async verifyBrowser(token: string, typed: string, again: boolean) {
+        const { issue } = await verify(token, typed, again);
+        return { issue, screen: await api.open(token) };
+      },
+      sendCodeAgain: (token: string) => sendCode(token, true),
+    } satisfies UiCallingInternal,
+  });
   return api;
 }
 
@@ -927,6 +940,17 @@ export type UiCallingInternal = {
   liveWaiters: Map<string, Set<() => void>>;
   /** `createUiCalling`'s `baseUrl`: an https one makes the device cookie Secure even when TLS ends at a proxy. */
   baseUrl: string;
+  /**
+   * `verify` surfaces: whether this browser, by the cookie it sent, may use a link verified in another one. True for
+   * links not yet verified (the runtime asks for the PIN itself) and for every other surface.
+   */
+  browserVerified(token: string, presented?: string): Promise<boolean>;
+  /** What `open` answers a browser that must verify a link another one has: the PIN step, no data. */
+  promptFor(token: string): Promise<Awaited<ReturnType<UiCalling["open"]>>>;
+  /** `ui.verify` for a browser (`again`: one that must verify a link another one has), and the cookie to give it. */
+  verifyBrowser(token: string, typed: string, again: boolean): Promise<{ issue?: string; screen: Awaited<ReturnType<UiCalling["open"]>> }>;
+  /** `ui.sendCode` for a browser that must verify a link another one has. */
+  sendCodeAgain(token: string): Promise<{ hint?: string }>;
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;

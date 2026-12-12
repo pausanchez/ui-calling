@@ -509,11 +509,22 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     });
     return { ui, handler: uiCallingHandler(ui) };
   });
+  // One browser, with the cookies it's given: a link verified in it stays verified for it (UIC-103).
+  const jar = new Map<string, string>();
   /** A screen's request to instance `i` (they take turns): its outcome, `ok` or the error's reason or code. */
   const post = async (i: number, t: string, path: string, body?: unknown) => {
+    const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
     const res = await instances[i % instances.length]!.handler(
-      new Request(`https://ui.example.com/api/ui/sessions/${t}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }),
+      new Request(`https://ui.example.com/api/ui/sessions/${t}/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(cookie ? { cookie } : {}) },
+        body: JSON.stringify(body ?? {}),
+      }),
     );
+    for (const c of res.headers.getSetCookie()) {
+      const [k, v] = c.split(";")[0]!.split("=");
+      jar.set(k!, v!);
+    }
     const json = (await res.json()) as { error?: string; reason?: string };
     return res.ok ? "ok" : (json.reason ?? json.error ?? String(res.status));
   };

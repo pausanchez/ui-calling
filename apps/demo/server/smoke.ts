@@ -32,12 +32,21 @@ type Chat = {
 };
 type Json = Record<string, any>;
 
-async function call(method: string, path: string, body?: unknown) {
+// One phone's browser, with the cookies the screens give it (a verified link stays verified in it only).
+const jar = new Map<string, string>();
+async function call(method: string, path: string, body?: unknown, browser: "this phone" | "another phone" = "this phone") {
+  const cookie = browser === "this phone" ? [...jar].map(([k, v]) => `${k}=${v}`).join("; ") : "";
   const res = await app.request(path, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(cookie ? { cookie } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
+  if (browser === "this phone") {
+    for (const c of res.headers.getSetCookie()) {
+      const [k, v] = c.split(";")[0]!.split("=");
+      jar.set(k!, v!);
+    }
+  }
   return { status: res.status, json: (await res.json()) as Json };
 }
 const chat = async () => (await call("GET", "/api/chat")).json as Chat;
@@ -165,7 +174,10 @@ await check("shifts: the rota needs the worker's PIN; wrong ones are refused qui
   const right = await call("POST", `/api/ui/sessions/${t}/verify`, { code: DEMO_PIN });
   assert.equal(right.status, 200);
   assert.ok(right.json.data.open.length, "the rota comes with the right PIN");
-  assert.equal((await call("GET", `/api/ui/sessions/${t}`)).json.verify, undefined, "once per link");
+  assert.equal((await call("GET", `/api/ui/sessions/${t}`)).json.verify, undefined, "once in this browser");
+  const forwarded = (await call("GET", `/api/ui/sessions/${t}`, undefined, "another phone")).json;
+  assert.equal(forwarded.data, undefined, "the link forwarded to another phone asks for the PIN again");
+  assert.equal(forwarded.verify.kind, "pin");
   // A link that locks wakes the agent, which says why in the chat's language.
   const locked = token((await say("¿Qué turnos hay?")).cta!.url);
   for (let i = 0; i < 5; i++) await call("POST", `/api/ui/sessions/${locked}/verify`, { code: "9999" });

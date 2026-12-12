@@ -34,6 +34,11 @@ export async function deviceSecret(token: string, nonce: string) {
   return btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/** A `verify` link's cookie for a browser that typed the right PIN or code: the same derivation, apart from the device's. */
+export function verifiedSecret(token: string, nonce: string) {
+  return deviceSecret(token, `verified:${nonce}`);
+}
+
 /** A session to hand to the developer's code (handlers, the verifier): without the device nonce, which with the link makes the cookie. */
 export function withoutNonce<T extends { deviceNonce?: string }>(session: T): Omit<T, "deviceNonce"> {
   const { deviceNonce: _, ...rest } = session;
