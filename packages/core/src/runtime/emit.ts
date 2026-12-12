@@ -58,9 +58,11 @@ export function createEmit(
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
+    // Not the device nonce: with the link, it makes the device cookie, and handlers log and pass on what they're given.
+    const { deviceNonce: _nonce, ...shown } = session;
     const ctx: SurfaceContext = {
       ...(eventKey ? { eventKey } : {}),
-      session,
+      session: shown,
       input: session.input as SurfaceInput<AnySurface>,
       subject: session.subject,
       conversationId: session.conversationId,

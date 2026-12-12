@@ -1310,18 +1310,20 @@ await check("bindToDevice: the first browser to open a link keeps it; a forwarde
   assert.equal((await post({ cookie: device })).status, 200);
 });
 
-await check("bindToDevice: a link created before deviceNonce still binds to its first browser", async () => {
+await check("bindToDevice: a link created before deviceNonce still binds to its first browser; handlers never see the nonce", async () => {
   const code = defineSurface({ name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true, events: {} });
   const store = new MemoryStore();
+  const seen: object[] = [];
   const ui = createUiCalling({
     baseUrl: "https://ui.example.com",
     store,
     deviceClaimGraceMs: 0,
-    surfaces: [implement(code, { resolve: async () => ({ code: "1958#" }), summarize: () => "Door code shown" })],
+    surfaces: [implement(code, { resolve: async (_, ctx) => { seen.push(ctx.session); return { code: "1958#" }; }, summarize: () => "Door code shown" })],
   });
   const called = await ui.call("show_door_code", {}, { conversationId: "c81", subject: "guard-1" });
   const nonce = (await store.getSession(called.sessionId))!.deviceNonce;
   assert.ok(nonce, "a new bound link draws one");
+  assert.ok(seen.length && seen.every((s) => !("deviceNonce" in s)), "handlers never get it: with the link, it makes the cookie");
   await store.updateSession(called.sessionId, { deviceNonce: undefined }); // as an older version stored it
   const t = token(called.url)!;
   const { issue } = await ui.device(t);

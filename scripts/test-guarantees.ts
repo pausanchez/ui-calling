@@ -1999,7 +1999,6 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
-/** One rule for abandon, whichever path finds it: a timer, a restart or `ui.sweep()`, link expired or not (UIC-107). */
 /** A link bound to the device that opened it, served by two instances that share the store. */
 async function deviceScenarios(name: string, fresh: Fresh) {
   await check(`${name}: a bound link's first loads on two instances at once hand out one device secret, not two`, async () => {
@@ -2034,6 +2033,8 @@ async function deviceScenarios(name: string, fresh: Fresh) {
       // another instance. The browser keeps whichever cookie it got last.
       const loads = await Promise.all([a.get(t), b.get(t)]);
       const cookies = [...new Set(loads.map((l) => l.cookie).filter((c): c is string => Boolean(c)))];
+      assert.ok(cookies.length >= 1, `link ${i}: one of the loads binds the link`);
+      assert.ok(cookies.length <= 1, `link ${i}: both loads that got a cookie got the same one`);
       await sleep(150);
       for (const cookie of cookies) {
         assert.equal((await a.get(t, cookie)).status, 200, `link ${i}: a cookie the server handed out lets that browser back in`);
@@ -2042,6 +2043,7 @@ async function deviceScenarios(name: string, fresh: Fresh) {
   });
 }
 
+/** One rule for abandon, whichever path finds it: a timer, a restart or `ui.sweep()`, link expired or not (UIC-107). */
 async function abandonScenarios(name: string, fresh: Fresh) {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   // The link lives 300 ms, so sweep() and the restart run on an expired one: a daily cron always would.
