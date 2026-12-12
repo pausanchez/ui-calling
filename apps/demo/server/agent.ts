@@ -481,19 +481,23 @@ function pushUser(c: Conversation, blocks: UserBlock[]) {
 // ---------------------------------------------------------------- Claude agent
 
 /**
- * A reply that ends the turn: what stays in the history, and the text the user gets. One that max_tokens cut short can
- * hold a tool call that never ran: in the history without its result, it would make every later request fail, for good
- * (demo.db keeps it). So nothing of it stays, and its text ("Let me check…") isn't the answer either.
+ * A reply that ends the turn: what stays in the history, and the text the user gets. One that the token limit cut short
+ * (max_tokens, or the context window) can hold a tool call that never ran: in the history without its result, it would
+ * make every later request fail, for good (demo.db keeps it). So nothing of it stays, and its text ("Let me check…")
+ * isn't the answer either. A tool call the server-side fallback left behind, before its `fallback` block, needs no
+ * result: that reply stays.
  */
-export function endOfTurn(content: Anthropic.Beta.BetaContentBlock[]): { keep?: Anthropic.Beta.BetaContentBlock[]; text: string; cut: boolean } {
-  const said = content.filter((b) => b.type !== "tool_use");
-  if (said.length < content.length) return { text: "", cut: true };
-  const text = said
+export function endOfTurn(
+  content: Anthropic.Beta.BetaContentBlock[],
+  stop: Anthropic.Beta.BetaStopReason | null,
+): { keep?: Anthropic.Beta.BetaContentBlock[]; text: string; cut: boolean } {
+  if (stop === "max_tokens" || stop === "model_context_window_exceeded") return { text: "", cut: true };
+  const text = content
     .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
     .map((b) => b.text)
     .join("\n");
   // Links go out as buttons, so a URL or a drawn button in the text is the model's invention.
-  return { keep: said.length ? said : undefined, text: cleanReply(text), cut: false };
+  return { keep: content.length ? content : undefined, text: cleanReply(text), cut: false };
 }
 
 const client = MODE === "claude" ? new Anthropic() : null;
@@ -570,7 +574,7 @@ async function runClaude(c: Conversation, woken: boolean, signal: AbortSignal) {
 
     const toolUses = res.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
     if (res.stop_reason !== "tool_use" || toolUses.length === 0) {
-      const end = endOfTurn(res.content);
+      const end = endOfTurn(res.content, res.stop_reason);
       if (end.keep) c.messages.push({ role: "assistant", content: end.keep });
       if (end.text) post(c, end.text, cta);
       else if (end.cut) post(c, "Sorry, I lost my train of thought there. Could you ask me again?", cta);
