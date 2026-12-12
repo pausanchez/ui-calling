@@ -1,0 +1,20 @@
+/** Small helpers the runtime's modules share. */
+
+/** A screen's idempotency key: what `crypto.randomUUID()` makes, or anything of the same kind. */
+export const EVENT_KEY = /^[A-Za-z0-9_-]{8,64}$/;
+
+/**
+ * A limit from the options as a whole number a database column takes, whatever "no limit" was written as (Infinity,
+ * MAX_SAFE_INTEGER). NaN (an environment variable that isn't set) is the default.
+ */
+export const limit = (value: number | undefined, normal: number) => Math.min(Math.ceil(value === undefined || Number.isNaN(value) ? normal : value), 2 ** 31 - 1);
+
+export function randomId(bytes: number) {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export async function sha256(s: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
