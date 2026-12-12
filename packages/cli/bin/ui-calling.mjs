@@ -71,7 +71,8 @@ const backedUp = [];
 const backupDir = join(root, ".ui-calling", "backup", new Date().toISOString().replace(/[:.]/g, "-"));
 function backUp(target, before) {
   // Outside the package (--dir ../shared): `..` becomes `_`, so the copy stays inside the backup folder.
-  const copyTo = join(backupDir, ...relative(root, target).split(sep).map((s) => (s === ".." ? "_" : s))) + ".bak";
+  // On Windows, another drive (`D:`) loses its colon.
+  const copyTo = join(backupDir, ...relative(root, target).split(sep).map((s) => (s === ".." ? "_" : s.replace(":", "")))) + ".bak";
   mkdirSync(dirname(copyTo), { recursive: true });
   writeFileSync(copyTo, before);
   backedUp.push([target, copyTo]);
@@ -353,7 +354,7 @@ function newSurface(name) {
     for (const [key, value] of Object.entries(vars)) content = content.replaceAll(key, value);
     const target = join(isServer ? serverDir : outDir, file.replace("__name__", name));
     // The server file is where your data comes from: like `add`, --force leaves it (--replace rewrites it).
-    if (isServer && existsSync(target) && force && !replace) console.log(`  keep   ${shown(target)} (your data code; --replace writes the template again)`);
+    if (isServer && existsSync(target) && !replace) console.log(`  ${force ? "keep" : "skip"}   ${shown(target)} (your data code; --replace writes the template again, keeping a copy of yours)`);
     else write(target, content);
   }
 
@@ -514,22 +515,33 @@ function honoFix(version) {
   return minor > minMinor || (minor === minMinor && patch >= minPatch) ? null : `hono@^${major}.${minMinor}`;
 }
 
+/** The lines of ui.ts that init's flags set, as init writes them (either quote, in case a formatter changed it). */
+const SETTINGS = {
+  "--base-url": ["baseUrl", /(baseUrl:\s*process\.env\.PUBLIC_URL\s*\?\?\s*)(["'])([^"'\n]*)\2/],
+  "--deliver": ["deliverLinks", /(deliverLinks:\s*)(["'])([^"'\n]*)\2/],
+  "--time-zone": ["timeZone", /(timeZone:\s*)(["'])([^"'\n]*)\2/],
+};
+
 /**
- * `init --base-url` on a project already set up: the generated `baseUrl: process.env.PUBLIC_URL ?? "<old>"` gets the
- * new address in place, so nothing else in ui.ts changes. If that line isn't there any more, it's yours to edit.
+ * `init --base-url/--deliver/--time-zone` on a project already set up: each flag given changes its own line of ui.ts
+ * in place, and nothing else of yours. A line that isn't there any more (you rewrote it) is yours to edit.
  */
-function moveBaseUrl(runtime, oldUrl, newLiteral, todo) {
+function setInPlace(runtime, values, todo) {
   if (!existsSync(runtime)) return;
-  const s = readFileSync(runtime, "utf8");
-  const line = /(baseUrl:\s*process\.env\.PUBLIC_URL\s*\?\?\s*)"([^"\n]*)"/;
-  const found = s.match(line);
-  if (found?.[2] === newLiteral) return;
-  if (!found || found[2] !== JSON.stringify(String(oldUrl)).slice(1, -1)) {
-    todo.push(`Set baseUrl in ${runtime} to "${newLiteral}" (or PUBLIC_URL): it doesn't have the line init wrote, so it was left as it is.`);
-    return;
+  let s = readFileSync(runtime, "utf8");
+  const changed = [];
+  for (const [option, [key, line]] of Object.entries(SETTINGS)) {
+    if (!flag(option)) continue;
+    const found = s.match(line);
+    if (!found) todo.push(`Set ${key} in ${runtime} to "${values[key]}": it doesn't have the line init wrote, so it was left as it is.`);
+    else if (found[3] !== values[key]) {
+      s = s.replace(line, (_, lead, q) => `${lead}${q}${values[key]}${q}`);
+      changed.push(key);
+    }
   }
-  writeFileSync(runtime, s.replace(line, (_, lead) => `${lead}"${newLiteral}"`));
-  console.log(`  update ${shown(runtime)} (baseUrl)`);
+  if (!changed.length) return;
+  writeFileSync(runtime, s);
+  console.log(`  update ${shown(runtime)} (${changed.join(", ")})`);
 }
 
 /** The port in the dev script (`--port 5320`, `-p 3001`), if it names one. */
@@ -562,12 +574,20 @@ function init() {
     console.error(`Already set up in ${raw.surfacesDir} (see ${CONFIG_FILE}). To move it, move those files and edit ${CONFIG_FILE}, or pass --force to set up again in ${lib} (files you changed are saved in .ui-calling/backup/ first).`);
     process.exit(1);
   }
-  const deliver = flag("--deliver", "button");
   // Next.js keeps server and browser code side by side; elsewhere `src/` is what gets bundled for the browser, so
   // the runtime (node:sqlite, process.env) and every .server.ts go in a server folder of their own.
   const serverLib = flag("--server-dir", raw?.serverDir ?? (framework === "next" ? lib : "server"));
   const runtime = join(serverLib, "ui.ts");
   const screen = join(lib, "surface-screen.tsx");
+  // Set up already: what the first init chose (ui-calling.json, else ui.ts itself) stays unless a flag changes it.
+  const previous = existsSync(runtime) ? readFileSync(runtime, "utf8") : "";
+  const chosen = (option) => previous.match(SETTINGS[option][1])?.[3];
+  const deliver = flag("--deliver", raw?.deliver ?? chosen("--deliver") ?? "button");
+  const baseUrlFlag = flag("--base-url");
+  if (baseUrlFlag !== undefined && !/^https?:\/\/[^/\s]+/.test(baseUrlFlag)) {
+    console.error(`--base-url is an address like http://localhost:3000, not "${baseUrlFlag}".`);
+    process.exit(1);
+  }
   const detected = !flag("--framework") && (ownServer ? `${OWN_SERVER[ownServer]} (its own server: the API is yours to mount)` : nodeServer ? `${NODE_SERVER[nodeServer]} (the API and the screens' page are yours to mount)` : null);
   const label = { next: "Next.js", vite: "Vite", "react-router": "React Router" }[framework] ?? (detected || "your project");
   console.log(`Setting up ui-calling for ${label}\n`);
@@ -585,7 +605,7 @@ function init() {
   const guessedPort = devScriptPort(pkg) ?? (framework === "vite" || framework === "react-router" ? "5173" : "3000");
   const devUrl = flag("--base-url", raw?.devUrl ?? `http://localhost:${guessedPort}`);
   // The zone times are written in for the agent: --time-zone, else this machine's (usually the business's).
-  const timeZone = flag("--time-zone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const timeZone = flag("--time-zone", raw?.timeZone ?? chosen("--time-zone") ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
   const todo = [];
   // --force rewrites ui.ts and surface-screen.tsx: keep the surfaces `new` and `add` registered there.
   const registered = [runtime, screen].map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : undefined]);
@@ -593,18 +613,16 @@ function init() {
   write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone) }), { backup: false });
   // "use client" is a Next.js directive: elsewhere it only reads as if this were Next-only.
   write(screen, framework === "next" ? fill("surface-screen.tsx", {}) : fill("surface-screen.tsx", {}).replace(/^"use client";\n/, ""), { backup: false });
-  if (force) {
-    for (const [file, before] of registered) {
-      if (before === undefined) continue;
-      keepRegistrations(file, before);
-      if (readFileSync(file, "utf8") !== before) console.log(`  saved  ${shown(file)} as ${shown(backUp(file, before))}`);
-    }
-  } else if (raw?.devUrl && devUrl !== raw.devUrl) {
-    // A new address (--base-url) changes ui.ts's baseUrl and ui-calling.json's devUrl, and nothing else of yours.
-    moveBaseUrl(runtime, raw.devUrl, literal(devUrl), todo);
+  // --replace is --force for init's own files.
+  const rewrite = force || replace;
+  if (rewrite) {
+    for (const [file, before] of registered) if (before !== undefined) keepRegistrations(file, before);
+  } else if (previous) {
+    setInPlace(runtime, { baseUrl: literal(devUrl), deliverLinks: deliver, timeZone: literal(timeZone) }, todo);
     // Vite's port was written into vite.config at the first init; a later one leaves your vite.config alone.
-    const port = new URL(devUrl).port;
-    if (framework === "vite" && port !== new URL(raw.devUrl).port) todo.push(`Make Vite listen on ${devUrl}: server.port in vite.config (and strictPort: true).`);
+    if (framework === "vite" && baseUrlFlag && raw?.devUrl && new URL(devUrl).port !== new URL(raw.devUrl).port) {
+      todo.push(`Make Vite listen on ${devUrl}: server.port in vite.config (and strictPort: true).`);
+    }
   }
   // Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
   // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
@@ -641,6 +659,11 @@ function init() {
   }
   if (framework === "vite") setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl });
   if (framework === "react-router") setUpReactRouter({ runtime, screen, done, todo });
+  // Compared once the framework's own lines are back in (React Router's env loading), so a file you never edited
+  // isn't counted as changed.
+  if (rewrite) for (const [file, before] of registered) {
+    if (before !== undefined && readFileSync(file, "utf8") !== before) console.log(`  saved  ${shown(file)} as ${shown(backUp(file, before))}`);
+  }
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
@@ -663,7 +686,7 @@ function init() {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> (it changes only that address), or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
 
-  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, store: storeFlag }, null, 2) + "\n");
+  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, deliver, timeZone, store: storeFlag }, null, 2) + "\n");
   console.log(`  write  ${CONFIG_FILE}`);
 
   // Point coding agents at the guide, in the instructions files they already read.
@@ -1155,8 +1178,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     --framework next|vite|react-router|other, --base-url (your dev address, e.g.
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)
-                    Again later: --base-url changes only that address (ui.ts, ui-calling.json); existing
-                    files are skipped. --force writes them again: files you changed are copied to
+                    Again later: --base-url, --time-zone or --deliver change only their own line of ui.ts
+                    (and ui-calling.json); existing files are skipped. --force writes them again: files you changed are copied to
                     .ui-calling/backup/ first, and listed
   new <name>        scaffold a surface (contract, screen, server) and register it
                     --template steps: a screen with several steps, a saved draft and Back

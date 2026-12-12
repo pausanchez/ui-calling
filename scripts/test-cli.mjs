@@ -178,7 +178,7 @@ try {
 
   // Your edits survive running the CLI again (UIC-116). A new address needs no --force: only baseUrl and devUrl change.
   const kept = project("force-keeps-changes", { dependencies: { next: "15" } }, ["app"]);
-  run(kept, "init");
+  run(kept, "init", "--deliver", "message", "--time-zone", "America/New_York");
   run(kept, "new", "shift-picker");
   const edit = (file, from, to) => {
     const s = readFileSync(join(kept, file), "utf8");
@@ -196,6 +196,17 @@ try {
   assert.match(moved, /update ui-calling\/ui\.ts/);
   assert.doesNotMatch(moved, /use --force|--base-url[^\n]*--force/, "nothing sends you to --force for a new address");
   assert.match(read("force-keeps-changes", "ui-calling/tokens.css"), /\/\* brand \*\//);
+  // So do --time-zone and --deliver: each changes its own line.
+  assert.match(run(kept, "init", "--time-zone", "Asia/Tokyo", "--deliver", "sms"), /update ui-calling\/ui\.ts/);
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /deliverLinks: "sms"[\s\S]*timeZone: "Asia\/Tokyo"/);
+  run(kept, "init", "--time-zone", "America/New_York", "--deliver", "message");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine/);
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /deliverLinks: "message"[\s\S]*timeZone: "America\/New_York"/);
+  // A --base-url that isn't an address is refused before anything changes.
+  assert.match(fails(kept, "init", "--base-url", "localhost:3200"), /--base-url/);
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /"http:\/\/localhost:3100"/);
+  // `new` again names the flag that would rewrite your data code: --replace, not --force.
+  assert.match(run(kept, "new", "shift-picker"), /skip +ui-calling\/shift-picker\.server\.ts[^\n]*--replace/);
   // --force still rewrites, but what you changed is saved first, and the output names it.
   const backups = () => {
     const dir = join(kept, ".ui-calling/backup");
@@ -206,6 +217,7 @@ try {
   assert.doesNotMatch(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine/);
   assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /shiftPickerImpl,/, "registrations come back");
   assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /"http:\/\/localhost:3100"/, "the saved address stays");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /deliverLinks: "message"[\s\S]*timeZone: "America\/New_York"/, "and the first init's choices");
   const saved = new Map(backups());
   assert.match(saved.get("ui-calling/ui.ts.bak") ?? "", /\/\/ mine/, "ui.ts saved before --force rewrote it");
   assert.match(saved.get("ui-calling/tokens.css.bak") ?? "", /\/\* brand \*\//);
@@ -222,6 +234,11 @@ try {
   run(kept, "new", "shift-picker", "--replace");
   assert.doesNotMatch(read("force-keeps-changes", "ui-calling/shift-picker.server.ts"), /\/\/ my data/);
   assert.ok(backups().some(([f, s]) => f === "ui-calling/shift-picker.server.ts.bak" && s.includes("// my data")));
+  // init --replace is --force for init's files: saved, and the registrations come back.
+  edit("ui-calling/ui.ts", "abandonAfterMs: 10 * 60_000,", "abandonAfterMs: 5 * 60_000, // mine again");
+  run(kept, "init", "--replace");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /shiftPickerImpl,/);
+  assert.ok(backups().some(([f, s]) => f === "ui-calling/ui.ts.bak" && s.includes("// mine again")));
   console.log("ok         init/new --force save what you changed; a new --base-url keeps your edits");
 
   // Vite: server code goes in server/ (src/ is bundled for the browser), with a Hono entry, the /api proxy and
@@ -337,7 +354,8 @@ try {
   assert.match(read("init-react-router", "server/ui.ts"), /process\.loadEnvFile\(\)/);
   assert.match(read("init-react-router", "app/app.css"), /@import "\.\/ui-calling\/tokens\.css";/);
   assert.match(rrOut, /bg-background text-foreground/, "the starter's html/body background is pointed out");
-  run(rr, "init", "--force"); // again: routes.ts isn't patched twice
+  // again: routes.ts isn't patched twice, and an untouched ui.ts isn't reported as yours
+  assert.doesNotMatch(run(rr, "init", "--force"), /saved|you had changed/);
   assert.equal(read("init-react-router", "app/routes.ts").match(/api\/ui/g)?.length, 1);
   run(rr, "new", "todays-route");
   assert.match(read("init-react-router", "server/ui.ts"), /todaysRouteImpl,/);
