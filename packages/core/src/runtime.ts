@@ -1,16 +1,15 @@
-import { z } from "zod";
 import { sniffType } from "./sniff";
 import { isZodObject, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { createAbandon } from "./runtime/abandon";
 import { createEmit } from "./runtime/emit";
 import { createEvents } from "./runtime/events";
 import { createFiles, formatBytes } from "./runtime/files";
+import { createLinks } from "./runtime/links";
 import { createLive } from "./runtime/live";
-import { LOCALE, createTools } from "./runtime/tools";
+import { createTools } from "./runtime/tools";
 import { createTurns } from "./runtime/turns";
 import { createVerify } from "./runtime/verify";
-import { safeSummary } from "./runtime/summary";
-import { STAY_SILENT, UNCHANGED, limit, randomId, sha256 } from "./runtime/util";
+import { STAY_SILENT, UNCHANGED, limit, pickLocalized, randomId, sha256 } from "./runtime/util";
 import { CountsElsewhere, type RuntimeContext, type Claim } from "./runtime/context";
 import { MemoryStore, addWithin, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import { UiCallingError, type UiEvent, type UiFileRef, type UiSession } from "./types";
@@ -175,7 +174,7 @@ export type ToolRun =
   | { ok: true; silent: true; content: string; reason: string }
   | { ok: false; content: string; error: { code: string; message: string } };
 
-export { STAY_SILENT };
+export { STAY_SILENT, pickLocalized };
 
 /** A woken turn the agent chose to end without a message: count these to see how often screens wake it for nothing. */
 export type SilentWake = Who & { reason: string; at: string };
@@ -616,6 +615,23 @@ export function createUiCalling(opts: UiCallingOptions) {
     eventFiles,
     watchAbandon,
   });
+  const { call, open } = createLinks(ctx, {
+    byTool,
+    ttl,
+    pathPrefix,
+    defaultLocale,
+    restore,
+    sessionFor,
+    captureTrace,
+    ctxOf,
+    needsVerify,
+    verifyPrompt,
+    toErrorInfo,
+    recordError,
+    atSession,
+    shown,
+    liveForScreen,
+  });
   const { toolList, runTool } = createTools(ctx, {
     prefix,
     silentListeners,
@@ -707,72 +723,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     },
 
     /** Execute a tool call: validate input, mint a session, return the link. */
-    async call(toolName: string, rawInput: unknown, who: Who) {
-      void restore();
-      // Only the tool names the model was given: a bare surface name isn't a tool.
-      const impl = byTool.get(toolName);
-      if (!impl) throw new UiCallingError("unknown_surface", `No surface for tool ${toolName}`);
-      const parsed = impl.surface.input.extend({ locale: LOCALE.optional() }).safeParse(rawInput);
-      if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
-      const { locale = defaultLocale, ...input } = parsed.data as { locale?: string } & Record<string, unknown>;
-
-      const token = randomId(24);
-      const now = new Date();
-      const session: UiSession = {
-        id: randomId(10),
-        conversationId: who.conversationId,
-        subject: who.subject,
-        surface: impl.surface.name,
-        input,
-        locale,
-        status: "sent",
-        createdAt: now.toISOString(),
-        expiresAt: new Date(now.getTime() + (impl.surface.ttlSeconds ?? ttl) * 1000).toISOString(),
-      };
-      const traceparent = captureTrace();
-      if (traceparent) session.traceparent = traceparent;
-      // Resolve once now so the agent knows what the user will see (and bad input fails early).
-      const data = await impl.resolve(input as never, ctxOf(session, undefined, false));
-      const summary = safeSummary(impl, data, { time });
-      await store.createSession(session, await sha256(token));
-      trace(session, { step: "link.created" });
-      return {
-        url: `${opts.baseUrl}${pathPrefix}${token}`,
-        sessionId: session.id,
-        surface: impl.surface.name,
-        locale,
-        /** Button text in the session's language, for channels that send the link as a button. */
-        ctaLabel: pickLocalized<string>(impl.surface.cta, locale) ?? "Open",
-        expiresAt: session.expiresAt,
-        summary,
-      };
+    call(toolName: string, rawInput: unknown, who: Who) {
+      return call(toolName, rawInput, who);
     },
 
     /** Called by the screen when it loads. Data is resolved fresh, scoped to the session's subject. */
-    async open(token: string) {
-      const session = await sessionFor(token);
-      // Nothing about the user before they prove who they are: not the data, not even whether resolve would work.
-      if (needsVerify(session)) {
-        return { surface: session.surface, locale: session.locale, data: undefined, expiresAt: session.expiresAt, verify: verifyPrompt(session), live: undefined };
-      }
-      const impl = impls.get(session.surface)!;
-      let data;
-      try {
-        data = await impl.resolve(session.input as never, ctxOf(session));
-      } catch (err) {
-        const info = toErrorInfo(err);
-        await recordError(session, info, "load");
-        throw atSession(
-          info.refused
-            ? new UiCallingError("refused", "This screen can't be shown", 422, info.retryable, info.code)
-            : new UiCallingError("upstream_error", "This screen couldn't load right now", 502, info.retryable, info.code),
-          session,
-        );
-      }
-      // Live screens get what the agent set so far, and where to wait from for the next change (waitForUpdate).
-      const live = impl.surface.live ? (session.live ?? { revision: 0, data: {}, at: session.createdAt }) : undefined;
-      data = shown(session, data, live);
-      return { surface: session.surface, locale: session.locale, data, expiresAt: session.expiresAt, live: liveForScreen(live) };
+    open(token: string) {
+      return open(token);
     },
 
     /**
@@ -1346,13 +1303,3 @@ function zonedTime(timeZone: string) {
 
 const isEmpty = (v: unknown) => v == null || (typeof v === "object" && Object.keys(v).length === 0);
 
-/** Best match for a locale: exact tag, then its language ("es-MX" → "es"), then English, then anything. */
-export function pickLocalized<T>(map: Record<string, T> | undefined, locale: string): T | undefined {
-  if (!map) return undefined;
-  const lang = locale.toLowerCase().split("-")[0];
-  const key =
-    Object.keys(map).find((k) => k.toLowerCase() === locale.toLowerCase()) ??
-    Object.keys(map).find((k) => k.toLowerCase() === lang) ??
-    (map.en !== undefined ? "en" : Object.keys(map)[0]);
-  return key === undefined ? undefined : map[key];
-}

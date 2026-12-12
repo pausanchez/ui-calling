@@ -26,3 +26,14 @@ export async function sha256(s: string) {
 export const UNCHANGED = Symbol("ui-calling.unchanged");
 /** Whether a handler returned `ctx.unchanged()`. */
 export const isUnchanged = (v: unknown): v is { readonly [UNCHANGED]: true; data?: unknown } => typeof v === "object" && v !== null && UNCHANGED in v;
+
+/** Best match for a locale: exact tag, then its language ("es-MX" → "es"), then English, then anything. */
+export function pickLocalized<T>(map: Record<string, T> | undefined, locale: string): T | undefined {
+  if (!map) return undefined;
+  const lang = locale.toLowerCase().split("-")[0];
+  const key =
+    Object.keys(map).find((k) => k.toLowerCase() === locale.toLowerCase()) ??
+    Object.keys(map).find((k) => k.toLowerCase() === lang) ??
+    (map.en !== undefined ? "en" : Object.keys(map)[0]);
+  return key === undefined ? undefined : map[key];
+}
