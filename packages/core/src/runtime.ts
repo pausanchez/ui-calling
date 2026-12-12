@@ -474,6 +474,8 @@ export function createUiCalling(opts: UiCallingOptions) {
     const found = await keys.claimEventKey(sessionId, key, staleMs, holder);
     if (found.status !== "claimed") return found;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // The renewal on its way to the store, if any: freeing the key before it lands would let it take the key back.
+    let renewing: Promise<void> | undefined;
     let over = !renew || staleMs <= 0;
     let freed = false;
     // Ours again if it's still in our name, or no one's. Never another attempt's: one that took it did so after `since`,
@@ -516,7 +518,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (Date.now() - started >= staleMs * MAX_RENEWED) {
         return console.warn(`[ui-calling] "${key}" has run for ${Date.now() - started} ms without ending: from now on a retry may run it again`);
       }
-      timer = setTimeout(() => void renewOnce(), Math.max(1, staleMs / 3));
+      timer = setTimeout(() => void (renewing = renewOnce()), Math.max(1, staleMs / 3));
       (timer as { unref?: () => void }).unref?.();
     };
     again();
@@ -529,8 +531,14 @@ export function createUiCalling(opts: UiCallingOptions) {
       },
       async release() {
         stop();
+        // A retry right after the answer must find the key free, not taken back for a moment by a renewal that landed
+        // late: wait for one on its way, but not forever (if it lands after all, it frees the key again).
+        const freeing = (async () => {
+          if (renewing) await atMost(RELEASE_WAIT_MS / 2, renewing);
+          await free();
+        })();
         // The user is waiting for their answer: a store that takes longer than this frees it behind it.
-        await atMost(RELEASE_WAIT_MS, free());
+        await atMost(RELEASE_WAIT_MS, freeing);
       },
     };
   }
