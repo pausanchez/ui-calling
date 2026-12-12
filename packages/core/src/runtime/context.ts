@@ -63,3 +63,10 @@ export type HeldEvent = {
 /** A key claimed by one attempt. `release` never throws: a claim that couldn't be freed goes stale. */
 export type OwnClaim = { status: "claimed"; finish(eventId?: string): Promise<void>; release(): Promise<void>; stop(): void };
 export type Claim = OwnClaim | Exclude<EventKeyClaim, { status: "claimed" }>;
+
+/** The store spreads another one whose `addToSession` looks for sessions where this one doesn't keep them. */
+export class CountsElsewhere extends Error {
+  constructor() {
+    super("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+  }
+}
