@@ -61,7 +61,8 @@ export class TurnAbortedError extends Error {
 
 /**
  * Persistence for sessions and events. The in-memory default loses everything on restart;
- * use `sqliteStore()` from @ui-calling/sqlite, or implement this for your database.
+ * use `sqliteStore()` from @ui-calling/sqlite, or implement this for your database. Keep the whole `UiSession` (new
+ * optional fields get added) and merge patches into it.
  */
 export interface UiStore {
   createSession(session: UiSession, tokenHash: string): Promise<void>;

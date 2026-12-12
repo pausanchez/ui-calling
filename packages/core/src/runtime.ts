@@ -290,6 +290,12 @@ export type UiCallingOptions = {
   /** Record an `abandoned` event if nothing happens this long after `opened`. */
   abandonAfterMs?: number;
   /**
+   * An abandon found later than this after it happened (a daily `ui.sweep()`, a server that was down) is recorded
+   * without waking the agent: it reads it on its next turn, and a first sweep after updating doesn't wake every old
+   * conversation at once. Default 24 hours.
+   */
+  abandonWakeWithinMs?: number;
+  /**
    * Check for abandon with in-process timers. Default true. Set false on hosts that don't keep a process alive
    * (serverless functions), where timers never fire, and call `ui.sweep()` from a cron instead.
    */
@@ -480,6 +486,10 @@ function safeDescribe(def: { describe: (p: any) => string }, payload: unknown, t
 export function createUiCalling(opts: UiCallingOptions) {
   const store = opts.store ?? new MemoryStore();
   const ttl = opts.ttlSeconds ?? 60 * 60;
+  // 0 or less would make nearly every abandon "late" (a timer fires a few ms after its time) and none would wake.
+  if (opts.abandonWakeWithinMs !== undefined && !(opts.abandonWakeWithinMs > 0)) {
+    throw new RangeError(`abandonWakeWithinMs must be above 0, got ${opts.abandonWakeWithinMs}`);
+  }
   const prefix = opts.toolPrefix ?? "show_";
   const pathPrefix = opts.pathPrefix ?? "/s/";
   const defaultLocale = opts.defaultLocale ?? "en";
@@ -1276,7 +1286,11 @@ export function createUiCalling(opts: UiCallingOptions) {
 
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
   function abandonMs(surface: string) {
-    const own = impls.get(surface)?.surface.abandonAfterMs;
+    // A surface this runtime doesn't implement (removed or renamed since the link was sent): without its contract,
+    // a submitted screen can't be told from an abandoned one, so it's never judged.
+    const impl = impls.get(surface);
+    if (!impl) return 0;
+    const own = impl.surface.abandonAfterMs;
     return own === false ? 0 : (own ?? opts.abandonAfterMs ?? 0);
   }
 
@@ -1300,7 +1314,11 @@ export function createUiCalling(opts: UiCallingOptions) {
         (e.kind === "domain" && Object.hasOwn(defs, e.type) && defs[e.type]!.wake) ||
         (e.kind === "error" && e.wake && (e.payload as { source?: string }).source === "action"),
     );
-    if (finished) return;
+    if (finished) {
+      // An expired link takes no more events: settle it, so sweeps and restarts stop reading it.
+      if (Date.parse(session.expiresAt) < Date.now()) await moveSession(sessionId, "opened", { abandonSettledAt: new Date().toISOString() });
+      return;
+    }
     // Still moving through the steps: check again once they've been idle long enough.
     const steps = events.filter((e) => e.kind === "domain");
     const lastActive = Math.max(
@@ -1311,16 +1329,20 @@ export function createUiCalling(opts: UiCallingOptions) {
     );
     const idle = Date.now() - lastActive;
     if (idle < after) return after - idle;
+    // Found long after it happened: still recorded, the link expired or not, but too late to be worth waking for.
+    const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
     const last = steps.at(-1);
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
-      payload: { afterMs: after, ...(last ? { lastStep: last.type } : {}) },
-      description: last ? `User stopped partway without finishing. Last step: ${last.description}` : LIFECYCLE_TEXT.abandoned,
+      payload: { afterMs: after, ...(last ? { lastStep: last.type } : {}), ...(late ? { late: true, abandonedAt: new Date(lastActive + after).toISOString() } : {}) },
+      description:
+        (last ? `User stopped partway without finishing. Last step: ${last.description}` : LIFECYCLE_TEXT.abandoned) +
+        (late ? ` (recorded late: idle since ${time(new Date(lastActive))})` : ""),
       state: last?.state,
-      wake: true,
+      wake: !late,
     });
     return "abandoned";
   }
@@ -1349,10 +1371,26 @@ export function createUiCalling(opts: UiCallingOptions) {
   const restore = (): Promise<void> => (restored ??=
     opts.abandonTimers !== false && [...impls.keys()].some((name) => abandonMs(name)) && store.listSessions
       ? store.listSessions({ status: "opened" }).then((sessions) => {
+          const due: UiSession[] = [];
           for (const s of sessions) {
-            if (!s.openedAt || Date.parse(s.expiresAt) < Date.now() || !abandonMs(s.surface)) continue;
-            watchAbandon(s.id, s.surface, Math.max(0, Date.parse(s.openedAt) + abandonMs(s.surface) - Date.now()));
+            // An expired link is abandoned too: the user left it open and never came back.
+            if (!s.openedAt || s.abandonSettledAt || !abandonMs(s.surface)) continue;
+            const left = Date.parse(s.openedAt) + abandonMs(s.surface) - Date.now();
+            if (left > 0) watchAbandon(s.id, s.surface, left);
+            else due.push(s);
           }
+          // Already past their time (after downtime, or the first start after updating there can be many): checked
+          // one after another, in the background, so the store isn't hit by all of them at once.
+          void (async () => {
+            for (const s of due) {
+              try {
+                const again = await checkAbandon(s.id);
+                if (typeof again === "number") watchAbandon(s.id, s.surface, again);
+              } catch (err) {
+                console.error("[ui-calling] abandon check failed", err);
+              }
+            }
+          })();
         }, (err) => console.error("[ui-calling] couldn't restore abandon timers", err))
       : Promise.resolve());
 
@@ -1805,7 +1843,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       if (!store.listSessions) throw new Error("sweep() needs a store with listSessions(): use sqliteStore(), MemoryStore, or add it to yours");
       let abandoned = 0;
       for (const s of await store.listSessions({ status: "opened" })) {
-        if (Date.parse(s.expiresAt) < Date.now() || !abandonMs(s.surface)) continue;
+        if (s.abandonSettledAt || !abandonMs(s.surface)) continue;
         try {
           if ((await checkAbandon(s.id)) === "abandoned") abandoned++;
         } catch (err) {
@@ -2383,7 +2421,9 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
     const action = (e.payload as { action?: string }).action;
     return e.type === "error" && !e.wake && (action === "upload" || action?.startsWith("upload:") === true);
   };
-  const mustReply = events.some((e) => (e.type === "error" && !quietUpload(e)) || e.type === "abandoned");
+  // An abandon found long after it happened (`late`, recorded without waking) is old news: it doesn't call for a reply.
+  const abandonedNow = (e: UiEvent) => e.type === "abandoned" && !(e.payload as { late?: boolean }).late;
+  const mustReply = events.some((e) => (e.type === "error" && !quietUpload(e)) || abandonedNow(e));
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
   // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
   // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again ("opened, left" isn't
@@ -2397,7 +2437,7 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
   const justOpened =
     // A first open stored late, after they acted on the screen, isn't "just opened" either.
     events.some((e) => e.type === "opened" && !(e.payload as { late?: boolean }).late && untouched(e)) &&
-    !events.some((e) => (e.wake && e.type !== "opened") || e.type === "error" || e.type === "abandoned");
+    !events.some((e) => (e.wake && e.type !== "opened") || e.type === "error" || abandonedNow(e));
   // Another link did something in the batch without waking the agent: a quiet step, or a submit recorded quietly
   // past `maxWakesPerMinute` (a reported problem, say). Its guidance still applies, after the "just opened" line.
   const elsewhere = justOpened && events.some((e) => e.kind === "domain");

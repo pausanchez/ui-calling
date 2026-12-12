@@ -58,7 +58,7 @@ Other tools let a bot open screens. ui-calling lets your agent know what happens
 
 - **The agent decides to open a screen,** the way it calls a function, in the middle of any conversation. There's no predesigned flow.
 - **Events cover the screen's whole life,** written for the model to read, not one result on close.
-- **Users who stall get noticed.** An `abandoned` event wakes the agent and names where they stopped (`abandonAfterMs`).
+- **Users who stall get noticed.** An `abandoned` event wakes the agent and names where they stopped (`abandonAfterMs`); one found a day late is recorded without waking it.
 - **Failures are explained, not lost.** When an API is down or the slot is gone, the agent learns what the user tried and why it failed, and can say so in the chat.
 - **The agent never answers blind.** `summarize` tells it what the user is looking at.
 - **Typed end to end.** One `defineSurface` is the tool schema, the server's validation and the screen's types.
