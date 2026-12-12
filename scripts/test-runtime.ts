@@ -1332,6 +1332,25 @@ await check("bindToDevice: a link created before deviceNonce still binds to its 
   await assert.rejects(ui.device(t), /another device/);
 });
 
+await check("bindToDevice + verify: the verifier never gets the device nonce", async () => {
+  const code = defineSurface({ name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true, verify: true, events: {} });
+  const store = new MemoryStore();
+  const seen: object[] = [];
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store,
+    verifier: { kind: "code", send: async (who) => { seen.push(who); return {}; }, check: async (who) => { seen.push(who); return true; } },
+    surfaces: [implement(code, { resolve: async () => ({ code: "1958#" }), summarize: () => "Door code shown" })],
+  });
+  const called = await ui.call("show_door_code", {}, { conversationId: "c82", subject: "guard-1" });
+  assert.ok((await store.getSession(called.sessionId))!.deviceNonce);
+  const t = token(called.url)!;
+  await ui.sendCode(t);
+  await ui.verify(t, "123456");
+  assert.equal(seen.length, 2);
+  assert.ok(seen.every((s) => !("deviceNonce" in s)), "with the link, it makes the cookie");
+});
+
 await check("onEvent: the agent module can subscribe after createUiCalling, and unsubscribe", async () => {
   const seen: string[] = [];
   const off = withFiles.onEvent((e) => void seen.push(e.type));

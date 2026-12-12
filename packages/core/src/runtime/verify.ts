@@ -2,7 +2,7 @@ import type { SessionCounter } from "../store";
 import { UiCallingError, type ErrorSource, type UiEvent, type UiSession } from "../types";
 import type { ErrorInfo } from "../runtime";
 import type { HeldEvent, RuntimeContext } from "./context";
-import { deviceSecret, limit, randomId, sha256 } from "./util";
+import { deviceSecret, limit, randomId, sha256, withoutNonce } from "./util";
 
 /** Codes sent per link on `verify` surfaces: a script holding the link can't spend the SMS budget. */
 const MAX_CODES_PER_LINK = 3;
@@ -94,13 +94,13 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
 
   /** The verifier's answer, or an error after `verifyTimeoutMs`: one that hangs must not keep the user's attempts. */
   async function checkTyped(session: UiSession, typed: string): Promise<boolean> {
-    if (!verifyTimeoutMs) return opts.verifier!.check(session, typed);
+    if (!verifyTimeoutMs) return opts.verifier!.check(withoutNonce(session) as UiSession, typed);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, fail) => {
       timer = setTimeout(() => fail(atSession(new UiCallingError("upstream_error", "The PIN or code couldn't be checked in time", 502, true, "verifier_timeout"), session)), verifyTimeoutMs);
     });
     try {
-      return await Promise.race([opts.verifier!.check(session, typed), late]);
+      return await Promise.race([opts.verifier!.check(withoutNonce(session) as UiSession, typed), late]);
     } finally {
       clearTimeout(timer);
     }
@@ -118,7 +118,7 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
       throw atSession(new UiCallingError("refused", "No more codes for this link", 422, false, "too_many_codes"), session);
     }
     try {
-      return (await opts.verifier.send(session, session.locale)) ?? {};
+      return (await opts.verifier.send(withoutNonce(session) as UiSession, session.locale)) ?? {};
     } catch (err) {
       const info = toErrorInfo(err);
       await recordError(session, info, "action", "verify", "send the user a verification code");

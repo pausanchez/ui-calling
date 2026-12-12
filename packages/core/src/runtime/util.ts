@@ -34,6 +34,12 @@ export async function deviceSecret(token: string, nonce: string) {
   return btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/** A session to hand to the developer's code (handlers, the verifier): without the device nonce, which with the link makes the cookie. */
+export function withoutNonce<T extends { deviceNonce?: string }>(session: T): Omit<T, "deviceNonce"> {
+  const { deviceNonce: _, ...rest } = session;
+  return rest;
+}
+
 /** What marks `ctx.unchanged()`'s answer. */
 export const UNCHANGED = Symbol("ui-calling.unchanged");
 /** Whether a handler returned `ctx.unchanged()`. */
