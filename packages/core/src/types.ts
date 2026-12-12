@@ -93,6 +93,11 @@ export type UiEvent = {
   files?: UiFileRef[];
   /** The link's `traceparent` (`traceContext`), so a turn this event wakes can join the trace the link started in. */
   traceparent?: string;
+  /**
+   * For an action sent with a key: a hash of its type and payload as the screen sent them, `redact` fields left out.
+   * A retry with that key must match it, or it gets `key_reused`.
+   */
+  requestHash?: string;
 };
 
 export class UiCallingError extends Error {
@@ -111,7 +116,8 @@ export class UiCallingError extends Error {
       | "other_device"
       | "verification_required"
       | "verification_locked"
-      | "in_progress",
+      | "in_progress"
+      | "key_reused",
     message: string,
     public status: 400 | 403 | 404 | 409 | 410 | 422 | 429 | 502 = code === "not_found"
       ? 404
@@ -121,7 +127,7 @@ export class UiCallingError extends Error {
         ? 410
         : code === "upstream_error"
           ? 502
-          : code === "refused"
+          : code === "refused" || code === "key_reused"
             ? 422
             : code === "too_many_events"
               ? 429

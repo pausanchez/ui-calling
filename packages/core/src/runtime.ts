@@ -239,7 +239,7 @@ export type ReplyTiming = {
 export function failureOf(err: unknown): { kind: FailureKind; code: string; reason?: string } {
   if (!(err instanceof UiCallingError)) return { kind: "infrastructure", code: "internal" };
   const kind: FailureKind =
-    err.code === "invalid_payload" || err.code === "unknown_event" || err.code === "invalid_file"
+    err.code === "invalid_payload" || err.code === "unknown_event" || err.code === "invalid_file" || err.code === "key_reused"
       ? "validation"
       : err.code === "refused"
         ? "refused"

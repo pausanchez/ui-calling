@@ -961,6 +961,7 @@ Each one has its own status, so the screen, your monitoring and the agent can te
 | Kind | Status and `error` | Recorded for the agent | What the screen does |
 |---|---|---|---|
 | Validation: the body doesn't match the contract | 400 `invalid_payload`, `unknown_event` | Nothing: the handler never ran | A bug in the screen; nothing to retry |
+| A key reused for a different action | 422 `key_reused` | Nothing: the handler never ran | A bug in a screen that makes its own keys: send each action with a new key |
 | Business refusal: `SurfaceError(…, { refused: true })` | 422 `refused`, `reason` = your code | An `error` event, without waking it | Explain `reason` in the user's language |
 | Dependency: `SurfaceError` without `refused`, or any other throw | 502 `upstream_error`, `reason`, `retryable` | An `error` event that wakes it (first of each kind) | "Try again" only when `retryable` |
 | Infrastructure: your store or server failed | 500 `internal` | Nothing it can rely on: see below | Retry with the same key |
@@ -985,7 +986,7 @@ It depends only on `@opentelemetry/api`: your own SDK setup decides where spans 
 
 Screens retry. Connections drop on the way back from the server, phones go to sleep mid-request, users tap again. What ui-calling guarantees:
 
-- **A retried action runs once.** `emit` sends a key with each action (`{ type, payload, key }`), and sends the same one when it retries: on its own, up to twice when the connection drops or the server says `in_progress`, and when the user taps again with the same choices after an outcome the screen never learned. The runtime claims the key before the handler runs. A retry of an action that finished gets `repeat: true`, the event the first try recorded and the screen's current data, and nothing runs or is recorded again. A retry while the first try still runs gets 409 `in_progress`.
+- **A retried action runs once.** `emit` sends a key with each action (`{ type, payload, key }`), and sends the same one when it retries: on its own, up to twice when the connection drops or the server says `in_progress`, and when the user taps again with the same choices after an outcome the screen never learned. The runtime claims the key before the handler runs. A retry of an action that finished gets `repeat: true`, the event the first try recorded and the screen's current data, and nothing runs or is recorded again. A retry while the first try still runs gets 409 `in_progress`. The same key with another type or payload gets 422 `key_reused` and runs nothing: answering with the first action's result would tell the screen the new one worked.
 - **A failed action can be retried.** When the handler throws, the key is freed: the retry runs it again, and only a success is recorded as the action. The agent still reads that the first try failed.
 - **Invalid payloads cost nothing.** They're refused before the key is claimed or the handler runs.
 - **No false confirmations.** If the store fails after your handler ran (the booking is made, the event can't be written), the request fails with 500 and the key stays claimed: the screen never shows a success the agent can't see. After `eventKeyStaleMs` (default 2 minutes) a retry runs the handler again. The same happens when an instance dies mid-action. A handler that is only slow keeps its key while it works, so a retry gets 409 `in_progress`; one that never ends is taken for hung, and a retry runs after about 6 times `eventKeyStaleMs` (12 minutes), so give the calls inside it a timeout.
@@ -1352,5 +1353,6 @@ Errors are `{ error, message, retryable, reason }`. Once the link is known (`exp
 | 409 | `in_progress` | A retry with the key of an action that's still running: try again with the same key. Or a PIN typed while the link's last attempts are still being checked, or a file sent while the ones taking its slot's last places have taken 10 s to store: try again |
 | 413 | `payload_too_large`, `invalid_file` | The event body is over 64 KB, or an upload is bigger than any slot accepts |
 | 422 | `refused` | A handler or `resolve` threw `SurfaceError(..., { refused: true })`: a business refusal, not an outage; `reason` is its code |
+| 422 | `key_reused` | The key was already used for an action of another type or payload: nothing ran. A retry sends the same type and payload with the same key; a new action needs a new key. The payload is compared as the screen sent it (before defaults and transforms, whatever the handler does to it), without the `redact` fields; the repeat of an action whose handler returned `ctx.unchanged()` isn't checked |
 | 429 | `too_many_events` | The link reached `maxEventsPerSession` |
 | 502 | `upstream_error` | `resolve` or a handler threw; `reason` is your `SurfaceError` code |
