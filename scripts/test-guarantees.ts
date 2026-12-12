@@ -537,6 +537,19 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
       for (const until = Date.now() + 10_000; seen.checks < n; await sleep(1)) assert.ok(Date.now() < until, `${seen.checks} checks reached the verifier, not ${n}`);
     },
     left: async (t: string) => (await ui.open(t)).verify?.attemptsLeft,
+    /** A browser's request to instance `i`, with its cookies: the status, the JSON and the cookies it was given. */
+    browser: async (i: number, t: string, path: string, opts: { body?: unknown; cookie?: string } = {}) => {
+      const res = await instances[i % instances.length]!.handler(
+        new Request(`https://ui.example.com/api/ui/sessions/${t}${path}`, {
+          method: opts.body === undefined ? "GET" : "POST",
+          headers: { "Content-Type": "application/json", ...(opts.cookie ? { cookie: opts.cookie } : {}) },
+          ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
+        }),
+      );
+      const json = (await res.json()) as any;
+      const cookies = res.headers.getSetCookie().map((c) => c.split(";")[0]!);
+      return { status: res.status, json, cookie: cookies.join("; ") || undefined };
+    },
   };
 }
 /** Wait for something another request does, instead of guessing how long it takes. */
@@ -547,6 +560,51 @@ async function until(done: () => boolean | Promise<boolean>) {
 function gate() {
   let open!: () => void;
   return { opened: new Promise<void>((r) => (open = r)), open: () => open() };
+}
+
+/** A link verified with a PIN is verified for that browser, not for whoever the link reaches next (UIC-103). */
+async function verifyPerBrowser(name: string, fresh: Fresh) {
+  await check(`${name}: a verified link forwarded to another browser asks for the PIN again; the browser that typed it doesn't`, async () => {
+    const { store, another } = await fresh();
+    const s = bootVerify([store, another()]);
+    const t = await s.link();
+    const typed = await s.browser(0, t, "/verify", { body: { code: RIGHT } });
+    assert.equal(typed.status, 200);
+    assert.equal(typed.json.data?.net, 1820, "the right PIN shows the screen");
+    assert.ok(typed.cookie, "and leaves this browser a cookie");
+    // The same browser reloads, on either instance: no PIN, the data.
+    for (const i of [0, 1]) {
+      const again = await s.browser(i, t, "", { cookie: typed.cookie });
+      assert.equal(again.json.data?.net, 1820, `reload on instance ${i}`);
+      assert.equal(again.json.verify, undefined);
+    }
+    // The link reaches another phone: the PIN step, no data, and its requests are refused.
+    const elsewhere = await s.browser(1, t, "");
+    assert.equal(elsewhere.status, 200);
+    assert.equal(elsewhere.json.data, undefined, "another browser gets no data");
+    assert.equal(elsewhere.json.verify?.kind, "code");
+    const tapped = await s.browser(0, t, "/events", { body: { type: "opened" } });
+    assert.equal(tapped.status, 403);
+    assert.equal(tapped.json.error, "verification_required");
+    // A wrong PIN there counts against the link's attempts, shared with the first browser's.
+    const wrong = await s.browser(1, t, "/verify", { body: { code: "000000" } });
+    assert.equal(wrong.json.reason, "wrong_code");
+    assert.equal((await s.browser(0, t, "")).json.verify?.attemptsLeft, 4);
+    // The right one lets that browser in too.
+    const right = await s.browser(1, t, "/verify", { body: { code: RIGHT } });
+    assert.equal(right.json.data?.net, 1820);
+    assert.equal((await s.browser(0, t, "", { cookie: right.cookie })).json.data?.net, 1820);
+  });
+
+  await check(`${name}: a browser that verifies again and again doesn't use up the link's attempts`, async () => {
+    const { store } = await fresh();
+    const s = bootVerify([store], { maxVerifyAttempts: 3 });
+    const t = await s.link();
+    for (let i = 0; i < 6; i++) {
+      const r = await s.browser(0, t, "/verify", { body: { code: RIGHT } });
+      assert.equal(r.json.data?.net, 1820, `verification ${i + 1}: only wrong PINs count`);
+    }
+  });
 }
 
 /** Whoever holds a link can send requests at once: the limits on guesses and on codes hold anyway (UIC-95). */
@@ -3089,6 +3147,7 @@ try {
     await uploadScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
+    await verifyPerBrowser(name, fresh);
     await limitScenarios(name, fresh);
     await limitsWhenUneven(name, fresh);
     await turnScenarios(name, fresh);
