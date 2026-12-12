@@ -1,4 +1,7 @@
-/** Small helpers the runtime's modules share. */
+// Small helpers the runtime's modules share.
+
+/** The built-in tool a woken turn can call instead of writing to the user. Not prefixed: it isn't a surface. */
+export const STAY_SILENT = "stay_silent";
 
 /** A screen's idempotency key: what `crypto.randomUUID()` makes, or anything of the same kind. */
 export const EVENT_KEY = /^[A-Za-z0-9_-]{8,64}$/;
