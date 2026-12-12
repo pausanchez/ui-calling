@@ -28,14 +28,21 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     c.header("Referrer-Policy", "no-referrer");
   });
 
+  // The runtime's internal side (not on the UiCalling type, so it can change with the screen transport).
+  const internal = (ui as unknown as Record<symbol, UiCallingInternal | undefined>)[Symbol.for("ui-calling.internal")];
+
   // Surfaces with `bindToDevice`: the first browser to open the link gets a cookie scoped to this link's routes,
   // and every later request must carry it. Other surfaces pass straight through.
+  // Secure when links are https (`baseUrl`): behind a proxy that ends TLS the request arrives as plain HTTP, and the
+  // Node adapter always sees http. `x-forwarded-proto` isn't trusted: any client can send it. Development over http
+  // gets no Secure, or the browser wouldn't send the cookie back.
+  const secure = (c: Context) => new URL(c.req.url).protocol === "https:" || /^https:/i.test(internal?.baseUrl ?? "");
   const bindDevice = async (c: Context, next: Next) => {
     const token = c.req.param("token")!;
     const { issue } = await ui.device(token, getCookie(c, DEVICE_COOKIE));
     if (issue) {
       const path = c.req.path.slice(0, c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length);
-      setCookie(c, DEVICE_COOKIE, issue, { path, httpOnly: true, sameSite: "Strict", secure: new URL(c.req.url).protocol === "https:" });
+      setCookie(c, DEVICE_COOKIE, issue, { path, httpOnly: true, sameSite: "Strict", secure: secure(c) });
     }
     await next();
   };
@@ -49,8 +56,6 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   // waits for the next one (long polling). Plain JSON, so it passes tunnels and proxies that buffer streams, and
   // each request ends before serverless time limits; any instance answers it, since it reads the store.
   const liveWaitMs = opts.liveWaitMs ?? 25_000;
-  // The runtime's internal side (not on the UiCalling type, so it can change with the screen transport).
-  const internal = (ui as unknown as Record<symbol, UiCallingInternal>)[Symbol.for("ui-calling.internal")]!;
   app.get("/sessions/:token/live", async (c) => {
     const after = Number(c.req.query("after") ?? 0);
     if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "invalid_payload", message: "after must be a revision number" }, 400);
@@ -58,7 +63,7 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     const asked = c.req.query("wait") === undefined ? undefined : Number(c.req.query("wait"));
     if (asked !== undefined && !(Number.isSafeInteger(asked) && asked >= 0)) return c.json({ error: "invalid_payload", message: "wait must be milliseconds" }, 400);
     const waitMs = Math.min(liveWaitMs, asked ?? Infinity);
-    return c.json(await internal.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
+    return c.json(await internal!.waitForUpdate(c.req.param("token"), after, { waitMs, signal: c.req.raw.signal }));
   });
 
   // Development only: open a screen for a test user without an agent, and see what the agent would read.

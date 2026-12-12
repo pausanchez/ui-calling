@@ -253,7 +253,10 @@ export function failureOf(err: unknown): { kind: FailureKind; code: string; reas
 
 export type UiCallingOptions = {
   surfaces: SurfaceImpl<any>[];
-  /** Public origin where surfaces are served, e.g. https://ui.acme.com. Links are `${baseUrl}${pathPrefix}${token}`. */
+  /**
+   * Public origin where surfaces are served, e.g. https://ui.acme.com. Links are `${baseUrl}${pathPrefix}${token}`.
+   * An https one also makes `bindToDevice`'s cookie Secure, even behind a proxy that ends TLS.
+   */
   baseUrl: string;
   pathPrefix?: string;
   store?: UiStore;
@@ -908,7 +911,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     }
   };
   // What @ui-calling/server and the repo's tests need that isn't the API: not enumerable, not on the UiCalling type.
-  Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters } satisfies UiCallingInternal });
+  Object.defineProperty(api, INTERNAL, { value: { waitForUpdate, liveWaiters, baseUrl: opts.baseUrl } satisfies UiCallingInternal });
   return api;
 }
 
@@ -922,6 +925,8 @@ export type UiCallingInternal = {
   waitForUpdate(token: string, after: number, opts?: { waitMs?: number; signal?: AbortSignal }): Promise<{ revision: number; data?: Record<string, unknown> }>;
   /** Requests waiting for an update on this instance, by session. */
   liveWaiters: Map<string, Set<() => void>>;
+  /** `createUiCalling`'s `baseUrl`: an https one makes the device cookie Secure even when TLS ends at a proxy. */
+  baseUrl: string;
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;

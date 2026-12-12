@@ -15,7 +15,7 @@ import { createUiCallingMcpServer } from "@ui-calling/mcp";
 import { bedrockContent, bedrockDropOldImages, bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
 import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset } from "@ui-calling/adk";
 import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
-import { uiCallingHandler } from "@ui-calling/server";
+import { uiCallingHandler, uiCallingRoutes } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { createServer } from "node:http";
 import { connect as connectHttp2, createServer as createHttp2Server } from "node:http2";
@@ -1079,6 +1079,49 @@ await check("server: uiCallingNodeHandler serves HTTP/2, where the host is :auth
     client.close();
     server.close();
   }
+});
+
+await check("server: a bindToDevice cookie is Secure when baseUrl is https, behind a proxy too, on all three handlers (UIC-104)", async () => {
+  const code = defineSurface({ name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true, events: {} });
+  const make = (baseUrl: string) =>
+    createUiCalling({ baseUrl, surfaces: [implement(code, { resolve: async () => ({ code: "1958#" }), summarize: () => "Door code shown" })] });
+  const link = async (u: ReturnType<typeof make>) => (await u.call("show_door_code", {}, { conversationId: "c-104", subject: "guard-1" })).url.split("/s/")[1];
+  // Node behind a proxy that ends TLS: the request reaches it as plain HTTP.
+  const viaNode = async (u: ReturnType<typeof make>, headers: Record<string, string> = {}) => {
+    const server = createServer(uiCallingNodeHandler(u));
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ui/sessions/${await link(u)}`;
+      const first = await fetch(url, { headers });
+      assert.equal(first.status, 200);
+      const cookie = first.headers.get("set-cookie") ?? "";
+      assert.match(cookie, /uic_device=/);
+      const again = await fetch(url, { headers: { ...headers, cookie: cookie.split(";")[0] } });
+      assert.equal(again.status, 200, "the same browser keeps the link");
+      return cookie;
+    } finally {
+      server.close();
+    }
+  };
+  const secure = make("https://ui.example.com");
+  assert.match(await viaNode(secure), /;\s*Secure/i, "Node adapter, plain HTTP behind a TLS proxy");
+  const viaFetch = await uiCallingHandler(secure)(new Request(`http://internal:8080/api/ui/sessions/${await link(secure)}`));
+  assert.match(viaFetch.headers.get("set-cookie") ?? "", /;\s*Secure/i, "fetch handler, plain HTTP behind a TLS proxy");
+  const hono = uiCallingRoutes(secure);
+  const viaHono = await hono.fetch(new Request(`http://internal:8080/sessions/${await link(secure)}`));
+  assert.match(viaHono.headers.get("set-cookie") ?? "", /;\s*Secure/i, "Hono routes, plain HTTP behind a TLS proxy");
+  // Development over plain HTTP: no Secure, or the browser wouldn't send the cookie back.
+  assert.doesNotMatch(await viaNode(make("http://localhost:3000")), /;\s*Secure/i, "dev over http");
+  const dev = make("http://localhost:3000");
+  const devFetch = await uiCallingHandler(dev)(new Request(`http://localhost:3000/api/ui/sessions/${await link(dev)}`));
+  assert.doesNotMatch(devFetch.headers.get("set-cookie") ?? "", /;\s*Secure/i, "dev over http, fetch handler");
+  const devHono = await uiCallingRoutes(dev).fetch(new Request(`http://localhost:3000/sessions/${await link(dev)}`));
+  assert.doesNotMatch(devHono.headers.get("set-cookie") ?? "", /;\s*Secure/i, "dev over http, Hono routes");
+  // Any client can send x-forwarded-proto: it decides nothing.
+  assert.doesNotMatch(await viaNode(dev, { "x-forwarded-proto": "https" }), /;\s*Secure/i, "x-forwarded-proto isn't trusted");
+  // A request that is itself https still gets Secure, whatever baseUrl says.
+  const overTls = await uiCallingHandler(dev)(new Request(`https://localhost:3000/api/ui/sessions/${await link(dev)}`));
+  assert.match(overTls.headers.get("set-cookie") ?? "", /;\s*Secure/i, "an https request");
 });
 
 await check("server: uiCallingNodeHandler stops a live screen's wait when the browser leaves, on HTTP/1 and HTTP/2", async () => {
