@@ -1912,7 +1912,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     const counted = new Proxy(slow(another(), 10), {
       get: (t, p) => {
         const v = Reflect.get(t, p, t);
-        if (p !== "listEvents" || typeof v !== "function") return typeof v === "function" ? v.bind(t) : v;
+        // Event reads: the whole log, or one lookup where the store has findEvent.
+        if ((p !== "listEvents" && p !== "findEvent") || typeof v !== "function") return typeof v === "function" ? v.bind(t) : v;
         return async (...args: unknown[]) => {
           most = Math.max(most, ++running);
           try {
@@ -1925,10 +1926,30 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     }) as UiStore;
     const after = bootLive(counted, options({ abandonTimers: true }));
     await after.ui.ready;
-    // Polled through listSessions: listEvents is what's being counted.
+    // Polled through listSessions: event reads are what's being counted.
     const gone = await until(async () => (await counted.listSessions!({ status: "abandoned" })).length, (n) => n === 8);
     assert.equal(gone, 8, "all eight are abandoned");
     assert.equal(most, 1, "the store isn't hit by every check at once");
+  });
+
+  await check(`${name}: a store without findEvent reads a screen's events once per abandon check, and gets the same answer`, async () => {
+    let reads = 0;
+    const plain = new Proxy((await fresh()).store, {
+      get: (t, p) => {
+        if (p === "findEvent") return undefined;
+        const v = Reflect.get(t, p, t);
+        if (typeof v !== "function") return v;
+        return p === "listEvents" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
+      },
+    }) as UiStore;
+    const s = bootLive(plain, options());
+    const { token } = await s.link("no-find");
+    await s.ui.emit(token, "opened");
+    await wait(100);
+    reads = 0;
+    assert.equal((await s.ui.sweep()).abandoned, 1);
+    assert.equal(reads, 1, "one read of the log, however many questions the check asks");
+    assert.deepEqual(await abandonedOf(s.ui, "no-find"), [{ wake: true, late: false }]);
   });
 
   await check(`${name}: an expired link the user finished is read once by sweep(), not on every run`, async () => {
@@ -1937,7 +1958,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
       get: (t, p) => {
         const v = Reflect.get(t, p, t);
         if (typeof v !== "function") return v;
-        return p === "listEvents" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
+        // Event reads: the whole log, or one lookup where the store has findEvent.
+        return p === "listEvents" || p === "findEvent" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
       },
     }) as UiStore;
     const s = bootLive(counted, options());

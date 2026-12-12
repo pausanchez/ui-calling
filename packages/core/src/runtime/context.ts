@@ -1,4 +1,4 @@
-import type { EventKeyClaim, UiStore } from "../store";
+import { findEventIn, type EventKeyClaim, type EventMatch, type UiStore } from "../store";
 import type { LifecycleEvent, SessionStatus, UiEvent, UiSession } from "../types";
 import type { SurfaceImpl, UiCallingOptions } from "../runtime";
 
@@ -16,6 +16,22 @@ export type RuntimeContext = {
   moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>): Promise<boolean>;
   record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent): Promise<UiEvent>;
 };
+
+/**
+ * Look up one session's events with the store's `findEvent`. A store without it is read once, on the first
+ * lookup, and every later one searches that same read (`all()` too): never one `listEvents` per question.
+ */
+export function eventFinder(store: UiStore, sessionId: string) {
+  let read: Promise<UiEvent[]> | undefined;
+  /** The whole log, read once: for the rare question `findEvent` can't ask. */
+  const all = () => (read ??= store.listEvents({ sessionId }));
+  const find = async (q: Omit<EventMatch, "sessionId">): Promise<UiEvent | undefined> => {
+    const match = { ...q, sessionId };
+    if (store.findEvent) return store.findEvent(match);
+    return findEventIn(await all(), match);
+  };
+  return Object.assign(find, { all });
+}
 
 export const LIFECYCLE_TEXT: Record<LifecycleEvent, string> = {
   opened: "User opened the screen",

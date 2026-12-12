@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isSniffable, sniffType } from "./sniff";
 import { acceptsType, isZodObject, liveInput, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { createAbandon } from "./runtime/abandon";
-import { LIFECYCLE_TEXT, type Claim, type HeldEvent, type OnTheirWay, type OwnClaim } from "./runtime/context";
+import { LIFECYCLE_TEXT, eventFinder, type Claim, type HeldEvent, type OnTheirWay, type OwnClaim } from "./runtime/context";
 import { MemoryStore, TurnAbortedError, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type EventKeyClaim, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
@@ -813,10 +813,9 @@ export function createUiCalling(opts: UiCallingOptions) {
         if (!stored) return;
         const info = toErrorInfo(err);
         // resolve runs on every load and after every event: one report per code, not one per run.
-        const previous = await store.listEvents({ sessionId: session.id });
         // One recorded quietly told the agent nothing, unless errors never wake it.
-        const told = (e: UiEvent) => e.wake || opts.wakeOnError === false;
-        if (previous.some((e) => e.kind === "error" && told(e) && (e.payload as { code?: string }).code === info.code)) return;
+        const told = opts.wakeOnError === false ? {} : { wake: true };
+        if (await eventFinder(store, session.id)({ kind: "error", ...told, payload: { code: info.code } })) return;
         await recordError(session, info, "partial", undefined, attempted);
       },
     };
@@ -950,9 +949,9 @@ export function createUiCalling(opts: UiCallingOptions) {
       const known = Object.hasOwn(declared, slotName);
       const action = known ? `upload:${slotName}` : "upload";
       const code = err.reason ?? "invalid_file";
-      const events = await store.listEvents({ sessionId: session.id });
-      const sinceStep = events.slice(events.findLastIndex((e) => e.kind === "domain") + 1);
-      if (sinceStep.some((e) => e.kind === "error" && (e.payload as { action?: string }).action === action && (e.payload as { code?: string }).code === code)) return;
+      const find = eventFinder(store, session.id);
+      const step = await find({ kind: "domain", last: true });
+      if (await find({ kind: "error", payload: { action, code }, ...(step ? { after: step.id } : {}) })) return;
       // The browser declares the type: quoted like any value it sends, and only when it's shaped like one.
       const type = MIME.test(input.type) && input.type.length <= 100 ? JSON.stringify(input.type.toLowerCase()) : input.type ? "a type that isn't valid" : "no type";
       const info: ErrorInfo = {
@@ -1232,14 +1231,18 @@ export function createUiCalling(opts: UiCallingOptions) {
     // client and render errors wake it once per session. Server errors wake it once per code, whichever way they
     // came: a carrier outage that fails an action and then the reload is one thing to tell the agent, not two.
     const fromScreen = source === "client" || source === "render";
-    const isRepeat = async () =>
-      (await store.listEvents({ sessionId: session.id })).some((e) => {
-        const p = e.payload as { source?: string; code?: string; action?: string };
-        // One recorded quietly told the agent nothing.
-        if (e.kind !== "error" || !e.wake) return false;
-        if (fromScreen) return p.source === "client" || p.source === "render";
-        return p.source !== "client" && p.source !== "render" && p.code === info.code;
-      });
+    const screenSource = (e: UiEvent) => ["client", "render"].includes((e.payload as { source?: string }).source!);
+    const isRepeat = async () => {
+      // One recorded quietly told the agent nothing.
+      const find = eventFinder(store, session.id);
+      if (fromScreen) return Boolean(await find({ kind: "error", wake: true, payload: { source: ["client", "render"] } }));
+      const same = await find({ kind: "error", wake: true, payload: { code: info.code } });
+      if (!same || !screenSource(same)) return Boolean(same);
+      // The first with this code came from the screen: rare, so read them all to look for one that didn't.
+      return (await find.all()).some(
+        (e) => e.kind === "error" && e.wake && !screenSource(e) && (e.payload as { code?: string }).code === info.code,
+      );
+    };
     const save = (wake: boolean) =>
       record(session, {
         type: "error",
@@ -1414,7 +1417,7 @@ export function createUiCalling(opts: UiCallingOptions) {
 
   /** Whether this link's first `opened` is stored. */
   async function hasOpened(sessionId: string) {
-    return (await store.listEvents({ sessionId })).some((e) => e.type === "opened");
+    return Boolean(await eventFinder(store, sessionId)({ type: "opened" }));
   }
 
   /**
@@ -1547,7 +1550,7 @@ export function createUiCalling(opts: UiCallingOptions) {
       const claim = await claimKey(session.id, key);
       if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
       if (claim.status === "done") {
-        const event = claim.eventId ? (await store.listEvents({ sessionId: session.id })).find((e) => e.id === claim.eventId) : undefined;
+        const event = claim.eventId ? await eventFinder(store, session.id)({ id: claim.eventId }) : undefined;
         trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
         const data = await ctxOf(session).resolve().catch(() => undefined);
         const live = await freshLive(session);
