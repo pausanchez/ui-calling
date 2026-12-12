@@ -385,6 +385,9 @@ export type TurnContext = {
   signal: AbortSignal;
 };
 
+/** How long a new link to a surface this instance doesn't have counts as a deploy still rolling out (UIC-134). */
+const SURFACE_ROLLOUT_MS = 15 * 60_000;
+
 export function createUiCalling(opts: UiCallingOptions) {
   const store = opts.store ?? new MemoryStore();
   const ttl = opts.ttlSeconds ?? 60 * 60;
@@ -439,8 +442,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (Date.parse(session.expiresAt) < Date.now()) throw atSession(new UiCallingError("expired", "This link has expired"), session);
     // Once the user finishes, the link stops working: a tab left open, or a forwarded link, can't act again.
     if (session.status === "completed") throw atSession(new UiCallingError("completed", "This screen is already done"), session);
-    // A deploy removed or renamed its surface while the link still worked: to the screen, as good as expired.
+    // This instance doesn't have the link's surface. A new link most likely comes from a newer instance while a deploy
+    // rolls out: retryable, the next request may reach one that has it. An older one's surface was removed or renamed:
+    // to the screen, as good as expired.
     if (!impls.has(session.surface)) {
+      if (Date.now() - Date.parse(session.createdAt) < SURFACE_ROLLOUT_MS) {
+        throw atSession(new UiCallingError("upstream_error", "This screen isn't available on this server yet", 502, true, "surface_unavailable"), session);
+      }
       throw atSession(new UiCallingError("expired", "This screen no longer exists", 410, false, "surface_removed"), session);
     }
     return session;

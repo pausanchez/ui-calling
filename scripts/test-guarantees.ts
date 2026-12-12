@@ -2001,7 +2001,7 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
 
 /** A deploy that removes a surface while links to it still work (UIC-134). */
 async function removedSurfaceScenarios(name: string, fresh: Fresh) {
-  await check(`${name}: a live link to a surface the next deploy removed answers expired (surface_removed), not 500`, async () => {
+  await check(`${name}: a live link to a surface the next deploy removed answers expired (surface_removed), not 500; a new one, retryable while a deploy rolls out`, async () => {
     const { store, another } = await fresh();
     const before = createUiCalling({
       baseUrl: "https://ui.example.com",
@@ -2023,6 +2023,22 @@ async function removedSurfaceScenarios(name: string, fresh: Fresh) {
       ],
     });
     const handler = uiCallingHandler(after);
+    const send = (method: string, path: string, body?: unknown) =>
+      handler(
+        new Request(`https://ui.example.com/api/ui/sessions/${t}${path}`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+      );
+    // Just created: an instance without the surface yet, while a deploy that adds it rolls out. Try again.
+    const first = await send("GET", "");
+    const young = (await first.json()) as { error?: string; reason?: string; retryable?: boolean };
+    assert.equal(first.status, 502);
+    assert.deepEqual([young.error, young.reason, young.retryable], ["upstream_error", "surface_unavailable", true]);
+    // Older than any rollout: the surface is gone.
+    const [session] = await store.listSessions!({ conversationId: who.conversationId });
+    await store.updateSession(session!.id, { createdAt: new Date(Date.now() - 20 * 60_000).toISOString() });
     for (const [method, path, body] of [
       ["GET", "", undefined],
       ["POST", "/events", { type: "booked", payload: { seats: 1 } }],
