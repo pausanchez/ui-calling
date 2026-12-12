@@ -1310,6 +1310,26 @@ await check("bindToDevice: the first browser to open a link keeps it; a forwarde
   assert.equal((await post({ cookie: device })).status, 200);
 });
 
+await check("bindToDevice: a link created before deviceNonce still binds to its first browser", async () => {
+  const code = defineSurface({ name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true, events: {} });
+  const store = new MemoryStore();
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store,
+    deviceClaimGraceMs: 0,
+    surfaces: [implement(code, { resolve: async () => ({ code: "1958#" }), summarize: () => "Door code shown" })],
+  });
+  const called = await ui.call("show_door_code", {}, { conversationId: "c81", subject: "guard-1" });
+  const nonce = (await store.getSession(called.sessionId))!.deviceNonce;
+  assert.ok(nonce, "a new bound link draws one");
+  await store.updateSession(called.sessionId, { deviceNonce: undefined }); // as an older version stored it
+  const t = token(called.url)!;
+  const { issue } = await ui.device(t);
+  assert.ok(issue && issue.length === 32, "a random secret, the cookie as before");
+  assert.deepEqual(await ui.device(t, issue), {});
+  await assert.rejects(ui.device(t), /another device/);
+});
+
 await check("onEvent: the agent module can subscribe after createUiCalling, and unsubscribe", async () => {
   const seen: string[] = [];
   const off = withFiles.onEvent((e) => void seen.push(e.type));

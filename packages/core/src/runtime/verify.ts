@@ -2,7 +2,7 @@ import type { SessionCounter } from "../store";
 import { UiCallingError, type ErrorSource, type UiEvent, type UiSession } from "../types";
 import type { ErrorInfo } from "../runtime";
 import type { HeldEvent, RuntimeContext } from "./context";
-import { limit, randomId, sha256 } from "./util";
+import { deviceSecret, limit, randomId, sha256 } from "./util";
 
 /** Codes sent per link on `verify` surfaces: a script holding the link can't spend the SMS budget. */
 const MAX_CODES_PER_LINK = 3;
@@ -163,7 +163,9 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     if (recent && recent.until > Date.now()) return { issue: recent.secret };
     if (recent) claims.delete(session.id);
     if (!session.deviceHash) {
-      const secret = randomId(24);
+      // Derived, not drawn: two instances answering first loads at once write the same hash, so neither cookie is lost.
+      // Links created before `deviceNonce` existed draw one, as they always did.
+      const secret = session.deviceNonce ? await deviceSecret(token, session.deviceNonce) : randomId(24);
       claims.set(session.id, { secret, until: Date.now() + (opts.deviceClaimGraceMs ?? 5_000) });
       await updateSession(session.id, { deviceHash: await sha256(secret) });
       return { issue: secret };
