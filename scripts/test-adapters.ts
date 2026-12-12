@@ -1105,17 +1105,23 @@ await check("server: a bindToDevice cookie is Secure when baseUrl is https, behi
   };
   const secure = make("https://ui.example.com");
   assert.match(await viaNode(secure), /;\s*Secure/i, "Node adapter, plain HTTP behind a TLS proxy");
-  assert.match(await viaNode(secure, { "x-forwarded-proto": "https" }), /;\s*Secure/i, "Node adapter, x-forwarded-proto");
   const viaFetch = await uiCallingHandler(secure)(new Request(`http://internal:8080/api/ui/sessions/${await link(secure)}`));
   assert.match(viaFetch.headers.get("set-cookie") ?? "", /;\s*Secure/i, "fetch handler, plain HTTP behind a TLS proxy");
   const hono = uiCallingRoutes(secure);
   const viaHono = await hono.fetch(new Request(`http://internal:8080/sessions/${await link(secure)}`));
   assert.match(viaHono.headers.get("set-cookie") ?? "", /;\s*Secure/i, "Hono routes, plain HTTP behind a TLS proxy");
   // Development over plain HTTP: no Secure, or the browser wouldn't send the cookie back.
-  assert.doesNotMatch(await viaNode(make("http://localhost:3000")), /Secure/i, "dev over http");
+  assert.doesNotMatch(await viaNode(make("http://localhost:3000")), /;\s*Secure/i, "dev over http");
   const dev = make("http://localhost:3000");
   const devFetch = await uiCallingHandler(dev)(new Request(`http://localhost:3000/api/ui/sessions/${await link(dev)}`));
-  assert.doesNotMatch(devFetch.headers.get("set-cookie") ?? "", /Secure/i, "dev over http, fetch handler");
+  assert.doesNotMatch(devFetch.headers.get("set-cookie") ?? "", /;\s*Secure/i, "dev over http, fetch handler");
+  const devHono = await uiCallingRoutes(dev).fetch(new Request(`http://localhost:3000/sessions/${await link(dev)}`));
+  assert.doesNotMatch(devHono.headers.get("set-cookie") ?? "", /;\s*Secure/i, "dev over http, Hono routes");
+  // Any client can send x-forwarded-proto: it decides nothing.
+  assert.doesNotMatch(await viaNode(dev, { "x-forwarded-proto": "https" }), /;\s*Secure/i, "x-forwarded-proto isn't trusted");
+  // A request that is itself https still gets Secure, whatever baseUrl says.
+  const overTls = await uiCallingHandler(dev)(new Request(`https://localhost:3000/api/ui/sessions/${await link(dev)}`));
+  assert.match(overTls.headers.get("set-cookie") ?? "", /;\s*Secure/i, "an https request");
 });
 
 await check("server: uiCallingNodeHandler stops a live screen's wait when the browser leaves, on HTTP/1 and HTTP/2", async () => {
