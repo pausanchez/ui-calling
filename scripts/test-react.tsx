@@ -5,7 +5,7 @@ import { Window } from "happy-dom";
 import { act, type RefObject } from "react";
 import { z } from "zod";
 import { defineSurface, event } from "@ui-calling/core";
-import { SurfaceProvider, useSurface } from "@ui-calling/react";
+import { SurfaceProvider, useSurface, type SurfaceActionError } from "@ui-calling/react";
 
 // --- A DOM, set up before react-dom loads (it checks for one on import) ---
 const win = new Window({ url: "https://screens.example.com/s/tok" });
@@ -103,7 +103,10 @@ const board = defineSurface({
   description: "A screen the agent changes while it's open.",
   input: z.object({}),
   data: z.object({ note: z.string().optional(), extra: z.number().optional() }),
-  events: { touched: event(z.object({}), { describe: () => "Touched" }) },
+  events: {
+    touched: event(z.object({}), { describe: () => "Touched" }),
+    picked: event(z.object({ n: z.number() }), { describe: (p) => `Picked ${p.n}` }),
+  },
   live: ["note"],
 });
 type Screen = ReturnType<typeof useSurface<typeof board>>;
@@ -373,6 +376,138 @@ await check("visibility: unmounting stops the loop", async () => {
   assert.ok(first.signal.aborted);
   await tick(60_000);
   assert.equal(lives.length, 0);
+});
+
+// --- Actions: one tap, one action ---
+/** Holds each action until the case answers it, and keeps what each one sent. */
+function holdActions() {
+  const send = g.fetch as typeof fetch;
+  const sent: { type: string; payload: unknown; key: string; answer: (status: number, body: unknown) => Promise<void> }[] = [];
+  g.fetch = (input: string, init?: RequestInit) => {
+    if (!(String(input).endsWith("/events") && init?.method === "POST")) return send(input, init);
+    const body = JSON.parse(String(init.body));
+    return new Promise<Response>((resolve) => {
+      sent.push({ ...body, answer: async (status, b) => (resolve(json(status, b)), await settle()) });
+    });
+  };
+  return { sent, restore: () => void (g.fetch = send) };
+}
+
+await check("actions: a double tap sends the action once, and both taps get its answer", async () => {
+  const { screen, close } = await open();
+  const held = holdActions();
+  try {
+    let first!: Promise<unknown>, second!: Promise<unknown>;
+    await act(async () => {
+      first = screen.current!.emit("picked", { n: 1 });
+      second = screen.current!.emit("picked", { n: 1 });
+    });
+    await settle();
+    assert.equal(held.sent.length, 1, "one request for two taps");
+    await held.sent[0]!.answer(200, { data: { extra: 1 } });
+    assert.deepEqual([await first, await second], [{ extra: 1 }, { extra: 1 }]);
+    // Once it answered, the same action again is a new one (adding one unit twice), with a new key.
+    let third!: Promise<unknown>;
+    await act(async () => void (third = screen.current!.emit("picked", { n: 1 })));
+    await settle();
+    assert.equal(held.sent.length, 2);
+    assert.notEqual(held.sent[1]!.key, held.sent[0]!.key);
+    await held.sent[1]!.answer(200, { data: { extra: 2 } });
+    assert.deepEqual(await third, { extra: 2 });
+  } finally {
+    held.restore();
+    await close();
+  }
+});
+
+await check("actions: A fails, B fails, A again: A is retried with its own key", async () => {
+  const { screen, close } = await open();
+  const held = holdActions();
+  try {
+    /** Taps, and waits until the request is out (not for its answer). */
+    const tap = async (n: number) => {
+      let p!: Promise<unknown>;
+      await act(async () => void (p = screen.current!.emit("picked", { n }).catch((e) => e)));
+      await settle();
+      return { p };
+    };
+    // The server failed midway each time: neither outcome is known, so each keeps its key.
+    const a = await tap(1);
+    await held.sent.at(-1)!.answer(500, { error: "internal" });
+    await a.p;
+    const b = await tap(2);
+    await held.sent.at(-1)!.answer(500, { error: "internal" });
+    await b.p;
+    const again = await tap(1);
+    await held.sent.at(-1)!.answer(200, { data: { extra: 1 } });
+    await again.p;
+    assert.equal(held.sent.length, 3);
+    assert.equal(held.sent[2]!.key, held.sent[0]!.key, "A's retry carries A's key: the server answers with what A did");
+    assert.notEqual(held.sent[1]!.key, held.sent[0]!.key);
+  } finally {
+    held.restore();
+    await close();
+  }
+});
+
+await check("actions: a double tap that fails fails for both taps; a payload JSON can't carry is a rejection, not a throw", async () => {
+  const { screen, close } = await open();
+  const held = holdActions();
+  try {
+    let first!: Promise<unknown>, second!: Promise<unknown>;
+    await act(async () => {
+      first = screen.current!.emit("picked", { n: 5 }).catch((e) => e);
+      second = screen.current!.emit("picked", { n: 5 }).catch((e) => e);
+    });
+    await settle();
+    assert.equal(held.sent.length, 1);
+    await held.sent[0]!.answer(422, { error: "refused", reason: "sold_out" });
+    const [e1, e2] = [await first, await second];
+    assert.equal((e1 as SurfaceActionError).reason, "sold_out");
+    assert.equal(e2, e1, "the same answer for both taps");
+    let thrown: unknown;
+    let rejected: unknown;
+    try {
+      rejected = await (screen.current!.emit as (t: string, p: unknown) => Promise<unknown>)("picked", { n: 1n }).catch((e) => e);
+    } catch (e) {
+      thrown = e;
+    }
+    assert.equal(thrown, undefined, "not thrown out of the click handler");
+    assert.ok(rejected instanceof TypeError);
+  } finally {
+    held.restore();
+    await close();
+  }
+});
+
+await check("actions: events the screen sends on its own (opened, error) are each sent, never merged or taken for a retry", async () => {
+  const { screen, close } = await open();
+  const held = holdActions();
+  try {
+    const emit = screen.current!.emit as (t: string, p?: unknown) => Promise<unknown>;
+    let one!: Promise<unknown>, two!: Promise<unknown>;
+    await act(async () => {
+      one = emit("opened").catch((e) => e);
+      two = emit("opened").catch((e) => e);
+    });
+    await settle();
+    assert.equal(held.sent.length, 2, "two returns to the screen are two events");
+    assert.notEqual(held.sent[0]!.key, held.sent[1]!.key);
+    // The first one's answer is lost: the next "opened" is a new return, not its retry.
+    await held.sent[0]!.answer(500, { error: "internal" });
+    await held.sent[1]!.answer(200, {});
+    await Promise.all([one, two]);
+    let three!: Promise<unknown>;
+    await act(async () => void (three = emit("opened").catch((e) => e)));
+    await settle();
+    assert.equal(held.sent.length, 3);
+    assert.ok(![held.sent[0]!.key, held.sent[1]!.key].includes(held.sent[2]!.key));
+    await held.sent[2]!.answer(200, {});
+    await three;
+  } finally {
+    held.restore();
+    await close();
+  }
 });
 
 // --- Final answers ---

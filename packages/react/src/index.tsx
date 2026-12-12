@@ -69,6 +69,15 @@ export class SurfaceActionError extends Error {
   }
 }
 
+/** How many actions whose outcome the screen never learned keep their key for a retry. */
+const MAX_UNSETTLED = 20;
+/**
+ * Lifecycle events (core's `LIFECYCLE_EVENTS` but `completed`) and `error`: each one is a moment of its own, so two
+ * `opened` are two returns to the screen, and one whose answer was lost must not make a later one look like its
+ * retry. Neither shared nor remembered. Listed here, not imported: the screen's bundle takes only types from core.
+ */
+const ONE_OFF = new Set(["opened", "returned", "left", "abandoned", "error"]);
+
 /** A fresh idempotency key for one action. `randomUUID` needs a secure context, which a phone on the LAN in dev isn't. */
 function eventKey() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -175,12 +184,15 @@ export function SurfaceProvider(props: {
 
   // An action whose outcome the screen never learned (the connection dropped, the server was still on it or failed
   // midway) keeps its key: retrying it, or the user tapping again with the same choices, sends the same key, and the
-  // server answers with what the first try did instead of doing it twice.
-  const unsettled = useRef<{ sig: string; key: string } | undefined>(undefined);
-  const emit = useCallback(
-    async (type: string, payload: unknown = {}) => {
-      const sig = JSON.stringify([type, payload]);
-      const key = unsettled.current?.sig === sig ? unsettled.current.key : eventKey();
+  // server answers with what the first try did instead of doing it twice. One key per action and choices, so another
+  // action in between doesn't make the first one's retry a new action.
+  const unsettled = useRef(new Map<string, string>());
+  // An action still on its way: the same one again (a double tap) gets its answer instead of being sent twice. Once
+  // it answers, the same action again is a new one (adding one more unit), with a new key.
+  const inFlight = useRef(new Map<string, Promise<unknown>>());
+  const sendAction = useCallback(
+    async (type: string, payload: unknown, sig: string | undefined) => {
+      const key = (sig && unsettled.current.get(sig)) ?? eventKey();
       let json: { data?: unknown; live?: LiveState };
       for (let attempt = 0; ; attempt++) {
         try {
@@ -191,16 +203,21 @@ export function SurfaceProvider(props: {
             // `complete()` usually runs as the user follows "Back to chat": let it finish after the page goes.
             keepalive: true,
           });
-          unsettled.current = undefined;
+          if (sig) unsettled.current.delete(sig);
           break;
         } catch (err) {
           const code = (err as SurfaceActionError).code;
           // Any other answer is final: the action was refused or failed, and the server already freed the key.
           if (code !== "network" && code !== "in_progress" && code !== "internal") {
-            unsettled.current = undefined;
+            if (sig) unsettled.current.delete(sig);
             throw err;
           }
-          unsettled.current = { sig, key };
+          if (sig) {
+            // Moved to the end: a screen that tried many different actions, each failing midway, keeps the latest ones'.
+            unsettled.current.delete(sig);
+            unsettled.current.set(sig, key);
+            if (unsettled.current.size > MAX_UNSETTLED) unsettled.current.delete(unsettled.current.keys().next().value!);
+          }
           if (code === "internal" || attempt === 2) throw err;
           await new Promise((r) => setTimeout(r, attempt ? 1500 : 500));
         }
@@ -217,6 +234,25 @@ export function SurfaceProvider(props: {
       return json.data ?? undefined;
     },
     [base, send, withLive, takeLive],
+  );
+  const emit = useCallback(
+    (type: string, payload: unknown = {}): Promise<unknown> => {
+      if (ONE_OFF.has(type)) return sendAction(type, payload, undefined);
+      let sig: string;
+      try {
+        sig = JSON.stringify([type, payload]);
+      } catch (err) {
+        return Promise.reject(err); // a payload JSON can't carry (a BigInt, a cycle): rejected, like the send would be
+      }
+      const running = inFlight.current.get(sig);
+      if (running) return running;
+      const sending = sendAction(type, payload, sig).finally(() => {
+        if (inFlight.current.get(sig) === sending) inFlight.current.delete(sig);
+      });
+      inFlight.current.set(sig, sending);
+      return sending;
+    },
+    [sendAction],
   );
 
   // Each file keeps its retry key until the server answers for it, like an action's: retrying it, here or by
