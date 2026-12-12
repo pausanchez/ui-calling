@@ -1135,10 +1135,20 @@ async function sqliteAcrossProcesses(path: string) {
     let ticks = 0;
     const clock = setInterval(() => ticks++, 100);
     const started = Date.now();
-    await store.updateSession(sessionId, { verifyFailures: 7 });
+    // A read-then-write, and plain writes (an event, a turn), all at once.
+    await Promise.all([
+      store.updateSession(sessionId, { verifyFailures: 7 }),
+      store.acquireTurn!("held-conversation", "me", 60_000),
+      store.appendEvent({ id: "ev-held", sessionId, conversationId: "held-conversation", type: "opened", at: new Date().toISOString() } as Parameters<typeof store.appendEvent>[0]),
+    ]);
     clearInterval(clock);
     assert.ok(Date.now() - started >= 5500, "it waited for the other process");
     assert.equal((await store.getSession(sessionId))?.verifyFailures, 7);
+    assert.equal((await store.listEvents({ sessionId })).filter((e) => e.id === "ev-held").length, 1);
+    // A busy_timeout the app set on store.db is its own: still there after.
+    store.db.exec("PRAGMA busy_timeout = 1234");
+    await store.updateSession(sessionId, { verifyFailures: 8 });
+    assert.equal((store.db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout, 1234);
     assert.ok(ticks >= 20, `this process kept serving meanwhile (${ticks} ticks of 100 ms)`);
     assert.equal(await gone, 0);
   });
