@@ -1,5 +1,6 @@
+import type { EventDef } from "../surface";
 import type { UiSession } from "../types";
-import { LIFECYCLE_TEXT, type RuntimeContext } from "./context";
+import { LIFECYCLE_TEXT, eventFinder, type RuntimeContext } from "./context";
 
 /**
  * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
@@ -25,29 +26,28 @@ export function createAbandon({ opts, store, impls, time, moveSession, record }:
     if (!session || session.status !== "opened") return;
     const after = abandonMs(session.surface);
     if (!after) return;
-    const events = await store.listEvents({ sessionId });
+    const find = eventFinder(store, sessionId);
     const defs = impls.get(session.surface)?.surface.events ?? {};
     // Finishing means an event the contract says wakes the agent (e.g. "submitted"), whether or not this one did:
     // past `maxWakesPerMinute` it's recorded quietly, and the user still finished. Quiet ones are steps along the way.
     // A user whose action failed did act too: the agent already heard about the error.
     // A refusal doesn't count: the user may have given up on it.
-    const finished = events.some(
-      (e) =>
-        (e.kind === "domain" && Object.hasOwn(defs, e.type) && defs[e.type]!.wake) ||
-        (e.kind === "error" && e.wake && (e.payload as { source?: string }).source === "action"),
-    );
+    const finishing = Object.entries(defs as Record<string, EventDef>).filter(([, d]) => d.wake).map(([type]) => type);
+    const finished =
+      (await find({ kind: "domain", type: finishing })) ?? (await find({ kind: "error", wake: true, payload: { source: "action" } }));
     if (finished) {
       // An expired link takes no more events: settle it, so sweeps and restarts stop reading it.
       if (Date.parse(session.expiresAt) < Date.now()) await moveSession(sessionId, "opened", { abandonSettledAt: new Date().toISOString() });
       return;
     }
     // Still moving through the steps: check again once they've been idle long enough.
-    const steps = events.filter((e) => e.kind === "domain");
+    const last = await find({ kind: "domain", last: true });
+    const seen = await find({ type: ["opened", "returned"], last: true });
     const lastActive = Math.max(
       Date.parse(session.openedAt ?? session.createdAt),
       // The agent changing the screen (ui.update) gives the user something new to look at.
       ...(session.live ? [Date.parse(session.live.at)] : []),
-      ...events.filter((e) => e.kind === "domain" || e.type === "opened" || e.type === "returned").map((e) => Date.parse(e.at)),
+      ...[last, seen].filter((e) => e !== undefined).map((e) => Date.parse(e.at)),
     );
     const idle = Date.now() - lastActive;
     if (idle < after) return after - idle;
@@ -55,7 +55,6 @@ export function createAbandon({ opts, store, impls, time, moveSession, record }:
     const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
-    const last = steps.at(-1);
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
