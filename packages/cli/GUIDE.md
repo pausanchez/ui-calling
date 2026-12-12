@@ -82,7 +82,7 @@ When a file isn't in create-vite's shape, `init` leaves it alone and lists the s
 
 ### React Router
 
-React Router 7 in framework mode has its own server, so `init` adds two routes and lists them in `app/routes.ts`:
+React Router (7 and 8) in framework mode has its own server, so `init` adds two routes and lists them in `app/routes.ts`:
 - `app/routes/api.ui.ts`: a resource route whose `loader` (GET) and `action` (POST, DELETE) call `uiCallingHandler(ui)`, at `route("api/ui/*", …)`.
 - `app/routes/s.$token.tsx`: the screen, at `route("s/:token", …)`, with `Referrer-Policy: no-referrer` and `returnUrl` from `UI_CALLING_RETURN_URL` (read in its `loader`).
 
