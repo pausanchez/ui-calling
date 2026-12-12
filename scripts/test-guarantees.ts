@@ -34,6 +34,19 @@ if (process.argv[2] === "--live-writer") {
   process.exit(0);
 }
 
+// Holds the SQLite file's write lock for a while, as a process that keeps writing (or a stalled one) does.
+if (process.argv[2] === "--lock-holder") {
+  const [, , , path, ms] = process.argv;
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path!);
+  db.exec("PRAGMA busy_timeout = 10000");
+  db.exec("BEGIN IMMEDIATE");
+  process.send!("locked");
+  await new Promise((r) => setTimeout(r, Number(ms)));
+  db.exec("COMMIT");
+  process.exit(0);
+}
+
 // One of the processes of "sqlite: two processes guessing one PIN": guess when told, then report each answer.
 if (process.argv[2] === "--pin-guesser") {
   const [, , , path, count, maxAttempts] = process.argv;
@@ -1110,6 +1123,24 @@ async function sqliteAcrossProcesses(path: string) {
     assert.equal(session?.live?.data.request, `r${n - 1}`);
     assert.equal(session?.verifyFailures, n - 1);
     assert.equal(session?.verifySends, 2 * n, "both processes' counts, none lost");
+  });
+
+  await check("sqlite: a write waits out another process that holds the file longer than busy_timeout, without blocking this one (UIC-139)", async () => {
+    const store = sqliteStore(path);
+    const s = bootLive(store);
+    const { sessionId } = await s.link();
+    const holder = fork(fileURLToPath(import.meta.url), ["--lock-holder", path, "6000"], { execArgv: process.execArgv });
+    const gone = new Promise<number | null>((r) => holder.once("exit", r));
+    await Promise.race([new Promise((r) => holder.once("message", r)), gone.then((code) => assert.fail(`the holder ended with ${code}`))]);
+    let ticks = 0;
+    const clock = setInterval(() => ticks++, 100);
+    const started = Date.now();
+    await store.updateSession(sessionId, { verifyFailures: 7 });
+    clearInterval(clock);
+    assert.ok(Date.now() - started >= 5500, "it waited for the other process");
+    assert.equal((await store.getSession(sessionId))?.verifyFailures, 7);
+    assert.ok(ticks >= 20, `this process kept serving meanwhile (${ticks} ticks of 100 ms)`);
+    assert.equal(await gone, 0);
   });
 
   await check("sqlite: two processes guessing one PIN share the customer's attempts", async () => {
