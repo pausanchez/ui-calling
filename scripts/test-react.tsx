@@ -63,6 +63,8 @@ let session: Record<string, unknown>;
 let reloads: unknown[] = [];
 let lives: Live[] = [];
 let calls: string[] = [];
+/** Answers for the first load before `session` (status, body): a server that can't serve the link yet. */
+let loadAnswers: [number, unknown][] = [];
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 g.fetch = (input: string, init: RequestInit = {}) => {
   const url = new URL(input, "https://screens.example.com");
@@ -91,6 +93,10 @@ g.fetch = (input: string, init: RequestInit = {}) => {
       });
       lives.push(live);
     });
+  }
+  if (loadAnswers.length && !url.pathname.endsWith("/verify")) {
+    const [status, early] = loadAnswers.shift()!;
+    return Promise.resolve(json(status, early));
   }
   // The first load, then each reload.
   const body = calls.filter((c) => c === `GET ${url.pathname}`).length === 1 ? session : reloads.shift();
@@ -214,6 +220,37 @@ await check("live: a released field reloads the screen, and a lower revision (re
 });
 
 // --- Backoff ---
+await check("first load: a link this server can't serve yet (a deploy rolling out) is asked for again, then shown; a removed one isn't", async () => {
+  now = 1_000_000;
+  timers = [];
+  calls = [];
+  session = { surface: "board", locale: "en", data: { note: "a" } };
+  const unavailable = { error: "upstream_error", reason: "surface_unavailable", retryable: true, surface: "board", locale: "en" };
+  loadAnswers = [[502, unavailable], [502, unavailable]];
+  reloads = [session]; // the mock answers a path's later loads from reloads
+  const screen: RefObject<Screen | null> = { current: null };
+  const root = createRoot(win.document.createElement("div") as unknown as HTMLElement);
+  await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Probe into={screen} /></SurfaceProvider>));
+  await settle();
+  assert.equal(screen.current?.status, "loading", "still loading, not an error");
+  await tick(1000);
+  assert.equal(screen.current?.status, "loading");
+  await tick(2000);
+  assert.equal(screen.current?.status, "ready", "the third try reaches a server that has it");
+  assert.equal(calls.filter((c) => c === "GET /api/ui/sessions/tok").length, 3);
+  await act(async () => root.unmount());
+  // Past the tries, or for any other error, it's the error it always was.
+  loadAnswers = Array.from({ length: 6 }, () => [502, unavailable] as [number, unknown]);
+  const again = createRoot(win.document.createElement("div") as unknown as HTMLElement);
+  await act(async () => again.render(<SurfaceProvider token="tok2" endpoint="/api/ui"><Probe into={screen} /></SurfaceProvider>));
+  await settle();
+  for (const ms of [1000, 2000, 4000, 8000, 16_000]) await tick(ms);
+  assert.equal(screen.current?.status, "error");
+  assert.equal(screen.current?.errorReason, "surface_unavailable");
+  await act(async () => again.unmount());
+  loadAnswers = [];
+});
+
 await check("backoff: 2 s, 4 s, 8 s after errors; `online` ends the pause and starts over", async () => {
   const { close } = await open();
   for (const pause of [2000, 4000, 8000]) {
