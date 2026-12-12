@@ -1999,6 +1999,51 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** A deploy that removes a surface while links to it still work (UIC-134). */
+async function removedSurfaceScenarios(name: string, fresh: Fresh) {
+  await check(`${name}: a live link to a surface the next deploy removed answers expired (surface_removed), not 500`, async () => {
+    const { store, another } = await fresh();
+    const before = createUiCalling({
+      baseUrl: "https://ui.example.com",
+      store,
+      surfaces: [implement(booking, { resolve: async ({ slot }) => ({ slot, booked: 0 }), summarize: () => "A booking." })],
+    });
+    const run = await before.runTool("show_booking", { slot: "10:00", locale: "en" }, who);
+    assert.ok(run.ok && !run.silent);
+    const t = run.link.url.split("/s/")[1]!;
+    // The new deploy has other surfaces, not this one.
+    const after = createUiCalling({
+      baseUrl: "https://ui.example.com",
+      store: another(),
+      surfaces: [
+        implement(caseFile, {
+          resolve: async ({ caseId }) => ({ caseId, invoice: null, amount: null, request: null, priority: "normal", confirmed: false }),
+          summarize: () => "A case.",
+        }),
+      ],
+    });
+    const handler = uiCallingHandler(after);
+    for (const [method, path, body] of [
+      ["GET", "", undefined],
+      ["POST", "/events", { type: "booked", payload: { seats: 1 } }],
+      ["POST", "/events", { type: "opened" }],
+      ["GET", "/live?after=0", undefined],
+    ] as const) {
+      const res = await handler(
+        new Request(`https://ui.example.com/api/ui/sessions/${t}${path}`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+      );
+      const json = (await res.json()) as { error?: string; reason?: string };
+      assert.equal(res.status, 410, `${method} ${path || "/"}`);
+      assert.equal(json.error, "expired", `${method} ${path || "/"}`);
+      assert.equal(json.reason, "surface_removed", `${method} ${path || "/"}`);
+    }
+  });
+}
+
 /** A link bound to the device that opened it, served by two instances that share the store. */
 async function deviceScenarios(name: string, fresh: Fresh) {
   await check(`${name}: a bound link's first loads on two instances at once hand out one device secret, not two`, async () => {
@@ -3094,6 +3139,7 @@ try {
     await turnScenarios(name, fresh);
     await abandonScenarios(name, fresh);
     await deviceScenarios(name, fresh);
+    await removedSurfaceScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());
