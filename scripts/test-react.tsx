@@ -247,7 +247,19 @@ await check("first load: a link this server can't serve yet (a deploy rolling ou
   for (const ms of [1000, 2000, 4000, 8000, 16_000]) await tick(ms);
   assert.equal(screen.current?.status, "error");
   assert.equal(screen.current?.errorReason, "surface_unavailable");
+  await tick(60_000);
+  assert.equal(calls.filter((c) => c === "GET /api/ui/sessions/tok2").length, 6, "five tries after the first, then it stops");
+  assert.equal(loadAnswers.length, 0);
   await act(async () => again.unmount());
+  // A surface that was removed: expired at once, no tries.
+  loadAnswers = [[410, { error: "expired", reason: "surface_removed", retryable: false, surface: "board", locale: "en" }]];
+  const removed = createRoot(win.document.createElement("div") as unknown as HTMLElement);
+  await act(async () => removed.render(<SurfaceProvider token="tok3" endpoint="/api/ui"><Probe into={screen} /></SurfaceProvider>));
+  await settle();
+  assert.equal(screen.current?.status, "expired");
+  await tick(60_000);
+  assert.equal(calls.filter((c) => c === "GET /api/ui/sessions/tok3").length, 1);
+  await act(async () => removed.unmount());
   loadAnswers = [];
 });
 
