@@ -17,7 +17,7 @@ globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
   return Response.json(next.body, { status: next.status });
 }) as typeof fetch;
 const { app, CONVERSATION } = await import("./app");
-const { settled, handleUiEvent, getConversation, userContent } = await import("./agent");
+const { settled, handleUiEvent, getConversation, userContent, endOfTurn } = await import("./agent");
 const { ui } = await import("./ui");
 const { DEMO_CODE, DEMO_PIN } = await import("./identity");
 const { createHmac } = await import("node:crypto");
@@ -60,6 +60,36 @@ async function check(name: string, fn: () => Promise<void>) {
   passed++;
   console.log(`ok  ${name}`);
 }
+
+await check("agent: a reply the token limit cut short leaves no tool call without its result in the history (UIC-112)", async () => {
+  type Blocks = Parameters<typeof endOfTurn>[0];
+  // The API refuses every later request while a tool_use in the history has no tool_result after it.
+  const started = [
+    { type: "text", text: "Let me check your order…", citations: null },
+    { type: "tool_use", id: "tu_1", name: "show_order_status", input: {} },
+  ] as Blocks;
+  for (const stop of ["max_tokens", "model_context_window_exceeded"] as const) {
+    const cut = endOfTurn(started, stop);
+    assert.equal(cut.keep, undefined, `${stop}: nothing of it stays`);
+    assert.equal(cut.text, "", `${stop}: a promise it can't keep isn't the answer`);
+    assert.ok(cut.cut);
+  }
+  // Cut mid-sentence, with no tool call: half an answer isn't sent as if it were whole.
+  assert.equal(endOfTurn([{ type: "text", text: "Your order is", citations: null }] as Blocks, "max_tokens").text, "");
+  const whole = endOfTurn([{ type: "text", text: "Your order arrives today.", citations: null }] as Blocks, "end_turn");
+  assert.equal(whole.text, "Your order arrives today.");
+  assert.equal(whole.keep?.length, 1);
+  // The server-side fallback: the declining model's tool call before the boundary needs no result, and the answer after
+  // it is the reply.
+  const fallback = [
+    { type: "tool_use", id: "tu_2", name: "show_order_status", input: {} },
+    { type: "fallback", from: { model: "a" }, to: { model: "b" } },
+    { type: "text", text: "Your order arrives today.", citations: null },
+  ] as unknown as Blocks;
+  const answered = endOfTurn(fallback, "end_turn");
+  assert.equal(answered.text, "Your order arrives today.");
+  assert.equal(answered.keep?.length, 3);
+});
 
 await check("order: agent sends a link, the screen opens in the chat's language", async () => {
   await call("POST", "/api/chat/reset");
