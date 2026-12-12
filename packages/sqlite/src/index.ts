@@ -393,8 +393,12 @@ function open(path: string) {
       return q.fileExists.get(id) !== undefined;
     },
     async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
-      const now = Date.now();
-      if (Number((await write(() => q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs))).changes) > 0) return { status: "claimed" };
+      // The time is read once the file is free: a wait for another process doesn't age the claim.
+      const claimed = await write(() => {
+        const now = Date.now();
+        return q.claimKey.run(sessionId, key, now, holder ?? null, now - staleMs);
+      });
+      if (Number(claimed.changes) > 0) return { status: "claimed" };
       const row = q.keyOf.get(sessionId, key) as { done: number; event_id: string | null } | undefined;
       // Gone when another process freed it just now: the next retry gets it.
       return row?.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
@@ -406,8 +410,11 @@ function open(path: string) {
       await write(() => q.releaseKey.run(sessionId, key, holder ?? null, holder ?? null));
     },
     async acquireTurn(conversationId: string, holder: string, ttlMs: number) {
-      const now = Date.now();
-      return Number((await write(() => q.acquireTurn.run(conversationId, holder, now + ttlMs, now))).changes) > 0;
+      const taken = await write(() => {
+        const now = Date.now();
+        return q.acquireTurn.run(conversationId, holder, now + ttlMs, now);
+      });
+      return Number(taken.changes) > 0;
     },
     async releaseTurn(conversationId: string, holder: string) {
       await write(() => q.releaseTurn.run(conversationId, holder));
