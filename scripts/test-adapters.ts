@@ -16,6 +16,7 @@ import { bedrockContent, bedrockDropOldImages, bedrockToolResult, bedrockTools }
 import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset } from "@ui-calling/adk";
 import { BaseLlm, InMemoryRunner, LlmAgent, type LlmRequest, type LlmResponse } from "@google/adk";
 import { uiCallingHandler, uiCallingRoutes } from "@ui-calling/server";
+import { Hono } from "hono";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { createServer } from "node:http";
 import { connect as connectHttp2, createServer as createHttp2Server } from "node:http2";
@@ -1059,6 +1060,32 @@ await check("server: uiCallingNodeHandler says nothing in the log when the brows
   } finally {
     console.error = error;
     server.close();
+  }
+});
+
+await check("server: every route answers the same with a trailing slash, as Next.js's trailingSlash sends them (UIC-130)", async () => {
+  const run = await ui.runTool("show_ticket", { ticket_id: "T-9", locale: "en" }, who);
+  assert.ok(run.ok && !run.silent);
+  const t = run.link.url.split("/s/")[1]!;
+  const fetchHandler = uiCallingHandler(ui);
+  // Mounted in the app's own Hono, as `init` does for Vite.
+  const mounted = new Hono();
+  mounted.route("/api/ui", uiCallingRoutes(ui));
+  const routes: [string, string, unknown?][] = [
+    ["GET", `/sessions/${t}`],
+    ["GET", `/sessions/${t}/live?after=0`],
+    ["POST", `/sessions/${t}/events`, { type: "opened" }],
+    ["POST", `/sessions/${t}/verify`, { code: "1234" }],
+    ["POST", `/sessions/${t}/verify/send`, {}],
+  ];
+  for (const [name, handle] of [["uiCallingHandler", fetchHandler], ["uiCallingRoutes in an app", (r: Request) => mounted.fetch(r)]] as const) {
+    for (const [method, path, body] of routes) {
+      const at = (p: string) =>
+        handle(new Request(`https://ui.example.com/api/ui${p}`, { method, headers: { "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) }));
+      const [plain, slashed] = [await at(path), await at(path.replace(/(\?|$)/, "/$1"))];
+      assert.notEqual(slashed.status, 404, `${name}: ${method} ${path} with a trailing slash`);
+      assert.equal(slashed.status, plain.status, `${name}: ${method} ${path}`);
+    }
   }
 });
 
