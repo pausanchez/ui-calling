@@ -51,13 +51,21 @@ if (process.argv[2] === "--pin-guesser") {
 process.env.UI_CALLING_DB = ":memory:";
 
 let passed = 0;
+// To chase a flaky check: GUARANTEES_CHECK=<part of its name> runs only the checks that match, GUARANTEES_REPEAT=<n>
+// times each.
+const only = process.env.GUARANTEES_CHECK;
+const repeat = Number(process.env.GUARANTEES_REPEAT ?? 1);
+if (!Number.isInteger(repeat) || repeat < 1) throw new Error(`GUARANTEES_REPEAT must be a whole number above 0, got ${process.env.GUARANTEES_REPEAT}`);
 async function check(name: string, fn: () => Promise<void>) {
-  // One that waits for something that never comes fails by name: with nothing else to do, Node would just exit.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const stuck = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`stuck: ${name}`)), 90_000)));
-  await Promise.race([fn(), stuck]).finally(() => clearTimeout(timer));
+  if (only && !name.includes(only)) return;
+  for (let i = 0; i < repeat; i++) {
+    // One that waits for something that never comes fails by name: with nothing else to do, Node would just exit.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stuck = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`stuck: ${name}`)), 90_000)));
+    await Promise.race([fn(), stuck]).finally(() => clearTimeout(timer));
+  }
   passed++;
-  console.log(`ok  ${name}`);
+  console.log(`ok  ${name}${repeat > 1 ? ` (×${repeat})` : ""}`);
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const who = { conversationId: "c1", subject: "user-1" };
@@ -1366,6 +1374,64 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal((await a.domain()).length, 2);
   });
 
+  await check(`${name}: a renewal still on its way when a failed action frees its key doesn't take the key back: the retry runs`, async () => {
+    const inner = await fresh();
+    const key = "tap-late-renewal";
+    let claims = 0;
+    const renewal = gate();
+    let renewalSent = false;
+    let renewalLanded = false;
+    let releases = 0;
+    const afterRetry = gate();
+    const slowRenewal = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        // The first renewal reaches the store only when the test lets it.
+        if (prop === "claimEventKey") {
+          return async (...args: unknown[]) => {
+            if (args[1] === key && ++claims === 2) {
+              renewalSent = true;
+              await renewal.opened;
+              try {
+                return await v.apply(target, args);
+              } finally {
+                renewalLanded = true;
+              }
+            }
+            return v.apply(target, args);
+          };
+        }
+        // A second release would come from that renewal taking the key back: hold it until the retry has been tried.
+        if (prop === "releaseEventKey") {
+          return async (...args: unknown[]) => {
+            if (args[1] === key && ++releases === 2) await afterRetry.opened;
+            return v.apply(target, args);
+          };
+        }
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const [a, b] = [boot(slowRenewal, { eventKeyStaleMs: 300 }), boot(inner, { eventKeyStaleMs: 300 })];
+    const t = await a.open();
+    const body = { type: "booked", payload: { seats: 1 }, key };
+    const handler = gate();
+    a.behave.hang = handler.opened;
+    a.behave.fail = true;
+    const first = a.post(t, body);
+    await until(() => renewalSent);
+    handler.open(); // it fails while its renewal is on the way
+    setTimeout(() => renewal.open(), 50); // the renewal lands after the action ended
+    assert.equal((await first).status, 502);
+    await until(() => renewalLanded);
+    try {
+      const retried = await b.post(t, body);
+      assert.equal(retried.status, 200, "the retry runs: the key isn't held by a renewal that came back late");
+      assert.equal(b.runs.length, 1);
+    } finally {
+      afterRetry.open();
+    }
+  });
+
   for (const [kind, as, cuts] of [
     ["", (s: UiStore) => s, true],
     [" (custom store that ignores holders)", withoutHolders, true],
@@ -1677,23 +1743,28 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}: an action that never ends stops holding its key, so a retry can run`, async () => {
     const store = await fresh();
-    const [a, b] = [boot(store, { eventKeyStaleMs: 200 }), boot(store, { eventKeyStaleMs: 200 })];
+    // Renewed every 150 ms: a process that stalls for about 300 looks dead, and its key free, before it gets to say
+    // why. A loaded CI runner can stall for 200.
+    const [a, b] = [boot(store, { eventKeyStaleMs: 450 }), boot(store, { eventKeyStaleMs: 450 })];
     const t = await a.open();
     const body = { type: "booked", payload: { seats: 1 }, key: "tap-hung-001" };
     a.behave.hang = new Promise(() => {});
     const warn = console.warn;
     const warned: string[] = [];
+    const hung = () => warned.filter((m) => /tap-hung-001.*without ending/.test(m)).length;
     console.warn = (m: string) => void warned.push(m);
     try {
       void a.post(t, body);
-      await sleep(400);
+      await sleep(700);
       assert.equal((await b.post(t, body)).status, 409, "still held");
       await until(async () => (await b.post(t, body)).status === 200);
+      await until(() => hung() > 0); // said when it stopped renewing, which a stall may delay past the retry
+      await sleep(150);
     } finally {
       console.warn = warn;
     }
     assert.equal(b.runs.length, 1);
-    assert.equal(warned.filter((m) => /tap-hung-001.*without ending/.test(m)).length, 1, "and the server's log says so");
+    assert.equal(hung(), 1, "and the server's log says so, once");
   });
 
   await check(`${name}: a restart mid-action: the new instance finishes nothing twice and runs the stale claim again`, async () => {
@@ -2116,10 +2187,14 @@ async function turnScenarios(name: string, fresh: Fresh) {
       get: (t, p) => (p === "acquireTurn" ? (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => (hang ? new Promise<boolean>(() => {}) : ((acquired = Date.now()), t.acquireTurn!(...args))) : Reflect.get(t, p, t)),
     }) as UiStore;
     const [a, b] = [boot(stuck), boot(another())];
-    const held = a.turn("c-stuck-renew", () => ((hang = true), never()), { ttlMs: 300, timeoutMs: 0 });
+    let stoppedAt = 0;
+    // ttlMs/6 is the margin the turn keeps for a process that stalls (10 s with the default 60 s). 1200 ms leaves
+    // 200 ms: a loaded CI runner or a GC pause can stall past the 50 ms that 300 ms would leave.
+    const held = a.turn("c-stuck-renew", (t) => ((hang = true), t.signal.addEventListener("abort", () => (stoppedAt = Date.now())), never()), { ttlMs: 1200, timeoutMs: 0 });
     await assert.rejects(held, (e: unknown) => e instanceof TurnAbortedError && e.reason === "lease_lost");
-    // The store's lease runs out 300 ms after it was last taken.
-    assert.ok(Date.now() - acquired < 300, `stopped ${Date.now() - acquired} ms after the lease was taken: before another instance could take it`);
+    // The store's lease runs out 1200 ms after it was last taken; the turn stops at 5/6 of that, 1000 ms.
+    const after = stoppedAt - acquired;
+    assert.ok(after >= 990 && after < 1200, `stopped ${after} ms after the lease was taken: not before 5/6 of it, and before another instance could take it`);
     assert.equal(await b.turn("c-stuck-renew", () => "other", { waitMs: 2000 }), "other");
   });
 
@@ -2934,4 +3009,5 @@ await check("drafts: a stale draft starts over, and a choice that's no longer of
   assert.deepEqual((await read("R-2")).draft, { step: "choice", details: "Two boxes", choice: null });
 });
 
+if (only && !passed) throw new Error(`No check matches GUARANTEES_CHECK="${only}"`);
 console.log(`\n${passed} guarantees hold`);
