@@ -127,6 +127,9 @@ function CloseTabHint({ locale }: { locale: string }) {
   );
 }
 
+/** How often the first load asks again for a link a server can't serve yet (UIC-134): 31 s in all. */
+const LOAD_RETRIES = 5;
+
 export function SurfaceProvider(props: {
   token: string;
   // `| undefined`: callers pass their own optional values on, also under `exactOptionalPropertyTypes`.
@@ -350,11 +353,19 @@ export function SurfaceProvider(props: {
 
   useEffect(() => {
     let cancelled = false;
-    fetch(base)
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = (tries: number): void =>
+      void fetch(base)
       .then(async (res) => {
         // A proxy or host error page isn't JSON: treat it like an unreachable server.
         const json = await res.json().catch(() => ({ error: "network" }));
         if (cancelled) return;
+        // A new link this server doesn't have the surface for yet: a deploy is rolling out, and another try may reach
+        // a server that has it. Asked again after 1, 2, 4, 8 and 16 s, still loading.
+        if (json.reason === "surface_unavailable" && json.retryable && tries < LOAD_RETRIES) {
+          retry = setTimeout(() => load(tries + 1), 1000 * 2 ** tries);
+          return;
+        }
         // Errors for a known link carry its surface and language, so the screen can explain in the user's words.
         const { locale } = json;
         if (json.error === "completed") return setState({ status: "completed", locale });
@@ -367,8 +378,10 @@ export function SurfaceProvider(props: {
         ready(json);
       })
       .catch((e) => !cancelled && setState({ status: "error", error: String(e), errorCode: "network" }));
+    load(0);
     return () => {
       cancelled = true;
+      clearTimeout(retry);
     };
   }, [base, ready]);
 
