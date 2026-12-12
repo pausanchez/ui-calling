@@ -13,6 +13,8 @@ import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
  * leaking data or counting as "opened".
  */
 const DEVICE_COOKIE = "uic_device";
+/** `verify` surfaces: the browser that typed the right PIN or code. */
+const VERIFIED_COOKIE = "uic_verified";
 
 /** A CLI from before the key shows this: `link` the message, `events` the whole answer. It says what to do. */
 const DEV_KEY_HELP =
@@ -37,18 +39,34 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   // Node adapter always sees http. `x-forwarded-proto` isn't trusted: any client can send it. Development over http
   // gets no Secure, or the browser wouldn't send the cookie back.
   const secure = (c: Context) => new URL(c.req.url).protocol === "https:" || /^https:/i.test(internal?.baseUrl ?? "");
-  const bindDevice = async (c: Context, next: Next) => {
+  // Both cookies are scoped to this link's routes.
+  const give = (c: Context, name: string, token: string, value: string) => {
+    const path = c.req.path.slice(0, c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length);
+    setCookie(c, name, value, { path, httpOnly: true, sameSite: "Strict", secure: secure(c) });
+  };
+  // Whether this browser lacks the link's verified cookie. Not whether the link is verified: that can change while a
+  // request is on its way, and a browser without the cookie would get in on the user's PIN. Each route asks itself:
+  // nothing carried from the gate can get lost. A core from before per-browser verification: every browser may.
+  const verifyAgain = async (c: Context, token: string) =>
+    typeof internal?.browserVerified === "function" && !(await internal.browserVerified(token, getCookie(c, VERIFIED_COOKIE)));
+  // Surfaces with `verify`: only a browser with the cookie the right PIN gave it gets past the PIN step. Any other
+  // (before anyone verified, or the link was forwarded) gets that step on open, and nothing else but typing the PIN
+  // or asking for a code, which are always checked as its own.
+  const gate = async (c: Context, next: Next) => {
     const token = c.req.param("token")!;
     const { issue } = await ui.device(token, getCookie(c, DEVICE_COOKIE));
-    if (issue) {
-      const path = c.req.path.slice(0, c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length);
-      setCookie(c, DEVICE_COOKIE, issue, { path, httpOnly: true, sameSite: "Strict", secure: secure(c) });
+    if (issue) give(c, DEVICE_COOKIE, token, issue);
+    if (await verifyAgain(c, token)) {
+      // Without a trailing slash, which some hosts add (Next.js's trailingSlash).
+      const rest = c.req.path.slice(c.req.path.indexOf(`/sessions/${token}`) + `/sessions/${token}`.length).replace(/\/+$/, "");
+      if (rest === "") return c.json(await internal!.promptFor(token));
+      if (rest !== "/verify" && rest !== "/verify/send") throw new UiCallingError("verification_required", "Verify first");
     }
     await next();
   };
   // One registration: in Hono "/sessions/:token/*" also matches "/sessions/:token", and a second pass would refuse
   // the cookie the first one just issued (the browser hasn't sent it yet).
-  app.use("/sessions/:token/*", bindDevice);
+  app.use("/sessions/:token/*", gate);
 
   app.get("/sessions/:token", async (c) => c.json(await ui.open(c.req.param("token"))));
 
@@ -121,9 +139,16 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   app.post("/sessions/:token/verify", smallBody, async (c) => {
     const body = await c.req.json<{ code?: unknown }>().catch(() => ({}) as { code?: unknown });
     if (typeof body.code !== "string") return c.json({ error: "invalid_payload", message: "Missing code" }, 400);
-    return c.json(await ui.verify(c.req.param("token"), body.code));
+    const token = c.req.param("token");
+    if (typeof internal?.verifyBrowser !== "function") return c.json(await ui.verify(token, body.code));
+    const { issue, screen } = await internal.verifyBrowser(token, body.code, await verifyAgain(c, token));
+    if (issue) give(c, VERIFIED_COOKIE, token, issue);
+    return c.json(screen);
   });
-  app.post("/sessions/:token/verify/send", async (c) => c.json(await ui.sendCode(c.req.param("token"))));
+  app.post("/sessions/:token/verify/send", async (c) => {
+    const token = c.req.param("token");
+    return c.json(await ((await verifyAgain(c, token)) ? internal!.sendCodeAgain(token) : ui.sendCode(token)));
+  });
 
   app.post(
     "/sessions/:token/events",

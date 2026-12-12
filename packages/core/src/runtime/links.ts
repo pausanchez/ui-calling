@@ -65,8 +65,8 @@ export function createLinks(
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + (impl.surface.ttlSeconds ?? ttl) * 1000).toISOString(),
     };
-    // bindToDevice: with the token, which the store doesn't keep, every instance derives the same device secret.
-    if (impl.surface.bindToDevice) session.deviceNonce = randomId(24);
+    // bindToDevice and verify: with the token, which the store doesn't keep, every instance derives the same cookie.
+    if (impl.surface.bindToDevice || impl.surface.verify) session.deviceNonce = randomId(24);
     const traceparent = captureTrace();
     if (traceparent) session.traceparent = traceparent;
     // Resolve once now so the agent knows what the user will see (and bad input fails early).

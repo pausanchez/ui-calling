@@ -2,7 +2,7 @@ import type { SessionCounter } from "../store";
 import { UiCallingError, type ErrorSource, type UiEvent, type UiSession } from "../types";
 import type { ErrorInfo } from "../runtime";
 import type { HeldEvent, RuntimeContext } from "./context";
-import { deviceSecret, limit, randomId, sha256, withoutNonce } from "./util";
+import { deviceSecret, limit, randomId, sha256, verifiedSecret, withoutNonce } from "./util";
 
 /** Codes sent per link on `verify` surfaces: a script holding the link can't spend the SMS budget. */
 const MAX_CODES_PER_LINK = 3;
@@ -38,6 +38,34 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     if (needsVerify(session)) throw atSession(new UiCallingError("verification_required", "Verify first"), session);
     return session;
   }
+  // When this runtime started: a `verify` link created since then without its nonce lost it in the store.
+  const startedAt = new Date().toISOString();
+  let warnedNoNonce = false;
+  /**
+   * Whether this browser carries the cookie of a `verify` link, the one given for typing the right PIN or code. It
+   * doesn't depend on whether the link is verified yet, which can change while a request is on its way: the cookie
+   * can only have come from the right answer. True for other surfaces, and for links created before `deviceNonce`
+   * existed, which stay verified for whoever holds them.
+   */
+  async function browserVerified(token: string, presented?: string): Promise<boolean> {
+    const session = await sessionFor(token);
+    if (!impls.get(session.surface)?.surface.verify) return true;
+    if (!session.deviceNonce) {
+      if (!warnedNoNonce && session.createdAt >= startedAt) {
+        warnedNoNonce = true;
+        console.warn("[ui-calling] a verify link came back from the store without deviceNonce: it's verified for anyone holding it, not per browser. Keep every UiSession field your store is given.");
+      }
+      return true;
+    }
+    if (!presented) return false;
+    // Compared as hashes: the time it takes says nothing about the secret.
+    return (await sha256(presented)) === (await sha256(await verifiedSecret(token, session.deviceNonce)));
+  }
+  /** What `open` answers a browser that hasn't verified a link another one has: the PIN step, no data. */
+  async function promptFor(token: string) {
+    const session = await sessionFor(token);
+    return { surface: session.surface, locale: session.locale, data: undefined, expiresAt: session.expiresAt, verify: verifyPrompt(session), live: undefined };
+  }
   const tooManyAttempts = (session: UiSession) => atSession(new UiCallingError("verification_locked", "Too many wrong attempts on this link"), session);
 
   /**
@@ -46,7 +74,7 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
    * screen, so someone reloading while their PIN is checked isn't told they're out of tries. Throws when none is free;
    * false when the link was verified meanwhile.
    */
-  async function takeAttempt(session: UiSession): Promise<boolean> {
+  async function takeAttempt(session: UiSession, again: boolean): Promise<boolean> {
     if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
     let taken = session.verifyChecks ?? 0;
     // A version before `verifyChecks` took the ones already answered: count them in. `max` is what they come to, so of
@@ -63,7 +91,7 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     }
     const now = await store.getSession(session.id);
     if (!now) throw new UiCallingError("not_found", "Unknown link");
-    if (!needsVerify(now)) return false;
+    if (!again && !needsVerify(now)) return false;
     // Nothing has been checked for longer than a check can take, so the ones not answered died with their instance.
     // They count as wrong: otherwise the link would neither open nor lock.
     if ((now.verifyChecks ?? 0) >= maxVerifyAttempts && Date.now() - Date.parse(now.verifyTriedAt ?? now.createdAt) > lostAfterMs) {
@@ -83,7 +111,10 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     await (locked ? storeError : recordError)(
       session,
       locked
-        ? { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
+        ? session.verifiedAt
+          ? // Typed in another browser the link reached: the one that verified keeps working.
+            { code: "verification_locked", message: "Too many wrong PINs or codes in another browser; this link takes no more, but the browser that verified it still opens it", retryable: false }
+          : { code: "verification_locked", message: "Too many wrong PINs or codes; this link is locked", retryable: false }
         : { code: "wrong_code", message: "Wrong PIN or code", retryable: true, refused: true },
       "action",
       "verify",
@@ -108,10 +139,10 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
 
   const verifyPrompt = (session: UiSession) => ({ kind: opts.verifier!.kind, attemptsLeft: Math.max(0, maxVerifyAttempts - (session.verifyFailures ?? 0)) });
 
-  /** `ui.sendCode`. */
-  async function sendCode(token: string): Promise<{ hint?: string }> {
+  /** `ui.sendCode`. `again`: for a browser that hasn't verified a link another one has. */
+  async function sendCode(token: string, again = false): Promise<{ hint?: string }> {
     const session = await sessionFor(token);
-    if (!needsVerify(session) || !opts.verifier?.send) return {};
+    if (!(again || needsVerify(session)) || !opts.verifier?.send) return {};
     if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
     // Counted before sending, so requests at once can't send more. One that fails stays counted: it may have gone out.
     if ((await count(session, "verifySends", 1, MAX_CODES_PER_LINK)) === undefined) {
@@ -131,23 +162,31 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     }
   }
 
-  /** `ui.verify`, all but opening the screen: returns once the link may be opened, throws otherwise. */
-  async function verify(token: string, typed: string): Promise<void> {
+  /**
+   * `ui.verify`, all but opening the screen: returns once the link may be opened, throws otherwise. `again`: for a
+   * browser that hasn't verified a link another one has. `issue`: the cookie for the browser that typed it right.
+   */
+  async function verify(token: string, typed: string, again = false): Promise<{ issue?: string }> {
     const session = await sessionFor(token);
-    if (!needsVerify(session)) return;
-    if (!(await takeAttempt(session))) return;
+    if (!again && !needsVerify(session)) return {};
+    if (!(await takeAttempt(session, again))) return {};
     let ok: boolean;
     try {
       // What the user typed goes to the verifier only: bounded, never stored or shown to the agent.
       ok = typed.length > 0 && typed.length <= 64 && (await checkTyped(session, typed.trim()));
-      if (ok) await updateSession(session.id, { verifiedAt: new Date().toISOString() });
+      if (ok && !session.verifiedAt) await updateSession(session.id, { verifiedAt: new Date().toISOString() });
     } catch (err) {
       // The verifier couldn't tell, or the right answer couldn't be stored: not the user's mistake, so the attempt
       // is theirs again.
       await count(session, "verifyChecks", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));
       throw err;
     }
-    if (ok) return;
+    if (ok) {
+      // Only wrong ones count against the link: a right one gives its attempt back, or each browser the link is
+      // verified in would use one up.
+      await count(session, "verifyChecks", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));
+      return session.deviceNonce ? { issue: await verifiedSecret(token, session.deviceNonce) } : {};
+    }
     if (await wrongAttempt(session)) throw tooManyAttempts(session);
     throw atSession(new UiCallingError("refused", "Wrong PIN or code", 422, true, "wrong_code"), session);
   }
@@ -173,5 +212,5 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
     throw atSession(new UiCallingError("other_device", "This link was already opened on another device"), session);
   }
 
-  return { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device };
+  return { needsVerify, verifiedSession, verifyPrompt, sendCode, verify, device, browserVerified, promptFor };
 }
