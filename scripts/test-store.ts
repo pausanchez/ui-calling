@@ -60,9 +60,10 @@ async function contract(name: string, store: UiStore) {
     assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "claimed" });
     assert.deepEqual(await claim("key-1", 60_000, "b"), { status: "running" });
     assert.deepEqual(await claim("key-1", 60_000), { status: "running" }, "nor someone without a name");
-    await pause(60);
+    // Wide margins: a slow CI runner stalls for 100 ms or more. Unrenewed, the claim would be 600 ms old by now.
+    await pause(600);
     assert.deepEqual(await claim("key-1", 60_000, "a"), { status: "claimed" }, "its holder renews it");
-    assert.deepEqual(await claim("key-1", 50, "b"), { status: "running" }, "renewed: not stale any more");
+    assert.deepEqual(await claim("key-1", 500, "b"), { status: "running" }, "renewed: not stale any more");
     await store.releaseEventKey!("s-h", "key-1", "b");
     assert.deepEqual(await claim("key-1", 60_000, "c"), { status: "running" }, "another holder can't free it");
     await pause(20);
