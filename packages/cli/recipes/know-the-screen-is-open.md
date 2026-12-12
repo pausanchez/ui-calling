@@ -36,10 +36,11 @@ Send the batch with `formatEventsForAgent(events, { woken: true })` and offer `s
 ```ts
 ui.onEvent(async (e) => {
   if (!e.wake) return;
-  await ui.turn(e.conversationId, async () => {
+  await ui.turn(e.conversationId, async ({ signal }) => {
     const events = await unreadEvents(e.conversationId);           // the cursor, as in GUIDE.md
-    const text = await runAgent(e.conversationId, formatEventsForAgent(events, { woken: true }), { woken: true });
-    if (text) await sendToUser(e.conversationId, text);           // undefined when it called stay_silent
+    // signal: pass it to the model call. It aborts if the turn runs past timeoutMs (3 min) or loses its lease.
+    const text = await runAgent(e.conversationId, formatEventsForAgent(events, { woken: true }), { woken: true, signal });
+    if (text && !signal.aborted) await sendToUser(e.conversationId, text); // undefined when it called stay_silent
   });
 });
 ```

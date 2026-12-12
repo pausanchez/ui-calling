@@ -1197,6 +1197,8 @@ export type ScreenEventsTurn = {
   events: UiEvent[];
   /** Pass it to `runTool` or your adapter: who the screens belong to, and `woken: true` so `stay_silent` works. */
   who: Who & { woken: true };
+  /** The turn's `signal` from `ui.turn`: pass it to the model call, so a turn stopped for running too long ends there. */
+  signal: AbortSignal;
 };
 
 /** A comment that reached the call, with how long it took. Also sent to `onTrace` as `reply.delivered`. */
@@ -1345,7 +1347,7 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
 
   async function wake(woke: UiEvent) {
     await ready;
-    const ran = await ui.turn(conversationId, async () => {
+    const ran = await ui.turn(conversationId, async ({ signal }) => {
       // Another wake's turn, or the caller's turn through unseen(), already read what woke it.
       const events = await take((events) => events.some(wakes));
       if (!events) return undefined;
@@ -1353,7 +1355,7 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
       const prompt = formatEventsForAgent(events, { timeZone: opts.timeZone ?? ui.timeZone, woken: true, channel: "voice" });
       let built: Promise<AgentPart[]> | undefined;
       const content = () => (built ??= contentOf(events, prompt, true));
-      const turn: ScreenEventsTurn = { prompt, content, events, who: { conversationId, subject: woke.subject, woken: true } };
+      const turn: ScreenEventsTurn = { prompt, content, events, who: { conversationId, subject: woke.subject, woken: true }, signal };
       try {
         const text = await opts.turn(turn);
         return { turn, events, text: typeof text === "string" ? spokenText(text) : "", turnMs: Date.now() - started };

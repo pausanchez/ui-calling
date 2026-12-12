@@ -42,6 +42,24 @@ export class TurnBusyError extends Error {
 }
 
 /**
+ * Why `ui.turn()` stopped a turn: it ran past `timeoutMs`, or it lost the conversation's lease, so another turn may
+ * be running. The turn's `signal` aborts with this error; pass the signal to the model call so the turn stops there.
+ */
+export class TurnAbortedError extends Error {
+  constructor(
+    public conversationId: string,
+    public reason: "timeout" | "lease_lost",
+    hint = "",
+  ) {
+    super(
+      (reason === "timeout"
+        ? `The agent turn for conversation "${conversationId}" ran past timeoutMs and was stopped`
+        : `The agent turn for conversation "${conversationId}" lost its lease and was stopped: another turn may have started`) + hint,
+    );
+  }
+}
+
+/**
  * Persistence for sessions and events. The in-memory default loses everything on restart;
  * use `sqliteStore()` from @ui-calling/sqlite, or implement this for your database.
  */

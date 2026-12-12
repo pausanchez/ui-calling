@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { isSniffable, sniffType } from "./sniff";
 import { acceptsType, isZodObject, liveInput, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
-import { MemoryStore, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type EventKeyClaim, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
+import { MemoryStore, TurnAbortedError, TurnBusyError, addWithin, matchesCount, mergeLive, type CountQuery, type EventKeyClaim, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import {
   LIFECYCLE_EVENTS,
   SurfaceError,
@@ -377,10 +377,31 @@ export type UiCallingOptions = {
 };
 
 export type TurnOptions = {
-  /** How long the lease lasts if this process dies mid-turn; it's renewed while the turn runs. Default 60 s. */
+  /**
+   * How long the lease lasts if this process dies mid-turn; it's renewed while the turn runs. A turn that can't
+   * renew it for this long is stopped with `TurnAbortedError` (`lease_lost`). Default 60 s.
+   */
   ttlMs?: number;
-  /** How long to wait for another instance's turn before throwing `TurnBusyError`. Default 5 min. */
+  /**
+   * How long to wait for another instance's turn before throwing `TurnBusyError`. Default 5 min. Turns on this
+   * instance wait for each other without a limit: `timeoutMs` bounds each one.
+   */
   waitMs?: number;
+  /**
+   * The longest a turn may run. Past it the turn's `signal` aborts, `ui.turn()` rejects with `TurnAbortedError`
+   * (`timeout`), and the next turn starts even if `fn` ignores the signal. Default 3 min; 0 or `Infinity` for no limit.
+   */
+  timeoutMs?: number;
+};
+
+/** What `ui.turn()` passes to the turn. */
+export type TurnContext = {
+  conversationId: string;
+  /**
+   * Aborts when the turn must stop: it ran past `timeoutMs`, or lost its lease. Pass it to the model call, and to
+   * any other slow call, so a stopped turn doesn't go on to reply. `signal.reason` is the `TurnAbortedError`.
+   */
+  signal: AbortSignal;
 };
 
 const LIFECYCLE_TEXT: Record<LifecycleEvent, string> = {
@@ -1338,34 +1359,99 @@ export function createUiCalling(opts: UiCallingOptions) {
   // ui.turn: one queue per conversation in this process, and the store's lease across processes.
   const localTurns = new Map<string, Promise<unknown>>();
   let warnedNoLease = false;
-  async function leased<T>(conversationId: string, fn: () => T | Promise<T>, o: TurnOptions): Promise<T> {
-    if (!store.acquireTurn || !store.releaseTurn) {
-      if (!warnedNoLease) {
-        warnedNoLease = true;
-        console.warn("[ui-calling] The store has no acquireTurn/releaseTurn, so ui.turn() serializes turns only within this process");
-      }
-      return fn();
+  // Which turns the running code is inside, to say so when a turn stopped while a ui.turn started inside it waited
+  // for it. Where the platform has no AsyncLocalStorage, the error just doesn't say it.
+  const scopes = turnScopes();
+  async function leased<T>(conversationId: string, fn: (turn: TurnContext) => T | Promise<T>, o: TurnOptions): Promise<T> {
+    const lease = store.acquireTurn && store.releaseTurn ? { acquire: store.acquireTurn.bind(store), release: store.releaseTurn.bind(store) } : undefined;
+    if (!lease && !warnedNoLease) {
+      warnedNoLease = true;
+      console.warn("[ui-calling] The store has no acquireTurn/releaseTurn, so ui.turn() serializes turns only within this process");
     }
     const ttlMs = o.ttlMs ?? 60_000;
+    if (!(ttlMs > 0)) throw new RangeError(`ui.turn: ttlMs must be above 0, got ${ttlMs}`);
+    const timeoutMs = o.timeoutMs ?? 3 * 60_000;
     const holder = randomId(12);
     const giveUp = Date.now() + (o.waitMs ?? 5 * 60_000);
-    for (let delay = 50; !(await store.acquireTurn(conversationId, holder, ttlMs)); delay = Math.min(delay * 2, 1000)) {
-      if (Date.now() >= giveUp) throw new TurnBusyError(conversationId);
-      await new Promise((r) => setTimeout(r, delay));
+    let renewedAt = Date.now();
+    if (lease) {
+      for (let delay = 50; ; delay = Math.min(delay * 2, 1000)) {
+        const sent = Date.now();
+        if (await lease.acquire(conversationId, holder, ttlMs)) {
+          renewedAt = sent; // the store's lease started no earlier than this
+          break;
+        }
+        if (Date.now() >= giveUp) throw new TurnBusyError(conversationId);
+        await new Promise((r) => setTimeout(r, delay));
+      }
     }
-    // A slow model keeps the lease while it works; a process that dies loses it after ttlMs.
-    const renew = setInterval(() => {
-      store.acquireTurn!(conversationId, holder, ttlMs).then(
-        (ok) => ok || console.warn(`[ui-calling] Lost the turn lease for ${conversationId}: the turn ran past ttlMs without renewing`),
-        (err) => console.error("[ui-calling] couldn't renew the turn lease", err),
-      );
-    }, ttlMs / 3);
-    (renew as { unref?: () => void }).unref?.();
+    // Only the turns still running: a chain of turns each started inside the last mustn't keep every one alive.
+    let parent = scopes?.getStore();
+    while (parent && !parent.active) parent = parent.parent;
+    const scope: TurnScope = { conversationId, active: true, ...(parent && { parent }) };
+    const control = new AbortController();
+    let stop!: (reason: TurnAbortedError["reason"]) => void;
+    const stopped = new Promise<never>((_, reject) => {
+      stop = (reason) => {
+        if (control.signal.aborted || !scope.active) return;
+        const hint = reason === "timeout" && scope.nested
+          ? `. A ui.turn() for the same conversation was started inside it: if the turn awaited it, it waited for itself. Run that code directly, it's already in the turn.`
+          : "";
+        const err = new TurnAbortedError(conversationId, reason, hint);
+        control.abort(err);
+        reject(err);
+      };
+    });
+    // Past setTimeout's limit (about 24 days) a delay fires at once: treat it as no limit.
+    const timer = timeoutMs > 0 && timeoutMs <= MAX_TIMER_MS ? setTimeout(() => stop("timeout"), timeoutMs) : undefined;
+    // A slow model keeps the lease while it works; a process that dies loses it after ttlMs. Once it may be lost,
+    // another instance may start a turn, so this one stops: two turns must never write to one conversation at once.
+    // Renewed every ttlMs/3. One renewal that fails or is slow is forgiven; with none landing for 5/6 of ttlMs, counted
+    // from when the last one that did was sent, the turn stops before the store's lease runs out. A refused renewal
+    // stops it at once.
+    let released = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const expireAt = () => {
+      clearTimeout(deadline);
+      const wait = renewedAt + (ttlMs * 5) / 6 - Date.now();
+      // Past setTimeout's limit a delay fires at once: a lease that long can't run out during the turn.
+      if (wait <= MAX_TIMER_MS) deadline = setTimeout(() => stop("lease_lost"), Math.max(0, wait));
+    };
+    if (lease) expireAt();
+    const renew = lease
+      ? setInterval(() => {
+          const sent = Date.now();
+          lease.acquire(conversationId, holder, ttlMs).then(
+            (ok) => {
+              // It landed after the turn let go: it took the lease again for nobody. Give it back.
+              if (released) {
+                if (ok) void lease.release(conversationId, holder).catch(() => {});
+                return;
+              }
+              if (!ok) return stop("lease_lost");
+              if (sent > renewedAt) {
+                renewedAt = sent;
+                expireAt();
+              }
+            },
+            (err) => console.error("[ui-calling] couldn't renew the turn lease", err),
+          );
+        }, Math.min(ttlMs / 3, MAX_TIMER_MS))
+      : undefined;
+    // The renewals don't keep the process alive; the timeout and the lease's deadline do, while the turn runs.
+    (renew as { unref?: () => void } | undefined)?.unref?.();
+    const turn: TurnContext = { conversationId, signal: control.signal };
+    const run = Promise.resolve().then(() => (scopes ? scopes.run(scope, () => fn(turn)) : fn(turn)));
     try {
-      return await fn();
+      // A turn that ignores its signal can't hold the conversation: the next one starts while it winds down.
+      return await Promise.race([run, stopped]);
     } finally {
+      scope.active = false;
+      clearTimeout(timer);
       clearInterval(renew);
-      await store.releaseTurn(conversationId, holder).catch((err) => console.error("[ui-calling] couldn't release the turn lease", err));
+      clearTimeout(deadline);
+      released = true;
+      if (lease) await lease.release(conversationId, holder).catch((err) => console.error("[ui-calling] couldn't release the turn lease", err));
     }
   }
 
@@ -1668,8 +1754,15 @@ export function createUiCalling(opts: UiCallingOptions) {
     /**
      * Run `fn` as the conversation's only agent turn: a user message and a screen's wake event never run the agent
      * at once, on this instance or another one sharing the store. Turns wait their turn; returns what `fn` returns.
+     * `fn` gets the turn's `signal`: pass it to the model call. A turn that runs past `timeoutMs` or loses its lease
+     * rejects with `TurnAbortedError`. Don't await a `ui.turn` for the same conversation inside a turn: it waits for it.
      */
-    turn<T>(conversationId: string, fn: () => T | Promise<T>, options: TurnOptions = {}): Promise<T> {
+    turn<T>(conversationId: string, fn: (turn: TurnContext) => T | Promise<T>, options: TurnOptions = {}): Promise<T> {
+      // Inside a turn of the same conversation it queues like any other: started from a timer or `onEvent`, it runs
+      // after this one. Awaited, it would wait for itself until `timeoutMs`, whose error then says why.
+      for (let s = scopes?.getStore(); s; s = s.parent) if (s.active && s.conversationId === conversationId) s.nested = true;
+      // Each turn ahead on this instance ends within its timeoutMs, so this waits for them without a limit: a user's
+      // message queued behind a few slow turns is answered, not dropped.
       const next = (localTurns.get(conversationId) ?? Promise.resolve()).then(() => leased(conversationId, fn, options));
       const tail = next.catch(() => {});
       localTurns.set(conversationId, tail);
@@ -2193,6 +2286,20 @@ export type UiCallingInternal = {
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;
+
+type TurnScope = { conversationId: string; active: boolean; nested?: boolean; parent?: TurnScope };
+type Scopes = { getStore(): TurnScope | undefined; run<R>(scope: TurnScope, fn: () => R): R };
+
+/** AsyncLocalStorage without importing node:async_hooks, which would break bundles for the browser or the edge. */
+function turnScopes(): Scopes | undefined {
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const hooks = proc?.getBuiltinModule?.("node:async_hooks") as { AsyncLocalStorage?: new () => Scopes } | undefined;
+  return hooks?.AsyncLocalStorage ? new hooks.AsyncLocalStorage() : undefined;
+}
+
+/** setTimeout fires at once past this delay (2^31 - 1 ms, about 24.8 days). */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 
 /** What `ui.update` takes for a surface whose contract has no `live` fields: nothing fits. */
 type NotLive = { "This surface isn't live: list the fields the agent may set in its contract's `live`": never };
