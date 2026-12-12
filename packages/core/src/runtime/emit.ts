@@ -8,7 +8,7 @@ import type { createEvents } from "./events";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
-import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, sha256 } from "./util";
+import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, sha256, withoutNonce } from "./util";
 import type { createVerify } from "./verify";
 
 type Events = ReturnType<typeof createEvents>;
@@ -60,7 +60,8 @@ export function createEmit(
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
     const ctx: SurfaceContext = {
       ...(eventKey ? { eventKey } : {}),
-      session,
+      // Not the device nonce: handlers log and pass on what they're given.
+      session: withoutNonce(session),
       input: session.input as SurfaceInput<AnySurface>,
       subject: session.subject,
       conversationId: session.conversationId,

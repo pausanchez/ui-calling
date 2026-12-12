@@ -1999,6 +1999,50 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** A link bound to the device that opened it, served by two instances that share the store. */
+async function deviceScenarios(name: string, fresh: Fresh) {
+  await check(`${name}: a bound link's first loads on two instances at once hand out one device secret, not two`, async () => {
+    const bound = defineSurface({ ...caseFile, name: "bound", bindToDevice: true });
+    const boot = (store: UiStore) => {
+      const ui = createUiCalling({
+        baseUrl: "https://ui.example.com",
+        store,
+        deviceClaimGraceMs: 100, // the double load's grace, short: what's checked is the browser coming back after it
+        surfaces: [
+          implement(bound, {
+            resolve: async ({ caseId }) => ({ caseId, invoice: null, amount: null, request: null, priority: "normal", confirmed: false }),
+            summarize: () => "A case.",
+          }),
+        ],
+      });
+      const handler = uiCallingHandler(ui);
+      const get = async (t: string, cookie?: string) => {
+        const res = await handler(new Request(`https://ui.example.com/api/ui/sessions/${t}`, { headers: cookie ? { cookie } : {} }));
+        await res.body?.cancel();
+        return { status: res.status, cookie: res.headers.get("set-cookie")?.split(";")[0] };
+      };
+      return { ui, get };
+    };
+    const { store, another } = await fresh();
+    for (let i = 0; i < 10; i++) {
+      const [a, b] = [boot(store), boot(another())];
+      const run = await a.ui.runTool("show_bound", { caseId: `K-${i}`, locale: "en" }, who);
+      assert.ok(run.ok && !run.silent);
+      const t = run.link.url.split("/s/")[1]!;
+      // The page loads twice at once (a quick reload, React's dev mode), and the load balancer sends each load to
+      // another instance. The browser keeps whichever cookie it got last.
+      const loads = await Promise.all([a.get(t), b.get(t)]);
+      const cookies = [...new Set(loads.map((l) => l.cookie).filter((c): c is string => Boolean(c)))];
+      assert.ok(cookies.length >= 1, `link ${i}: one of the loads binds the link`);
+      assert.ok(cookies.length <= 1, `link ${i}: both loads that got a cookie got the same one`);
+      await sleep(150);
+      for (const cookie of cookies) {
+        assert.equal((await a.get(t, cookie)).status, 200, `link ${i}: a cookie the server handed out lets that browser back in`);
+      }
+    }
+  });
+}
+
 /** One rule for abandon, whichever path finds it: a timer, a restart or `ui.sweep()`, link expired or not (UIC-107). */
 async function abandonScenarios(name: string, fresh: Fresh) {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -3049,6 +3093,7 @@ try {
     await limitsWhenUneven(name, fresh);
     await turnScenarios(name, fresh);
     await abandonScenarios(name, fresh);
+    await deviceScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());

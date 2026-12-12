@@ -16,6 +16,11 @@ export type UiSession = {
   openedAt?: string;
   /** For `bindToDevice` surfaces: the hash of the secret the first browser to open the link got as a cookie. */
   deviceHash?: string;
+  /**
+   * For `bindToDevice` surfaces: a random value drawn with the link. The device secret is derived from it and the
+   * link's token, so every instance hands out the same one. Links created before it existed don't have it.
+   */
+  deviceNonce?: string;
   /** For `verify` surfaces: when the user proved who they are on this link. */
   verifiedAt?: string;
   /** For `verify` surfaces: wrong PINs or codes typed on this link. */

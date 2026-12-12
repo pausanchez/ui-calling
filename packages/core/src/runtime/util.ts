@@ -22,6 +22,24 @@ export async function sha256(s: string) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * A `bindToDevice` link's device secret: HMAC-SHA256 of the session's `deviceNonce` keyed by the link's token, cut to
+ * 24 bytes so the cookie looks as before. Every instance computes the same one, so first loads on two of them agree;
+ * the store has the nonce but not the token, and a forwarded link has the token but not the nonce.
+ */
+export async function deviceSecret(token: string, nonce: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(nonce))).slice(0, 24);
+  return btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** A session to hand to the developer's code (handlers, the verifier): without the device nonce, which with the link makes the cookie. */
+export function withoutNonce<T extends { deviceNonce?: string }>(session: T): Omit<T, "deviceNonce"> {
+  const { deviceNonce: _, ...rest } = session;
+  return rest;
+}
+
 /** What marks `ctx.unchanged()`'s answer. */
 export const UNCHANGED = Symbol("ui-calling.unchanged");
 /** Whether a handler returned `ctx.unchanged()`. */
