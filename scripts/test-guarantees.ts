@@ -453,14 +453,15 @@ async function liveScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: a screen the agent keeps changing isn't abandoned while it does`, async () => {
-    const s = bootLive((await fresh()).store, { abandonAfterMs: 200 });
+    // Wide margins: a slow CI runner stalls for 100 ms or more (UIC-141). Opened at 0, changed at 600 ms, quiet since.
+    const s = bootLive((await fresh()).store, { abandonAfterMs: 1000 });
     const { token, sessionId } = await s.link();
     await s.call("POST", `${token}/events`, { type: "opened" });
-    await sleep(150);
+    await sleep(600);
     await s.ui.update(caseFile, sessionId, { request: "refund" });
-    await sleep(150);
+    await sleep(600);
     assert.equal((await s.ui.sweep()).abandoned, 0, "the user is watching the case take shape");
-    await sleep(100);
+    await sleep(500);
     assert.equal((await s.ui.sweep()).abandoned, 1);
   });
 }
