@@ -613,7 +613,7 @@ function init() {
   // Flags become string literals in ui.ts: escape them, so a quote can't break the file.
   const literal = (v) => JSON.stringify(String(v)).slice(1, -1);
   if (!["button", "message", "sms"].includes(deliver)) {
-    console.error(`--deliver is "button", "message" or "sms", not "${deliver}".`);
+    console.error(`--deliver is "button", "message" or "sms", not "${deliver}"${flag("--deliver") ? "" : ` (deliverLinks in ${runtime})`}.`);
     process.exit(1);
   }
   // Your dev address: --base-url, else the port in your dev script, else the framework's default.
@@ -621,6 +621,14 @@ function init() {
   const devUrl = flag("--base-url", raw?.devUrl ?? `http://localhost:${guessedPort}`);
   // The zone times are written in for the agent: --time-zone, else this machine's (usually the business's).
   const timeZone = flag("--time-zone", chosen("--time-zone") ?? raw?.timeZone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+  try {
+    // A typo (Europe/Madird) would only fail when the agent reads a time; a quote would break ui.ts.
+    if (/["'`\\]/.test(timeZone)) throw new Error();
+    new Intl.DateTimeFormat("en", { timeZone });
+  } catch {
+    console.error(`--time-zone is an IANA time zone like Europe/Madrid, not "${timeZone}"${flag("--time-zone") ? "" : ` (from ${runtime})`}.`);
+    process.exit(1);
+  }
   // Every flag is checked before anything is written. Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
   // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
   const storeFlag = flag("--store", raw?.store ?? (deps["@ui-calling/postgres"] && !deps["@ui-calling/sqlite"] ? "postgres" : "sqlite"));

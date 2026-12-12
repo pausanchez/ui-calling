@@ -238,6 +238,9 @@ try {
   edit("ui-calling/ui.ts", "abandonAfterMs: 10 * 60_000,", "abandonAfterMs: 5 * 60_000, // mine before a typo");
   assert.match(fails(kept, "init", "--force", "--store", "mysql"), /--store/);
   assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine before a typo/);
+  // So is a time zone that isn't one (a typo, or a quote that would break ui.ts).
+  assert.match(fails(kept, "init", "--time-zone", "Europe/Madird"), /--time-zone/);
+  assert.match(fails(kept, "init", "--time-zone", 'Europe/X"y'), /--time-zone/);
   // A port no address can have is refused too.
   assert.match(fails(kept, "init", "--base-url", "http://localhost:99999"), /--base-url/);
   // ui.ts is what runs: a time zone you set there by hand survives --force, though ui-calling.json says another.
