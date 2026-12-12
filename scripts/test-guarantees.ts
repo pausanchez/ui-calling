@@ -1134,6 +1134,74 @@ async function sqliteAcrossProcesses(path: string) {
 }
 
 async function scenarios(name: string, fresh: () => Promise<UiStore>) {
+  await check(`${name}: a key reused for another action is refused with key_reused: the new one isn't lost behind a false success`, async () => {
+    const s = boot(await fresh());
+    const t = await s.open();
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-reused-01" })).status, 200);
+    const other = await s.post(t, { type: "booked", payload: { seats: 3 }, key: "tap-reused-01" });
+    assert.equal(other.status, 422);
+    assert.equal(other.json.error, "key_reused");
+    assert.notEqual(other.json.repeat, true, "not answered as if it had worked");
+    assert.equal(s.runs.length, 1, "nothing ran");
+    assert.equal((await s.domain()).length, 1, "nothing recorded");
+    // The first action's own retry still gets its result.
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-reused-01" })).json.repeat, true);
+  });
+
+  await check(`${name}: a retry of the same action is a repeat, even if the contract adds a timestamp or the handler changes its payload`, async () => {
+    const sorter = defineSurface({
+      name: "sorter",
+      description: "Sorts a list.",
+      input: z.object({}),
+      data: z.object({ sorted: z.array(z.string()) }),
+      events: {
+        // A default that differs on every try, and a redacted field: neither tells a retry from another action.
+        sorted: event(z.object({ items: z.array(z.string()), meta: z.any(), at: z.string().default(() => `${Date.now()}-${Math.random()}`), pin: z.string().optional() }), {
+          describe: () => "Sorted the list",
+          redact: ["pin"],
+        }),
+      },
+    });
+    let runs = 0;
+    const ui = createUiCalling({
+      baseUrl: "https://ui.example.com",
+      store: await fresh(),
+      surfaces: [
+        implement(sorter, {
+          resolve: async () => ({ sorted: [] }),
+          summarize: (d) => `Sorted: ${d.sorted.join(", ")}.`,
+          on: {
+            sorted: async (p) => {
+              runs++;
+              // In place: what gets recorded is no longer what the screen sent. zod copies arrays, but z.any() hands
+              // the handler the request's own object.
+              p.items.sort();
+              p.meta?.list?.sort();
+              return { sorted: p.items };
+            },
+          },
+        }),
+      ],
+    });
+    const handler = uiCallingHandler(ui);
+    const post = async (t: string, body: unknown) => {
+      const res = await handler(new Request(`https://ui.example.com/api/ui/sessions/${t}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+      return { status: res.status, json: (await res.json()) as any };
+    };
+    const run = await ui.runTool("show_sorter", { locale: "en" }, who);
+    assert.ok(run.ok && !run.silent);
+    const t = run.link.url.split("/s/")[1];
+    const body = { type: "sorted", payload: { pin: "1234", items: ["b", "a"], meta: { list: ["y", "x"] } }, key: "tap-sorted-01" };
+    assert.equal((await post(t, body)).status, 200);
+    await sleep(5);
+    const again = await post(t, { ...body, payload: { meta: { list: ["y", "x"] }, items: ["b", "a"], pin: "1234" } }); // its keys in another order
+    assert.equal(again.status, 200);
+    assert.equal(again.json.repeat, true);
+    assert.equal(runs, 1);
+    assert.equal((await post(t, { ...body, payload: { items: ["c"], meta: { list: ["y", "x"] }, pin: "1234" } })).json.error, "key_reused");
+    assert.equal(runs, 1);
+  });
+
   await check(`${name}: a repeated event (same key) runs its handler once and is recorded once`, async () => {
     const s = boot(await fresh());
     const t = await s.open();

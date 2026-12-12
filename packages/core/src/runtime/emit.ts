@@ -8,7 +8,7 @@ import type { createEvents } from "./events";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
-import { EVENT_KEY, UNCHANGED, isUnchanged } from "./util";
+import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, sha256 } from "./util";
 import type { createVerify } from "./verify";
 
 type Events = ReturnType<typeof createEvents>;
@@ -220,6 +220,17 @@ export function createEmit(
     const visible = def.redact?.length
       ? { ...(payload as object), ...Object.fromEntries(def.redact.map((k: string) => [k, "[redacted]"])) }
       : payload;
+    // What a retry with this key must send again: the request as the screen sent it, before the contract fills in
+    // defaults (a timestamp differs on every try) or transforms it. Taken now, before the handler: zod hands it some
+    // of the body's own objects (`z.any()`, loose objects), which it may change. Redacted fields (a PIN) are left out:
+    // a short one could be guessed from its hash.
+    let requestHash: string | undefined;
+    if (key !== undefined) {
+      const sent = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload) && def.redact?.length
+        ? Object.fromEntries(Object.entries(rawPayload).filter(([k]) => !def.redact!.includes(k)))
+        : rawPayload;
+      requestHash = await sha256(`${type}\n${canonicalJson(sent) ?? ""}`);
+    }
     // Claim the key before running anything: a retry that arrives while the first try is still running, or after
     // it finished, must not run the handler again.
     let own: OwnClaim | undefined;
@@ -228,6 +239,12 @@ export function createEmit(
       if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
       if (claim.status === "done") {
         const event = claim.eventId ? await eventFinder(store, session.id)({ id: claim.eventId }) : undefined;
+        // The same key for another action: answering with the first one's result would tell the screen the new one
+        // worked. An action whose handler said nothing changed, whose event is gone, or that an older version
+        // recorded left no hash to compare: its repeat is taken on trust.
+        if (event && (event.type !== type || (event.requestHash !== undefined && event.requestHash !== requestHash))) {
+          throw atSession(new UiCallingError("key_reused", "This action's key was already used for a different action: send it with a new key"), session);
+        }
         trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
         const data = await ctxOf(session).resolve().catch(() => undefined);
         const live = await freshLive(session);
@@ -301,6 +318,7 @@ export function createEmit(
       wake: def.wake ?? false,
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
+      ...(requestHash ? { requestHash } : {}),
     }, held);
     recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.

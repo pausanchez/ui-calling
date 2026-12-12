@@ -37,3 +37,10 @@ export function pickLocalized<T>(map: Record<string, T> | undefined, locale: str
     (map.en !== undefined ? "en" : Object.keys(map)[0]);
   return key === undefined ? undefined : map[key];
 }
+
+/** A value written as JSON with its keys in order: the same value gives the same text, whatever order it came in. */
+export function canonicalJson(value: unknown) {
+  return JSON.stringify(value, (_, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))) : v,
+  );
+}
