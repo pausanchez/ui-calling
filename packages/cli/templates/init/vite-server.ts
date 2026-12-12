@@ -8,7 +8,8 @@ import { ui } from "__UI_IMPORT__";
  * your Vite address. Add your agent's routes (chat, webhook) next to ui-calling's.
  * Run it with `npm run dev:api` next to `npm run dev`.
  */
-const app = new Hono();
+// strict: false: a proxy or host that adds a trailing slash still reaches the routes.
+const app = new Hono({ strict: false });
 
 // The screens' API. In development also the routes `npx ui-calling link` and `events` use (they need this machine's dev key).
 app.route("/api/ui", uiCallingRoutes(ui, { dev: process.env.NODE_ENV !== "production" }));
