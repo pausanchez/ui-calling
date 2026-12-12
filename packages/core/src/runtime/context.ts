@@ -1,6 +1,6 @@
 import { findEventIn, type EventKeyClaim, type EventMatch, type UiStore } from "../store";
 import type { LifecycleEvent, SessionStatus, UiEvent, UiSession } from "../types";
-import type { SurfaceImpl, UiCallingOptions } from "../runtime";
+import type { SurfaceImpl, TraceStep, UiCallingOptions } from "../runtime";
 
 /**
  * What the runtime's modules share: the options and store, and the few steps every part goes through
@@ -14,6 +14,8 @@ export type RuntimeContext = {
   time: (date: Date | string | number) => string;
   /** Apply `patch` only if the session is still `from`, so two requests or instances can't both make the move. */
   moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>): Promise<boolean>;
+  /** One step of an interaction, to `onTrace`. Never throws. */
+  trace(session: UiSession, step: Omit<TraceStep, "at" | "sessionId" | "conversationId" | "surface">, at?: Date): void;
   record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent): Promise<UiEvent>;
 };
 
