@@ -439,6 +439,10 @@ export function createUiCalling(opts: UiCallingOptions) {
     if (Date.parse(session.expiresAt) < Date.now()) throw atSession(new UiCallingError("expired", "This link has expired"), session);
     // Once the user finishes, the link stops working: a tab left open, or a forwarded link, can't act again.
     if (session.status === "completed") throw atSession(new UiCallingError("completed", "This screen is already done"), session);
+    // A deploy removed or renamed its surface while the link still worked: to the screen, as good as expired.
+    if (!impls.has(session.surface)) {
+      throw atSession(new UiCallingError("expired", "This screen no longer exists", 410, false, "surface_removed"), session);
+    }
     return session;
   }
 
