@@ -39,6 +39,7 @@ if (process.argv[2] === "--lock-holder") {
   const [, , , path, ms] = process.argv;
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(path!);
+  db.exec("PRAGMA busy_timeout = 10000");
   db.exec("BEGIN IMMEDIATE");
   process.send!("locked");
   await new Promise((r) => setTimeout(r, Number(ms)));
@@ -1129,7 +1130,8 @@ async function sqliteAcrossProcesses(path: string) {
     const s = bootLive(store);
     const { sessionId } = await s.link();
     const holder = fork(fileURLToPath(import.meta.url), ["--lock-holder", path, "6000"], { execArgv: process.execArgv });
-    await new Promise((r) => holder.once("message", r));
+    const gone = new Promise<number | null>((r) => holder.once("exit", r));
+    await Promise.race([new Promise((r) => holder.once("message", r)), gone.then((code) => assert.fail(`the holder ended with ${code}`))]);
     let ticks = 0;
     const clock = setInterval(() => ticks++, 100);
     const started = Date.now();
@@ -1138,7 +1140,7 @@ async function sqliteAcrossProcesses(path: string) {
     assert.ok(Date.now() - started >= 5500, "it waited for the other process");
     assert.equal((await store.getSession(sessionId))?.verifyFailures, 7);
     assert.ok(ticks >= 20, `this process kept serving meanwhile (${ticks} ticks of 100 ms)`);
-    await new Promise((r) => holder.once("exit", r));
+    assert.equal(await gone, 0);
   });
 
   await check("sqlite: two processes guessing one PIN share the customer's attempts", async () => {
