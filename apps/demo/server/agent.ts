@@ -480,6 +480,16 @@ function pushUser(c: Conversation, blocks: UserBlock[]) {
 
 // ---------------------------------------------------------------- Claude agent
 
+/** A reply that ends the turn: what stays in the history, and the text the user gets. */
+export function endOfTurn(content: Anthropic.Beta.BetaContentBlock[]): { keep?: Anthropic.Beta.BetaContentBlock[]; text: string } {
+  const text = content
+    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+    .map((b) => b.text)
+    .join("\n");
+  // Links go out as buttons, so a URL or a drawn button in the text is the model's invention.
+  return { keep: content, text: cleanReply(text) };
+}
+
 const client = MODE === "claude" ? new Anthropic() : null;
 
 /**
@@ -554,14 +564,9 @@ async function runClaude(c: Conversation, woken: boolean, signal: AbortSignal) {
 
     const toolUses = res.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
     if (res.stop_reason !== "tool_use" || toolUses.length === 0) {
-      const text = res.content
-        .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
-        .map((b) => b.text)
-        .join("\n");
-      // Links go out as buttons, so a URL or a drawn button in the text is the model's invention.
-      const clean = cleanReply(text);
-      c.messages.push(assistant);
-      if (clean) post(c, clean, cta);
+      const end = endOfTurn(res.content);
+      if (end.keep) c.messages.push({ role: "assistant", content: end.keep });
+      if (end.text) post(c, end.text, cta);
       return;
     }
 

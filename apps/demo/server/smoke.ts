@@ -17,7 +17,7 @@ globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
   return Response.json(next.body, { status: next.status });
 }) as typeof fetch;
 const { app, CONVERSATION } = await import("./app");
-const { settled, handleUiEvent, getConversation, userContent } = await import("./agent");
+const { settled, handleUiEvent, getConversation, userContent, endOfTurn } = await import("./agent");
 const { ui } = await import("./ui");
 const { DEMO_CODE, DEMO_PIN } = await import("./identity");
 const { createHmac } = await import("node:crypto");
@@ -60,6 +60,19 @@ async function check(name: string, fn: () => Promise<void>) {
   passed++;
   console.log(`ok  ${name}`);
 }
+
+await check("agent: a reply max_tokens cut short leaves no tool call without its result in the history (UIC-112)", async () => {
+  // The API refuses every later request while a tool_use in the history has no tool_result after it.
+  const cut = endOfTurn([
+    { type: "text", text: "Let me check your order…", citations: null },
+    { type: "tool_use", id: "tu_1", name: "show_order_status", input: {} },
+  ] as Parameters<typeof endOfTurn>[0]);
+  assert.ok(!cut.keep?.some((b) => b.type === "tool_use"), "no orphan tool_use");
+  assert.notEqual(cut.text, "Let me check your order…", "a promise it can't keep isn't the answer");
+  const whole = endOfTurn([{ type: "text", text: "Your order arrives today.", citations: null }] as Parameters<typeof endOfTurn>[0]);
+  assert.equal(whole.text, "Your order arrives today.");
+  assert.equal(whole.keep?.length, 1);
+});
 
 await check("order: agent sends a link, the screen opens in the chat's language", async () => {
   await call("POST", "/api/chat/reset");
