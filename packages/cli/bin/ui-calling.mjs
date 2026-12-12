@@ -62,23 +62,45 @@ function refuseWorkspaceRoot(what) {
 }
 const names = rest.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.includes(rest[i - 1]));
 
-function write(target, content) {
-  if (existsSync(target) && !force && !replace) {
-    console.log(`  skip   ${relative(process.cwd(), target)} (exists, use --force to overwrite)`);
-    return false;
-  }
+/**
+ * Before --force or --replace writes over a file, what was there is copied to .ui-calling/backup/<time>/, with .bak
+ * added so no typechecker, bundler or route picks it up. Only when it differs from what's written: a file nobody
+ * changed isn't worth keeping. The list is printed at the end, so neither a developer nor an agent misses it.
+ */
+const backedUp = [];
+const backupDir = join(root, ".ui-calling", "backup", new Date().toISOString().replace(/[:.]/g, "-"));
+function backUp(target, before) {
+  // Outside the package (--dir ../shared): `..` becomes `_`, so the copy stays inside the backup folder.
+  const copyTo = join(backupDir, ...relative(root, target).split(sep).map((s) => (s === ".." ? "_" : s))) + ".bak";
+  mkdirSync(dirname(copyTo), { recursive: true });
+  writeFileSync(copyTo, before);
+  backedUp.push([target, copyTo]);
+  return copyTo;
+}
+process.on("exit", () => {
+  if (!backedUp.length) return;
+  const n = backedUp.length === 1 ? "1 file you had changed" : `${backedUp.length} files you had changed`;
+  console.log(`\nRewrote ${n}. Your versions are in ${shown(backupDir)}: compare and bring back what you need.`);
+  for (const [target, copyTo] of backedUp) console.log(`  ${shown(target)}  →  ${shown(copyTo)}`);
+});
+
+/** Write a file over what's there, saving a copy first if it differs (`backup: false`: the caller does that). */
+function writeOver(target, content, { backup = true } = {}) {
+  const after = String(withImportExtensions(target, content));
+  const before = existsSync(target) ? readFileSync(target, "utf8") : undefined;
+  const saved = backup && before !== undefined && before !== after ? ` (yours saved as ${shown(backUp(target, before))})` : "";
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, withImportExtensions(target, content));
-  console.log(`  write  ${relative(process.cwd(), target)}`);
+  writeFileSync(target, after);
+  console.log(`  write  ${shown(target)}${saved}`);
   return true;
 }
 
-/** Write a file even if it exists (for --replace). */
-function writeOver(target, content) {
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, withImportExtensions(target, content));
-  console.log(`  write  ${relative(process.cwd(), target)}`);
-  return true;
+function write(target, content, options) {
+  if (existsSync(target) && !force && !replace) {
+    console.log(`  skip   ${shown(target)} (exists; --force replaces it, keeping a copy of yours)`);
+    return false;
+  }
+  return writeOver(target, content, options);
 }
 
 function copy(rel) {
@@ -329,7 +351,10 @@ function newSurface(name) {
       content = content.replaceAll(`"../../registry/parts/${part}"`, `"./parts/${part}"`);
     }
     for (const [key, value] of Object.entries(vars)) content = content.replaceAll(key, value);
-    write(join(isServer ? serverDir : outDir, file.replace("__name__", name)), content);
+    const target = join(isServer ? serverDir : outDir, file.replace("__name__", name));
+    // The server file is where your data comes from: like `add`, --force leaves it (--replace rewrites it).
+    if (isServer && existsSync(target) && force && !replace) console.log(`  keep   ${shown(target)} (your data code; --replace writes the template again)`);
+    else write(target, content);
   }
 
   // With a ui-calling.json from `init`, wire it up too.
@@ -489,6 +514,24 @@ function honoFix(version) {
   return minor > minMinor || (minor === minMinor && patch >= minPatch) ? null : `hono@^${major}.${minMinor}`;
 }
 
+/**
+ * `init --base-url` on a project already set up: the generated `baseUrl: process.env.PUBLIC_URL ?? "<old>"` gets the
+ * new address in place, so nothing else in ui.ts changes. If that line isn't there any more, it's yours to edit.
+ */
+function moveBaseUrl(runtime, oldUrl, newLiteral, todo) {
+  if (!existsSync(runtime)) return;
+  const s = readFileSync(runtime, "utf8");
+  const line = /(baseUrl:\s*process\.env\.PUBLIC_URL\s*\?\?\s*)"([^"\n]*)"/;
+  const found = s.match(line);
+  if (found?.[2] === newLiteral) return;
+  if (!found || found[2] !== JSON.stringify(String(oldUrl)).slice(1, -1)) {
+    todo.push(`Set baseUrl in ${runtime} to "${newLiteral}" (or PUBLIC_URL): it doesn't have the line init wrote, so it was left as it is.`);
+    return;
+  }
+  writeFileSync(runtime, s.replace(line, (_, lead) => `${lead}"${newLiteral}"`));
+  console.log(`  update ${shown(runtime)} (baseUrl)`);
+}
+
 /** The port in the dev script (`--port 5320`, `-p 3001`), if it names one. */
 function devScriptPort(pkg) {
   return pkg.scripts?.dev?.match(/(?:--port|-p)[ =](\d{2,5})\b/)?.[1];
@@ -516,7 +559,7 @@ function init() {
   const lib = flag("--dir", raw?.surfacesDir ?? (framework === "react-router" ? "app/ui-calling" : src ? "src/ui-calling" : "ui-calling"));
   if (raw && relative(raw.surfacesDir, lib) !== "" && !force) {
     // `new` registers in the files the config points at: two setups would leave one of them unused.
-    console.error(`Already set up in ${raw.surfacesDir} (see ${CONFIG_FILE}). To move it, move those files and edit ${CONFIG_FILE}, or pass --force to set up again in ${lib}.`);
+    console.error(`Already set up in ${raw.surfacesDir} (see ${CONFIG_FILE}). To move it, move those files and edit ${CONFIG_FILE}, or pass --force to set up again in ${lib} (files you changed are saved in .ui-calling/backup/ first).`);
     process.exit(1);
   }
   const deliver = flag("--deliver", "button");
@@ -543,12 +586,26 @@ function init() {
   const devUrl = flag("--base-url", raw?.devUrl ?? `http://localhost:${guessedPort}`);
   // The zone times are written in for the agent: --time-zone, else this machine's (usually the business's).
   const timeZone = flag("--time-zone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const todo = [];
   // --force rewrites ui.ts and surface-screen.tsx: keep the surfaces `new` and `add` registered there.
-  const registered = [runtime, screen].map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : ""]);
-  write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone) }));
+  const registered = [runtime, screen].map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : undefined]);
+  // Saved after the registrations are back, so a file you never edited isn't counted as changed.
+  write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone) }), { backup: false });
   // "use client" is a Next.js directive: elsewhere it only reads as if this were Next-only.
-  write(screen, framework === "next" ? fill("surface-screen.tsx", {}) : fill("surface-screen.tsx", {}).replace(/^"use client";\n/, ""));
-  if (force) for (const [file, before] of registered) keepRegistrations(file, before);
+  write(screen, framework === "next" ? fill("surface-screen.tsx", {}) : fill("surface-screen.tsx", {}).replace(/^"use client";\n/, ""), { backup: false });
+  if (force) {
+    for (const [file, before] of registered) {
+      if (before === undefined) continue;
+      keepRegistrations(file, before);
+      if (readFileSync(file, "utf8") !== before) console.log(`  saved  ${shown(file)} as ${shown(backUp(file, before))}`);
+    }
+  } else if (raw?.devUrl && devUrl !== raw.devUrl) {
+    // A new address (--base-url) changes ui.ts's baseUrl and ui-calling.json's devUrl, and nothing else of yours.
+    moveBaseUrl(runtime, raw.devUrl, literal(devUrl), todo);
+    // Vite's port was written into vite.config at the first init; a later one leaves your vite.config alone.
+    const port = new URL(devUrl).port;
+    if (framework === "vite" && port !== new URL(raw.devUrl).port) todo.push(`Make Vite listen on ${devUrl}: server.port in vite.config (and strictPort: true).`);
+  }
   // Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
   // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
   const storeFlag = flag("--store", raw?.store ?? (deps["@ui-calling/postgres"] && !deps["@ui-calling/sqlite"] ? "postgres" : "sqlite"));
@@ -570,7 +627,7 @@ function init() {
           .replace("or node_modules/.cache/ui-calling/ in development, where the\n * dev server doesn't watch it.", "or .ui-calling/dev.db in development.")
           .replace("sqliteStore();", `sqliteStore(process.env.UI_CALLING_DB ?? (process.env.NODE_ENV === "production" ? undefined : ".ui-calling/dev.db"));`),
   );
-  write(join(lib, "tokens.css"), readFileSync(join(registryDir, registry.tokens)));
+  write(join(lib, "tokens.css"), readFileSync(join(registryDir, registry.tokens), "utf8"));
 
   const done = [];
   if (framework === "next") {
@@ -582,7 +639,6 @@ function init() {
     done.push(`API routes at /api/ui (${route})`, `surface page at /s/[token] (${page})`);
     allowTunnelInNextDev(done);
   }
-  const todo = [];
   if (framework === "vite") setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl });
   if (framework === "react-router") setUpReactRouter({ runtime, screen, done, todo });
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
@@ -604,7 +660,7 @@ function init() {
     todo.push(`tsconfig.json sets "types": [${types}] without "node": add "node" to it, or the server code's process.env won't typecheck.`);
   }
   if (framework === "other" && !flag("--base-url") && !raw?.devUrl) {
-    todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> --force, or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
+    todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> (it changes only that address), or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
 
   writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, store: storeFlag }, null, 2) + "\n");
@@ -1099,12 +1155,18 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     --framework next|vite|react-router|other, --base-url (your dev address, e.g.
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)
+                    Again later: --base-url changes only that address (ui.ts, ui-calling.json); existing
+                    files are skipped. --force writes them again: files you changed are copied to
+                    .ui-calling/backup/ first, and listed
   new <name>        scaffold a surface (contract, screen, server) and register it
                     --template steps: a screen with several steps, a saved draft and Back
-                    --dir, --server-dir (default: from ui-calling.json)
+                    --dir, --server-dir (default: from ui-calling.json); --force rewrites the
+                    contract and screen, never the .server.ts (--replace does); changed files are
+                    copied to .ui-calling/backup/ first
   add <block...>    copy ready-made blocks and register them; their .server.ts is written once,
                     never overwritten (--dir, --server-dir, --force; --replace rewrites everything,
-                    server file included, to swap your own screen for the block).
+                    server file included, to swap your own screen for the block; changed files are
+                    copied to .ui-calling/backup/ first).
                     link-account: --identifier email|tel|text, what users type to be found
   list              show available blocks and parts
   tokens            copy the design tokens only

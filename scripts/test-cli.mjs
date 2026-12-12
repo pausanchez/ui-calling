@@ -176,6 +176,54 @@ try {
   assert.match(read("init-next-app", "ui-calling/ui.ts"), /linkAccountImpl,/);
   console.log("generated  init-next-app (+1 surface, +1 block)");
 
+  // Your edits survive running the CLI again (UIC-116). A new address needs no --force: only baseUrl and devUrl change.
+  const kept = project("force-keeps-changes", { dependencies: { next: "15" } }, ["app"]);
+  run(kept, "init");
+  run(kept, "new", "shift-picker");
+  const edit = (file, from, to) => {
+    const s = readFileSync(join(kept, file), "utf8");
+    assert.ok(s.includes(from), `${file} has "${from}"`);
+    writeFileSync(join(kept, file), s.replace(from, to));
+  };
+  edit("ui-calling/ui.ts", "abandonAfterMs: 10 * 60_000,", "abandonAfterMs: 5 * 60_000, // mine");
+  edit("ui-calling/tokens.css", ":root {", ":root {\n  /* brand */");
+  edit("ui-calling/shift-picker.server.ts", "export const", "// my data\nexport const");
+  edit("ui-calling/shift-picker.tsx", "export function", "// my screen\nexport function");
+  const moved = run(kept, "init", "--base-url", "http://localhost:3100");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine/, "a new address keeps your edits");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /baseUrl: process\.env\.PUBLIC_URL \?\? "http:\/\/localhost:3100"/);
+  assert.equal(JSON.parse(read("force-keeps-changes", "ui-calling.json")).devUrl, "http://localhost:3100");
+  assert.match(moved, /update ui-calling\/ui\.ts/);
+  assert.doesNotMatch(moved, /use --force|--base-url[^\n]*--force/, "nothing sends you to --force for a new address");
+  assert.match(read("force-keeps-changes", "ui-calling/tokens.css"), /\/\* brand \*\//);
+  // --force still rewrites, but what you changed is saved first, and the output names it.
+  const backups = () => {
+    const dir = join(kept, ".ui-calling/backup");
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]));
+    return existsSync(dir) ? walk(dir).map((f) => [f.slice(dir.length + 1).split(/[\\/]/).slice(1).join("/"), readFileSync(f, "utf8")]) : [];
+  };
+  const forced = run(kept, "init", "--force");
+  assert.doesNotMatch(read("force-keeps-changes", "ui-calling/ui.ts"), /\/\/ mine/);
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /shiftPickerImpl,/, "registrations come back");
+  assert.match(read("force-keeps-changes", "ui-calling/ui.ts"), /"http:\/\/localhost:3100"/, "the saved address stays");
+  const saved = new Map(backups());
+  assert.match(saved.get("ui-calling/ui.ts.bak") ?? "", /\/\/ mine/, "ui.ts saved before --force rewrote it");
+  assert.match(saved.get("ui-calling/tokens.css.bak") ?? "", /\/\* brand \*\//);
+  // Files you didn't change (registrations aside) aren't saved: the list is only what you'd lose.
+  assert.deepEqual([...saved.keys()].sort(), ["ui-calling/tokens.css.bak", "ui-calling/ui.ts.bak"]);
+  assert.match(forced, /ui-calling\/ui\.ts[^\n]*\.ui-calling\/backup\/[^\n]*ui\.ts\.bak/, "says where your version went");
+  assert.match(forced, /2 files you had changed/);
+  // `new --force` updates the screen and keeps your data code, like `add --force`; --replace rewrites it, saved first.
+  const renewed = run(kept, "new", "shift-picker", "--force");
+  assert.match(renewed, /keep .*shift-picker\.server\.ts/);
+  assert.match(read("force-keeps-changes", "ui-calling/shift-picker.server.ts"), /\/\/ my data/);
+  assert.doesNotMatch(read("force-keeps-changes", "ui-calling/shift-picker.tsx"), /\/\/ my screen/);
+  assert.ok(backups().some(([f, s]) => f === "ui-calling/shift-picker.tsx.bak" && s.includes("// my screen")));
+  run(kept, "new", "shift-picker", "--replace");
+  assert.doesNotMatch(read("force-keeps-changes", "ui-calling/shift-picker.server.ts"), /\/\/ my data/);
+  assert.ok(backups().some(([f, s]) => f === "ui-calling/shift-picker.server.ts.bak" && s.includes("// my data")));
+  console.log("ok         init/new --force save what you changed; a new --base-url keeps your edits");
+
   // Vite: server code goes in server/ (src/ is bundled for the browser), with a Hono entry, the /api proxy and
   // the /s/:token route wired into create-vite's files.
   const vite = project("init-vite", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
