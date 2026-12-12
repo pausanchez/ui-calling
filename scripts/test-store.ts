@@ -697,6 +697,79 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
     }
   });
 
+  await check("postgres server: an event whose commit lands after a later one's is still read by a reader past that later one", async () => {
+    const s = session("s-order");
+    await a.createSession(s, "h-order");
+    await a.appendEvent(ev("o1", s, "first"));
+    // Instance A appends with the store's own SQL, but its commit is slow (a busy connection, a pause): the insert
+    // runs inside a transaction this test ends later. Instance B appends right after it.
+    const slow = await lock.connect();
+    let held = true;
+    const pool = db.pool();
+    const slowA = postgresStore({
+      query: async (text, params) => {
+        if (held && text.includes("INSERT INTO ui_events")) {
+          held = false;
+          await slow.query("BEGIN");
+        } else return pool.query(text, params);
+        return slow.query(text, params);
+      },
+    });
+    const seen: string[] = [];
+    try {
+      await slowA.appendEvent(ev("o2", s, "second"));
+      let landed = false;
+      const third = b.appendEvent(ev("o3", s, "third")).then(() => void (landed = true));
+      // B's insert either committed already or waits for A's: give it the time to do either.
+      for (let waited = 0; !landed; waited += 10) {
+        const { rows } = await lock.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
+        if (rows[0].n > 0 || waited > 1000) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      // A reader catches up now, while the second isn't committed...
+      seen.push(...(await a.listEvents({ sessionId: s.id, after: "o1" })).map((e) => e.id));
+      await slow.query("COMMIT");
+      await third;
+    } finally {
+      await slow.query("ROLLBACK").catch(() => {}); // a failure above mustn't hand the pool a client holding c1's lock
+      slow.release();
+    }
+    // ...then goes on from the last one it saw: between the two reads it gets both, each once.
+    seen.push(...(await a.listEvents({ sessionId: s.id, after: seen.at(-1) ?? "o1" })).map((e) => e.id));
+    assert.deepEqual([...seen].sort(), ["o2", "o3"], `read ${JSON.stringify(seen)}: none skipped, none twice`);
+  });
+
+  await check("postgres server: an event whose commit is slow holds back only its own conversation's", async () => {
+    const [x, y] = [session("s-wait-x"), session("s-wait-y", "c-other")];
+    await a.createSession(x, "h-wait-x");
+    await a.createSession(y, "h-wait-y");
+    const slow = await lock.connect();
+    let held = true;
+    const pool = db.pool();
+    const slowA = postgresStore({
+      query: async (text, params) => {
+        if (held && text.includes("INSERT INTO ui_events")) {
+          held = false;
+          await slow.query("BEGIN");
+          return slow.query(text, params);
+        }
+        return pool.query(text, params);
+      },
+    });
+    try {
+      await slowA.appendEvent(ev("w1", x, "slow"));
+      // If the lock ever held every conversation, this append would wait for the commit below forever: race it.
+      const other = b.appendEvent(ev("w2", y, "other conversation")).then(() => "appended" as const);
+      other.catch(() => {}); // a late failure after losing the race isn't an unhandled rejection
+      const late = new Promise<"held back">((r) => setTimeout(() => r("held back"), 1000).unref());
+      assert.equal(await Promise.race([other, late]), "appended", "another conversation's event isn't held back");
+      assert.deepEqual((await a.listEvents({ sessionId: y.id })).map((e) => e.id), ["w2"]);
+    } finally {
+      await slow.query("COMMIT").catch(() => {});
+      slow.release();
+    }
+  });
+
   await check("postgres server: a turn asked for by two instances at once is held by one", async () => {
     for (let i = 0; i < 25; i++) {
       const got = await raced(lock, "INSERT INTO ui_turns (conversation_id, holder, expires_at) VALUES ($1, 'lock', now())", [`c-race-${i}`], 2, () => [

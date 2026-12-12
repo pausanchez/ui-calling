@@ -123,8 +123,15 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     },
 
     // Events keep their JSON as written (json, not jsonb), so the payload's key order reaches the agent unchanged.
+    // `seq` is taken at insert, but commits may land in another order: one numbered 10 that commits after 11 would
+    // be skipped by a reader that caught up in between. So a conversation's inserts take turns, each holding its
+    // conversation's lock until it commits, and take their number only once they hold it: within a conversation,
+    // `seq` order is commit order. Other conversations don't wait.
     async appendEvent(event: UiEvent) {
-      await q("INSERT INTO ui_events (id, session_id, conversation_id, kind, wake, at, data) VALUES ($1, $2, $3, $4, $5, $6, $7)", [
+      await q(
+        `INSERT INTO ui_events (id, session_id, conversation_id, kind, wake, at, data)
+         SELECT $1, $2, $3, $4, $5, $6, $7 FROM (SELECT pg_advisory_xact_lock(${EVENT_ORDER_LOCK}, hashtext($3))) AS turn`,
+        [
         event.id,
         event.sessionId,
         event.conversationId,
@@ -132,7 +139,8 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
         event.wake,
         event.at,
         JSON.stringify(event),
-      ]);
+        ],
+      );
     },
     async listEvents({ conversationId, sessionId, after, limit }: EventQuery) {
       let from = 0;
@@ -318,6 +326,9 @@ function parseJson<T>(value: unknown): T {
 
 // Any fixed number: instances creating the tables take this lock, so they do it one after another.
 const SCHEMA_LOCK = 7_301_966_412;
+// Another fixed number, the first half of a two-number lock whose second half is the conversation's hash: a
+// conversation's event inserts take it one after another (two-number locks never meet one-number ones).
+const EVENT_ORDER_LOCK = 730_196_641;
 
 /** The tables `postgresStore` uses, for your migrations when you pass `{ createTables: false }`. Safe to run twice. */
 export const POSTGRES_SCHEMA = `
