@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // Exercises every SDK adapter against a tiny surface, in-process: no model, no network.
 // Run: npx tsx scripts/test-adapters.ts
 import assert from "node:assert/strict";
@@ -258,6 +259,9 @@ await check("mcp: a client lists the surfaces and calls one through the protocol
   await server.connect(serverTransport);
   const client = new Client({ name: "test", version: "0.0.1" });
   await client.connect(clientTransport);
+  // Without `version`, the server says the package's own, not one a release forgot to bump.
+  const { version } = JSON.parse(readFileSync(new URL("../packages/mcp/package.json", import.meta.url), "utf8")) as { version: string };
+  assert.equal(client.getServerVersion()?.version, version);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((t) => t.name), ["show_ticket"]);
   const res = await client.callTool({ name: "show_ticket", arguments: input });

@@ -1,6 +1,8 @@
 import { Server } from "@modelcontextprotocol/sdk/server";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { SurfaceLink, UiCalling, Who } from "@ui-calling/core";
+// Bundled at build time: the server announces the version that is installed, never one a release forgot to bump.
+import { version as packageVersion } from "../package.json";
 
 type CallExtra = Parameters<Parameters<Server["setRequestHandler"]>[1]>[1];
 
@@ -40,7 +42,7 @@ export type McpAdapterOptions = {
  * to have the model include the URL in its reply.
  */
 export function createUiCallingMcpServer(ui: UiCalling, opts: McpAdapterOptions) {
-  const server = new Server({ name: opts.name ?? "ui-calling", version: opts.version ?? "0.1.0-preview.1" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: opts.name ?? "ui-calling", version: opts.version ?? packageVersion }, { capabilities: { tools: {} } });
   // MCP has no notion of whose turn it is: stay_silent is listed or not for the server's whole life.
   const visible = () => ui.tools({ woken: opts.staySilent ? true : undefined, filter: opts.filter });
 
