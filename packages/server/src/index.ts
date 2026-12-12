@@ -8,6 +8,9 @@ import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
  * Routes the screen talks to (session, events, and files for surfaces that declare them). Mount them under any prefix:
  *   app.route("/api/ui", uiCallingRoutes(ui))
  *
+ * Mounted this way, your app's router matches the paths: if something in front adds a trailing slash, create it
+ * with `new Hono({ strict: false })`. `uiCallingHandler` (Next.js, React Router, Node) accepts one already.
+ *
  * Link previews: WhatsApp and other crawlers fetch the page HTML but don't run
  * its JavaScript, so they never hit these routes. That keeps previews from
  * leaking data or counting as "opened".
@@ -19,7 +22,8 @@ const DEV_KEY_HELP =
   "The dev routes answer only to this machine's key. Use a current CLI (npx ui-calling@latest link ...), which sends it. If the server runs in a container or as another user, set the same UI_CALLING_DEV_KEY (16 characters or more) for the server and the command.";
 
 export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
-  const app = new Hono();
+  // strict: false: a trailing slash (Next.js's trailingSlash adds one) reaches the same route.
+  const app = new Hono({ strict: false });
 
   app.use("*", async (c, next) => {
     await next();
@@ -220,7 +224,7 @@ export type RouteOptions = {
  *   export { handler as GET, handler as POST, handler as DELETE }; // DELETE: removing an uploaded file
  */
 export function uiCallingHandler(ui: UiCalling, opts: RouteOptions & { basePath?: string } = {}) {
-  const app = new Hono().basePath(opts.basePath ?? "/api/ui");
+  const app = new Hono({ strict: false }).basePath(opts.basePath ?? "/api/ui");
   app.route("/", uiCallingRoutes(ui, opts));
   return (request: Request) => app.fetch(request);
 }
