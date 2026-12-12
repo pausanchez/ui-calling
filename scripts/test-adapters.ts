@@ -1071,8 +1071,10 @@ await check("server: uiCallingNodeHandler answers the next request on a connecti
   const exchange = (bytes: Buffer, ms: number) =>
     new Promise<{ text: string; closed: boolean }>((ok) => {
       let text = "";
-      const socket = connect(port, "127.0.0.1", () => socket.end(bytes));
+      // Written, not ended: a proxy keeps its side open for the answers.
+      const socket = connect(port, "127.0.0.1", () => socket.write(bytes));
       socket.on("data", (d) => (text += d.toString("latin1")));
+      socket.on("error", () => {}); // EPIPE: the server closed while the rest of a huge body was still going out
       const timer = setTimeout(() => (socket.destroy(), ok({ text, closed: false })), ms);
       socket.on("close", () => (clearTimeout(timer), ok({ text, closed: true })));
     });
@@ -1089,18 +1091,27 @@ await check("server: uiCallingNodeHandler answers the next request on a connecti
       ]),
       3000,
     );
-    assert.deepEqual(statuses(sent.text), [413, 404], "both requests are answered");
-    // A body too big to be worth reading: the connection is closed after the answer, never left hanging.
+    assert.deepEqual(statuses(sent.text), [404, 404], "both requests are answered");
+    // A 3 MB upload too: read and dropped, so the next request still gets its answer.
     const huge = Buffer.alloc(3 * 1024 * 1024, "a");
+    const after = await exchange(
+      Buffer.concat([
+        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/files/photos HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: ${huge.length}\r\n\r\n`),
+        huge,
+        Buffer.from("GET /api/ui/sessions/nope-token-0000000000000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+      ]),
+      5000,
+    );
+    assert.deepEqual(statuses(after.text), [404, 404]);
+    // Past 8 MB it isn't worth reading: the connection is cut, never left hanging.
+    const endless = Buffer.alloc(9 * 1024 * 1024, "a");
     const cut = await exchange(
       Buffer.concat([
-        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${huge.length}\r\n\r\n`),
-        huge,
+        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${endless.length}\r\n\r\n`),
+        endless,
       ]),
-      3000,
+      5000,
     );
-    assert.deepEqual(statuses(cut.text), [413]);
-    assert.match(cut.text, /^connection: close/im);
     assert.ok(cut.closed, "the server closes it");
   } finally {
     server.closeAllConnections();
