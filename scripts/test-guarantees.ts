@@ -509,11 +509,24 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     });
     return { ui, handler: uiCallingHandler(ui) };
   });
+  // One browser, with the cookies it's given for each link (they're scoped to the link): a link verified in it stays
+  // verified for it (UIC-103).
+  const jars = new Map<string, Map<string, string>>();
   /** A screen's request to instance `i` (they take turns): its outcome, `ok` or the error's reason or code. */
   const post = async (i: number, t: string, path: string, body?: unknown) => {
+    const jar = jars.get(t) ?? jars.set(t, new Map()).get(t)!;
+    const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
     const res = await instances[i % instances.length]!.handler(
-      new Request(`https://ui.example.com/api/ui/sessions/${t}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }),
+      new Request(`https://ui.example.com/api/ui/sessions/${t}/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(cookie ? { cookie } : {}) },
+        body: JSON.stringify(body ?? {}),
+      }),
     );
+    for (const c of res.headers.getSetCookie()) {
+      const [k, v] = c.split(";")[0]!.split("=");
+      jar.set(k!, v!);
+    }
     const json = (await res.json()) as { error?: string; reason?: string };
     return res.ok ? "ok" : (json.reason ?? json.error ?? String(res.status));
   };
@@ -537,6 +550,20 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
       for (const until = Date.now() + 10_000; seen.checks < n; await sleep(1)) assert.ok(Date.now() < until, `${seen.checks} checks reached the verifier, not ${n}`);
     },
     left: async (t: string) => (await ui.open(t)).verify?.attemptsLeft,
+    handler: (i: number) => instances[i % instances.length]!.handler,
+    /** A browser's request to instance `i`, with its cookies: the status, the JSON and the cookies it was given. */
+    browser: async (i: number, t: string, path: string, opts: { body?: unknown; cookie?: string } = {}) => {
+      const res = await instances[i % instances.length]!.handler(
+        new Request(`https://ui.example.com/api/ui/sessions/${t}${path}`, {
+          method: opts.body === undefined ? "GET" : "POST",
+          headers: { "Content-Type": "application/json", ...(opts.cookie ? { cookie: opts.cookie } : {}) },
+          ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
+        }),
+      );
+      const json = (await res.json()) as any;
+      const cookies = res.headers.getSetCookie().map((c) => c.split(";")[0]!);
+      return { status: res.status, json, cookie: cookies.join("; ") || undefined };
+    },
   };
 }
 /** Wait for something another request does, instead of guessing how long it takes. */
@@ -547,6 +574,82 @@ async function until(done: () => boolean | Promise<boolean>) {
 function gate() {
   let open!: () => void;
   return { opened: new Promise<void>((r) => (open = r)), open: () => open() };
+}
+
+/** A link verified with a PIN is verified for that browser, not for whoever the link reaches next (UIC-103). */
+async function verifyPerBrowser(name: string, fresh: Fresh) {
+  await check(`${name}: a verified link forwarded to another browser asks for the PIN again; the browser that typed it doesn't`, async () => {
+    const { store, another } = await fresh();
+    const s = bootVerify([store, another()]);
+    const t = await s.link();
+    const typed = await s.browser(0, t, "/verify", { body: { code: RIGHT } });
+    assert.equal(typed.status, 200);
+    assert.equal(typed.json.data?.net, 1820, "the right PIN shows the screen");
+    assert.ok(typed.cookie, "and leaves this browser a cookie");
+    // The same browser reloads, on either instance: no PIN, the data.
+    for (const i of [0, 1]) {
+      const again = await s.browser(i, t, "", { cookie: typed.cookie });
+      assert.equal(again.json.data?.net, 1820, `reload on instance ${i}`);
+      assert.equal(again.json.verify, undefined);
+    }
+    // The link reaches another phone: the PIN step, no data, and its requests are refused.
+    const elsewhere = await s.browser(1, t, "");
+    assert.equal(elsewhere.status, 200);
+    assert.equal(elsewhere.json.data, undefined, "another browser gets no data");
+    assert.equal(elsewhere.json.verify?.kind, "code");
+    const tapped = await s.browser(0, t, "/events", { body: { type: "opened" } });
+    assert.equal(tapped.status, 403);
+    assert.equal(tapped.json.error, "verification_required");
+    const polled = await s.browser(1, t, "/live?after=0");
+    assert.equal(polled.status, 403, "nor does it read the screen's updates");
+    // A wrong PIN there counts against the link's attempts, shared with the first browser's.
+    const wrong = await s.browser(1, t, "/verify", { body: { code: "000000" } });
+    assert.equal(wrong.json.reason, "wrong_code");
+    assert.equal((await s.browser(0, t, "")).json.verify?.attemptsLeft, 4);
+    // The right one lets that browser in too.
+    const right = await s.browser(1, t, "/verify", { body: { code: RIGHT } });
+    assert.equal(right.json.data?.net, 1820);
+    assert.equal((await s.browser(0, t, "", { cookie: right.cookie })).json.data?.net, 1820);
+  });
+
+  await check(`${name}: a request from a browser without the cookie, still arriving when the user types the right PIN, is refused`, async () => {
+    const { store, another } = await fresh();
+    const s = bootVerify([store, another()]);
+    const t = await s.link();
+    // Whoever got the link first starts an action and sends its body slowly; the user verifies meanwhile.
+    const body = gate();
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(c) {
+        c.enqueue(enc.encode('{"type":"opened"'));
+        await body.opened;
+        c.enqueue(enc.encode("}"));
+        c.close();
+      },
+    });
+    const slow = s.handler(1)(
+      new Request(`https://ui.example.com/api/ui/sessions/${t}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: stream, duplex: "half" } as RequestInit),
+    );
+    await sleep(20);
+    assert.equal((await s.browser(0, t, "/verify", { body: { code: RIGHT } })).status, 200);
+    body.open();
+    const res = await slow;
+    assert.equal(res.status, 403, "the user's PIN doesn't let in a browser without its cookie");
+    // And a wrong PIN from that browser, typed as the user verifies, is checked: never the data.
+    const wrong = await s.browser(1, t, "/verify", { body: { code: "000000" } });
+    assert.equal(wrong.json.data, undefined);
+    assert.equal(wrong.json.reason, "wrong_code");
+  });
+
+  await check(`${name}: a browser that verifies again and again doesn't use up the link's attempts`, async () => {
+    const { store } = await fresh();
+    const s = bootVerify([store], { maxVerifyAttempts: 3 });
+    const t = await s.link();
+    for (let i = 0; i < 6; i++) {
+      const r = await s.browser(0, t, "/verify", { body: { code: RIGHT } });
+      assert.equal(r.json.data?.net, 1820, `verification ${i + 1}: only wrong PINs count`);
+    }
+  });
 }
 
 /** Whoever holds a link can send requests at once: the limits on guesses and on codes hold anyway (UIC-95). */
@@ -973,7 +1076,7 @@ async function verifyOddities() {
     assert.deepEqual(s.seen.wakes, ["verification_locked"]);
   });
 
-  await check("verify: a try that finds none free because the right one just got in opens the screen too", async () => {
+  await check("verify: a try that finds none free because the right one just got in waits, then opens with the cookie the right one left", async () => {
     const answered = gate();
     let fifth: Promise<string> | undefined;
     const inner = new MemoryStore();
@@ -992,8 +1095,11 @@ async function verifyOddities() {
     const right = s.type(t, RIGHT);
     await s.checking(5);
     fifth = right;
-    assert.equal(await s.type(t, RIGHT), "ok");
+    // Sent before the right one's answer brought this browser its cookie: it's not let in on someone else's PIN
+    // (UIC-103), so it's told to try again, as the screen does.
+    assert.equal(await s.type(t, RIGHT), "in_progress");
     assert.equal(await right, "ok");
+    assert.equal(await s.type(t, RIGHT), "ok", "the retry carries the cookie");
     assert.equal(s.seen.checks, 5);
   });
 
@@ -3089,6 +3195,7 @@ try {
     await uploadScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
+    await verifyPerBrowser(name, fresh);
     await limitScenarios(name, fresh);
     await limitsWhenUneven(name, fresh);
     await turnScenarios(name, fresh);
