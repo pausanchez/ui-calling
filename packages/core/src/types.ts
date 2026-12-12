@@ -28,6 +28,11 @@ export type UiSession = {
   verifySends?: number;
   /** Events this link recorded or is recording, out of `maxEventsPerSession`. */
   eventsTaken?: number;
+  /**
+   * When an abandon check found this link finished (a waking event) after it expired: nothing can change on it any more,
+   * so `ui.sweep()` and a restart skip it instead of reading its events on every run. Its status stays `opened`.
+   */
+  abandonSettledAt?: string;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;
   /**

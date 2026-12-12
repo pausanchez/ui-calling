@@ -70,7 +70,7 @@ Create the template in WhatsApp Manager first (category *utility*, a URL button 
 
 - **One nudge, not a reminder series.** `abandoned` fires once per link. If you want more, schedule them yourself and respect the user's silence.
 - **`wake: true` only on the real finish.** A wake event in the middle of a flow (say, on step 1) counts as finishing, and no `abandoned` will ever come.
-- **Timers live in the process.** They're re-armed after a restart, but on serverless nothing runs between requests. There, set `abandonTimers: false` and call `ui.sweep()` from a cron every minute or so; it's safe on several instances at once.
+- **Timers live in the process.** They're re-armed after a restart, but on serverless nothing runs between requests. There, set `abandonTimers: false` and call `ui.sweep()` from a cron every minute or so; it's safe on several instances at once. A slower cron still records every abandon, expired links included, but one found more than `abandonWakeWithinMs` (24 h) late doesn't wake the agent (`payload.late`).
 - **The link stays valid** until it expires, so "the link still works" is true. Check `ttlSeconds` before promising it. A template follow-up a day later sends a fresh link instead.
 
 ## In the ui-calling repo
@@ -81,4 +81,4 @@ Not in the package: these are files in the ui-calling repo, for reading. The lin
 - Follow-ups: `scriptedFollowUp` in [`agent.ts`](../../../apps/demo/server/agent.ts); a woken turn with nothing to add ends in `staySilent`, and `runClaude(c, true)` offers Claude `stay_silent`
 - After 24 hours: `outsideWindow` and `TEMPLATES` in [`agent.ts`](../../../apps/demo/server/agent.ts); try it with the console's "24-hour window closed" switch and a job application (`job_application`)
 - Proof of a silent wake: "a wake with nothing new to say ends in stay_silent" in [`smoke.ts`](../../../apps/demo/server/smoke.ts); of the template after 24 hours: "a stalled application gets a nudge naming the step" in the same file
-- Proof: the abandon checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts) (untouched screen, a failed action, stopping partway, still moving)
+- Proof: the abandon checks in [`test-runtime.ts`](../../../scripts/test-runtime.ts) (untouched screen, a failed action, stopping partway, still moving), and `abandonScenarios` in [`test-guarantees.ts`](../../../scripts/test-guarantees.ts) (timer, restart and sweep agree on expired links; a late one is quiet)

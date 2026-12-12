@@ -1860,6 +1860,136 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** One rule for abandon, whichever path finds it: a timer, a restart or `ui.sweep()`, link expired or not (UIC-107). */
+async function abandonScenarios(name: string, fresh: Fresh) {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // The link lives 300 ms, so sweep() and the restart run on an expired one: a daily cron always would.
+  const options = (more: Partial<UiCallingOptions> = {}): Partial<UiCallingOptions> => ({ abandonAfterMs: 50, ttlSeconds: 0.3, ...more });
+  /** Until `ok`, for at most 3 s: a fresh connection pool can be slow on CI. */
+  const until = async <T>(read: () => Promise<T>, ok: (v: T) => boolean) => {
+    let v = await read();
+    for (const end = Date.now() + 3000; !ok(v) && Date.now() < end; v = await read()) await wait(20);
+    return v;
+  };
+  const abandonedOf = async (ui: ReturnType<typeof bootLive>["ui"], conversationId: string) =>
+    (await ui.events(conversationId)).filter((e) => e.type === "abandoned").map((e) => ({ wake: e.wake, late: (e.payload as { late?: boolean }).late === true }));
+
+  await check(`${name}: an abandon is recorded and wakes the agent the same way from a timer and from sweep(), even after the link expired`, async () => {
+    // One after the other: on PGlite, fresh() empties the one database.
+    const timer = bootLive((await fresh()).store, options({ abandonTimers: true }));
+    const { token: t1 } = await timer.link("abandon-timer");
+    await timer.ui.emit(t1, "opened");
+    await wait(450);
+    const byTimer = await until(() => abandonedOf(timer.ui, "abandon-timer"), (a) => a.length > 0);
+    const swept = bootLive((await fresh()).store, options());
+    const { token: t2 } = await swept.link("abandon-sweep");
+    await swept.ui.emit(t2, "opened");
+    await wait(450);
+    assert.equal((await swept.ui.sweep()).abandoned, 1, "sweep() finds the expired screen");
+    assert.deepEqual(await abandonedOf(swept.ui, "abandon-sweep"), [{ wake: true, late: false }]);
+    assert.deepEqual(byTimer, await abandonedOf(swept.ui, "abandon-sweep"), "both paths agree");
+    assert.equal((await swept.ui.sweep()).abandoned, 0, "once");
+  });
+
+  await check(`${name}: a screen left open before a restart is abandoned after it, even if its link expired meanwhile`, async () => {
+    const { store, another } = await fresh();
+    const before = bootLive(store, options());
+    const { token } = await before.link("abandon-restart");
+    await before.ui.emit(token, "opened");
+    await wait(450); // the process was down: the link expired and the abandon time passed
+    const after = bootLive(another(), options({ abandonTimers: true }));
+    await after.ui.ready;
+    assert.deepEqual(await until(() => abandonedOf(after.ui, "abandon-restart"), (a) => a.length > 0), [{ wake: true, late: false }]);
+  });
+
+  await check(`${name}: after a restart, screens already past their abandon time are checked one at a time, not all at once`, async () => {
+    const { store, another } = await fresh();
+    const before = bootLive(store, options());
+    for (let i = 0; i < 8; i++) await before.ui.emit((await before.link(`backlog-${i}`)).token, "opened");
+    await wait(450);
+    let running = 0;
+    let most = 0;
+    const counted = new Proxy(slow(another(), 10), {
+      get: (t, p) => {
+        const v = Reflect.get(t, p, t);
+        if (p !== "listEvents" || typeof v !== "function") return typeof v === "function" ? v.bind(t) : v;
+        return async (...args: unknown[]) => {
+          most = Math.max(most, ++running);
+          try {
+            return await v.apply(t, args);
+          } finally {
+            running--;
+          }
+        };
+      },
+    }) as UiStore;
+    const after = bootLive(counted, options({ abandonTimers: true }));
+    await after.ui.ready;
+    // Polled through listSessions: listEvents is what's being counted.
+    const gone = await until(async () => (await counted.listSessions!({ status: "abandoned" })).length, (n) => n === 8);
+    assert.equal(gone, 8, "all eight are abandoned");
+    assert.equal(most, 1, "the store isn't hit by every check at once");
+  });
+
+  await check(`${name}: an expired link the user finished is read once by sweep(), not on every run`, async () => {
+    let reads = 0;
+    const counted = new Proxy((await fresh()).store, {
+      get: (t, p) => {
+        const v = Reflect.get(t, p, t);
+        if (typeof v !== "function") return v;
+        return p === "listEvents" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
+      },
+    }) as UiStore;
+    const s = bootLive(counted, options());
+    for (let i = 0; i < 3; i++) {
+      const { token } = await s.link(`done-${i}`);
+      await s.ui.emit(token, "opened");
+      await s.ui.emit(token, "confirmed", {}); // finished, never completed: it stays `opened`
+    }
+    await wait(450);
+    assert.equal((await s.ui.sweep()).abandoned, 0);
+    reads = 0;
+    assert.equal((await s.ui.sweep()).abandoned, 0);
+    assert.equal(reads, 0, "nothing can change on an expired link: settled after the first look");
+  });
+
+  await check(`${name}: a screen whose surface a later deploy removed is never judged abandoned: its contract is unknown`, async () => {
+    const { store, another } = await fresh();
+    const before = bootLive(store, options());
+    const { token } = await before.link("removed-surface");
+    await before.ui.emit(token, "opened");
+    await before.ui.emit(token, "confirmed", {}); // finished, never completed
+    await wait(450);
+    // Another surface keeps abandon on, so the restart path runs too.
+    const note = defineSurface({ name: "note", description: "A note", input: z.object({}), data: z.object({}), events: {} });
+    const after = createUiCalling({ baseUrl: "https://ui.example.com", store: another(), abandonAfterMs: 50, surfaces: [implement(note, { resolve: async () => ({}), summarize: () => "A note." })] });
+    await after.ready;
+    await wait(100);
+    assert.equal((await after.sweep()).abandoned, 0);
+    assert.deepEqual((await after.events("removed-surface")).filter((e) => e.type === "abandoned"), []);
+  });
+
+  await check(`${name}: an abandon found long after it happened is recorded quietly, so a first sweep doesn't wake every old conversation`, async () => {
+    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100 }));
+    const woke: string[] = [];
+    s.ui.onEvent((e) => void (e.wake && woke.push(e.type)));
+    for (const c of ["old-1", "old-2"]) await s.ui.emit((await s.link(c)).token, "opened");
+    await wait(300); // idle 50 ms after opening, so it was abandoned 250 ms ago: past the 100 ms window
+    assert.equal((await s.ui.sweep()).abandoned, 2);
+    assert.deepEqual(await abandonedOf(s.ui, "old-1"), [{ wake: false, late: true }], "the agent reads it on its next turn");
+    assert.deepEqual(woke, []);
+    const quiet = (await s.ui.events("old-1")).find((e) => e.type === "abandoned")!;
+    assert.match(quiet.description, /recorded late/);
+    // Read on a later woken turn, beside a new screen they just opened: that stale screen isn't a reason to write.
+    const { token } = await s.link("old-1");
+    const opened = await s.ui.emit(token, "opened");
+    const batch = formatEventsForAgent([quiet, opened.event!], { woken: true });
+    assert.doesNotMatch(batch, /reply to them this turn/);
+    assert.match(batch, /just opened/);
+    assert.throws(() => bootLive(new MemoryStore(), { abandonWakeWithinMs: 0 }), RangeError);
+  });
+}
+
 /** ui.turn: one agent turn per conversation, and a turn that hangs, nests or loses its lease never blocks it (UIC-99). */
 async function turnScenarios(name: string, fresh: Fresh) {
   const boot = (store: UiStore) => createUiCalling({ baseUrl: "https://ui.example.com", store, surfaces: [] });
@@ -2753,6 +2883,7 @@ try {
     await limitScenarios(name, fresh);
     await limitsWhenUneven(name, fresh);
     await turnScenarios(name, fresh);
+    await abandonScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());
