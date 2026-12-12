@@ -35,6 +35,11 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
       // The browser left meanwhile, as it does when a tab with a live screen closes.
       if (gone.signal.aborted) return void (await response.body?.cancel());
       res.statusCode = response.status;
+      // Answered before the body was read (a 404, a 413): HTTP/1.1 reads the next request on this connection only
+      // after this one's body, so a proxy that reuses it would wait forever. The rest is read and dropped; past
+      // DRAIN_LIMIT the connection is cut instead. (Closing it while the client still sends would reset it, and lose
+      // this answer.) HTTP/2 streams don't wait on each other.
+      if (req.httpVersionMajor === 1 && req.method !== "GET" && req.method !== "HEAD" && !req.complete) drain(req);
       response.headers.forEach((v, k) => {
         if (k !== "set-cookie") res.setHeader(k, v);
       });
@@ -54,6 +59,23 @@ export function uiCallingNodeHandler(ui: UiCalling, opts: RouteOptions & { baseP
       else if (!gone.signal.aborted) answer(res, 500, { error: "internal" });
     }
   };
+}
+
+/**
+ * The most of an unread request body read and dropped to keep its connection usable. Past it the connection is cut,
+ * which resets a client still sending and loses its answer: high enough that an upload over its slot's `maxBytes`
+ * still hears its 413 (file_too_large), not a network error.
+ */
+const DRAIN_LIMIT = 32 * 1024 * 1024;
+
+function drain(req: IncomingMessage) {
+  let read = 0;
+  // The handler is done with it: its web stream would pause the request again after every chunk it buffers.
+  req.removeAllListeners("data").on("data", (chunk: Buffer) => {
+    read += chunk.length;
+    if (read > DRAIN_LIMIT) req.socket.destroy();
+  });
+  req.resume();
 }
 
 /** What a write fails with when the browser closed the connection. */

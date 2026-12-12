@@ -1062,6 +1062,63 @@ await check("server: uiCallingNodeHandler says nothing in the log when the brows
   }
 });
 
+await check("server: uiCallingNodeHandler answers the next request on a connection whose last body it didn't read (UIC-129)", async () => {
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [] });
+  const server = createServer(uiCallingNodeHandler(ui));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  /** Everything the server sends back on one connection, until it closes it or `ms` pass. */
+  const exchange = (bytes: Buffer, ms: number) =>
+    new Promise<{ text: string; closed: boolean }>((ok) => {
+      let text = "";
+      // Written, not ended: a proxy keeps its side open for the answers.
+      const socket = connect(port, "127.0.0.1", () => socket.write(bytes));
+      socket.on("data", (d) => (text += d.toString("latin1")));
+      socket.on("error", () => {}); // EPIPE: the server closed while the rest of a huge body was still going out
+      const timer = setTimeout(() => (socket.destroy(), ok({ text, closed: false })), ms);
+      socket.on("close", () => (clearTimeout(timer), ok({ text, closed: true })));
+    });
+  const statuses = (text: string) => [...text.matchAll(/^HTTP\/1\.1 (\d{3})/gm)].map((m) => Number(m[1]));
+  try {
+    // A proxy sends a 200 KB event to a link that doesn't exist, refused before its body is read, then the next
+    // request on the same connection.
+    const big = Buffer.alloc(200 * 1024, "a");
+    const sent = await exchange(
+      Buffer.concat([
+        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${big.length}\r\n\r\n`),
+        big,
+        Buffer.from("GET /api/ui/sessions/nope-token-0000000000000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+      ]),
+      3000,
+    );
+    assert.deepEqual(statuses(sent.text), [404, 404], "both requests are answered");
+    // A 20 MB upload too, over any slot's limit: read and dropped, so it hears its answer and the next request its own.
+    const huge = Buffer.alloc(20 * 1024 * 1024, "a");
+    const after = await exchange(
+      Buffer.concat([
+        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/files/photos HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: ${huge.length}\r\n\r\n`),
+        huge,
+        Buffer.from("GET /api/ui/sessions/nope-token-0000000000000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+      ]),
+      5000,
+    );
+    assert.deepEqual(statuses(after.text), [404, 404]);
+    // Past 32 MB it isn't worth reading: the connection is cut, never left hanging.
+    const endless = Buffer.alloc(33 * 1024 * 1024, "a");
+    const cut = await exchange(
+      Buffer.concat([
+        Buffer.from(`POST /api/ui/sessions/nope-token-0000000000000/events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${endless.length}\r\n\r\n`),
+        endless,
+      ]),
+      5000,
+    );
+    assert.ok(cut.closed, "the server closes it");
+  } finally {
+    server.closeAllConnections();
+    await new Promise((ok) => server.close(ok));
+  }
+});
+
 await check("server: uiCallingNodeHandler serves HTTP/2, where the host is :authority", async () => {
   const server = createHttp2Server(uiCallingNodeHandler(ui) as never);
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
