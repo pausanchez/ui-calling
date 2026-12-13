@@ -14,11 +14,13 @@ Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide
 | [`multistep-form`](multistep-form.md) | The user gives several answers in order and may stop and come back |
 | [`file-upload`](file-upload.md) | The user has to send a photo or a document, and the agent should see it (in a chat or on a call) |
 | [`prefill`](prefill.md) | The user already said in the chat what the screen asks for |
+| [`trust-the-link`](trust-the-link.md) | Everything depends on the user tapping a link sent by WhatsApp or SMS: your domain, a preview with your brand and nothing personal, a message that says what it's for |
 | [`link-account`](link-account.md) | You must know which customer this WhatsApp user is before showing anything personal |
 | [`verify-before-showing`](verify-before-showing.md) | The screen shows what only that person should see (a payslip, a contract), and phones get shared |
 | [`third-party-failures`](third-party-failures.md) | A system behind the screen can fail, and both the user and the agent should know |
 | [`trace-an-interaction`](trace-an-interaction.md) | You need to follow one user's taps to what the agent read, or find where a screen fails |
 | [`follow-up-abandoned`](follow-up-abandoned.md) | It matters that the user finishes, and the agent should nudge once if they stop |
+| [`plan-for-failure`](plan-for-failure.md) | Before launch: the product owner fills in a one-page plan (success, failures, limits, cost, rollout), and each line maps to a setting or a test |
 | [`know-the-screen-is-open`](know-the-screen-is-open.md) | The agent should know the user has the screen open (stop asking them to open it) without writing to them |
 | [`live-screen`](live-screen.md) | The agent learns things while the user looks at the screen (a call), and the screen should show them as they come |
 | [`voice-agent`](voice-agent.md) | Your agent answers the phone and some things are easier on a screen: the link goes by SMS while it talks |

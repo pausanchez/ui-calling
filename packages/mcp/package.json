@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/mcp",
-  "version": "0.1.0-preview.9",
+  "version": "0.1.0-preview.11",
   "description": "Expose ui-calling surfaces as tools on an MCP server, so any MCP client can open screens.",
   "license": "MIT",
   "repository": {
@@ -14,8 +14,13 @@
   },
   "keywords": [
     "ui-calling",
+    "experimental",
     "mcp",
-    "model-context-protocol"
+    "model-context-protocol",
+    "ai-agents",
+    "tool-calling",
+    "llm",
+    "human-in-the-loop"
   ],
   "type": "module",
   "exports": {
@@ -48,7 +53,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.9"
+    "@ui-calling/core": "^0.1.0-preview.11"
   },
   "peerDependencies": {
     "@modelcontextprotocol/sdk": ">=1.20.0"

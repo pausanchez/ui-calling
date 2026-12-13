@@ -1,5 +1,7 @@
 # @ui-calling/otel
 
+> **Experimental.** This package is tested in CI but may change in any preview or minor release, without the deprecation path the core packages get. Pin its version. [What that means](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/GUIDE.md#whats-stable).
+
 What happens on a ui-calling screen, as OpenTelemetry spans in the same trace as the agent's turn: the link, the user opening it minutes later, each tap, its handler and how it failed.
 
 ## When to use it

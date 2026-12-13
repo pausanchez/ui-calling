@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/ai-sdk",
-  "version": "0.1.0-preview.9",
+  "version": "0.1.0-preview.11",
   "description": "Use ui-calling surfaces as tools with the Vercel AI SDK.",
   "license": "MIT",
   "repository": {
@@ -16,7 +16,10 @@
     "ui-calling",
     "ai-sdk",
     "vercel",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {
@@ -49,7 +52,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.9"
+    "@ui-calling/core": "^0.1.0-preview.11"
   },
   "peerDependencies": {
     "ai": ">=6.0.0"

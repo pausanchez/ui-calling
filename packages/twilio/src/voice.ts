@@ -50,8 +50,8 @@ export type ConversationRelayTwimlOptions = {
    * the speaker events to know when it may speak.
    */
   events?: string[];
-  /** Arrive in the `setup` message as `customParameters`, e.g. which customer or queue this call is for. */
-  parameters?: Record<string, string>;
+  /** Arrive in the `setup` message as `customParameters`, e.g. which customer or queue this call is for. Empty or `undefined` ones are left out. */
+  parameters?: Record<string, string | undefined>;
   /** `<Connect action>`: Twilio requests it when the session ends (a handoff to a person, see `end()`). */
   action?: string;
   /** Any other `<ConversationRelay>` attribute, as Twilio names it. */
@@ -85,6 +85,7 @@ export function conversationRelayTwiml(opts: ConversationRelayTwimlOptions): str
     .map(([k, v]) => ` ${k}="${esc(String(v))}"`)
     .join("");
   const params = Object.entries(opts.parameters ?? {})
+    .filter((e): e is [string, string] => e[1] !== undefined && e[1] !== "")
     .map(([k, v]) => `\n      <Parameter name="${esc(k)}" value="${esc(v)}" />`)
     .join("");
   const relay = params ? `<ConversationRelay${list}>${params}\n    </ConversationRelay>` : `<ConversationRelay${list} />`;
@@ -98,15 +99,52 @@ export function conversationRelayTwiml(opts: ConversationRelayTwimlOptions): str
 
 // ---------------------------------------------------------------- Calls
 
+export type StartCallOptions = {
+  /** The person, E.164. */
+  to: string;
+  /** Your Twilio number. */
+  from: string;
+  /** Your voice webhook: Twilio requests it when the call is answered (with `machineDetection`, once it knows who answered). */
+  url: string;
+  /** Twilio posts each call's end here: `CallStatus` is "completed", or "no-answer" (not picked up within `ringSeconds`, or rejected), "busy", "failed". */
+  statusCallback?: string;
+  /** Record in stereo, one channel per side, so you can tell what the person said from what the agent said (and from its echo). */
+  record?: boolean;
+  /**
+   * How long Twilio waits for an answer before giving up ("no-answer"), in seconds (5 to 600; Twilio's `Timeout`,
+   * whose default is 60). Default 20: a carrier sends an unanswered call to voicemail after a delay it and the
+   * person set, often 15 to 30 s, and the voicemail picks up like a person. Shorter catches more voicemails and
+   * misses more people: it counts from when Twilio dials, so a call abroad rings a few seconds less. A rejected
+   * call can go to voicemail at once: only `machineDetection` catches that.
+   */
+  ringSeconds?: number;
+  /**
+   * Twilio's answering machine detection (`MachineDetection`), synchronous: it listens first and requests `url`
+   * only once it knows, with `AnsweredBy` in the form (read it with `answeredBy()`). Answer a machine with
+   * `machineTwiml()` instead of ConversationRelay, so the agent never talks to a voicemail.
+   * - "hang-up" (`Enable`): the verdict as soon as Twilio has one; hang up on a machine.
+   * - "leave-message" (`DetectMessageEnd`): a person's verdict comes as fast, a machine's after its greeting ends
+   *   (usually at the beep), so `machineTwiml({ message })` is said onto the recording.
+   * Off by default: Twilio charges for it, and the person who answers hears a few seconds of silence while it
+   * decides (the ConversationRelay `welcomeGreeting` plays after). It can mistake a person for a machine, so say
+   * on your page what happened and let them ask for another call. "unknown" comes after `MachineDetectionTimeout`
+   * (30 s; a long voicemail greeting with "leave-message") or 5 s of silence (a person who says nothing): tune them
+   * with `params`.
+   */
+  machineDetection?: "hang-up" | "leave-message";
+  /** Any other Create a Call parameter, as Twilio names it (`MachineDetectionTimeout`, `CallerId`, …). They win over the options above. */
+  params?: Record<string, string>;
+};
+
 /**
- * Place a call that Twilio connects to `url` (your voice webhook) when answered. `record` records it in stereo,
- * one channel per side, so you can tell what the caller said from what the agent said (and from its echo).
+ * Place a call that Twilio connects to `url` (your voice webhook) when answered. It rings `ringSeconds` (20) and
+ * then ends as "no-answer", before most carriers' voicemail picks up; `machineDetection` catches the voicemails
+ * that answer sooner. Your webhook gets Twilio's `Direction` ("outbound-api"): pass it on to `callSubject` in
+ * `conversationRelayTwiml({ parameters: { direction: form.Direction } })`.
  */
-export async function startCall(
-  credentials: TwilioCredentials,
-  call: { to: string; from: string; url: string; statusCallback?: string; record?: boolean },
-  opts?: FetchOption,
-): Promise<{ sid: string }> {
+export async function startCall(credentials: TwilioCredentials, call: StartCallOptions, opts?: FetchOption): Promise<{ sid: string }> {
+  const ring = call.ringSeconds ?? 20;
+  if (!Number.isInteger(ring) || ring < 5 || ring > 600) throw new RangeError(`ringSeconds must be a whole number of seconds from 5 to 600, not ${call.ringSeconds}`);
   const res = await twilioPost(
     credentials,
     "Calls",
@@ -115,11 +153,36 @@ export async function startCall(
       From: call.from,
       Url: call.url,
       StatusCallback: call.statusCallback,
+      Timeout: String(ring),
+      ...(call.machineDetection && { MachineDetection: call.machineDetection === "leave-message" ? "DetectMessageEnd" : "Enable" }),
       ...(call.record && { Record: "true", RecordingChannels: "dual" }),
+      ...call.params,
     },
     opts,
   );
   return { sid: res.sid };
+}
+
+/**
+ * Who answered a call placed with `machineDetection`, from the form Twilio posts to your voice webhook
+ * (`AnsweredBy`): "human", "machine" (any of Twilio's `machine_*`), "fax", or "unknown" (Twilio couldn't tell in
+ * time, e.g. a person who said nothing). `undefined` when detection wasn't asked for, as on a call to you.
+ */
+export function answeredBy(params: Record<string, string | undefined> | URLSearchParams): "human" | "machine" | "fax" | "unknown" | undefined {
+  const v = params instanceof URLSearchParams ? params.get("AnsweredBy") : params.AnsweredBy;
+  if (!v) return undefined;
+  if (v.startsWith("machine")) return "machine";
+  return v === "human" || v === "fax" ? v : "unknown";
+}
+
+/**
+ * What your voice webhook answers when a machine picked up: hang up, saying `message` first if you give one (with
+ * `machineDetection: "leave-message"`, onto the recording). Uses Twilio's `<Say>`, in `language` and `voice`.
+ */
+export function machineTwiml(opts: { message?: string; language?: string; voice?: string } = {}): string {
+  const attrs = [opts.language && ` language="${esc(opts.language)}"`, opts.voice && ` voice="${esc(opts.voice)}"`].filter(Boolean).join("");
+  const say = opts.message ? `\n  <Say${attrs}>${esc(opts.message)}</Say>` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response>${say}\n  <Hangup />\n</Response>`;
 }
 
 // ---------------------------------------------------------------- Messages
@@ -156,9 +219,15 @@ export type RelayMessage =
 /**
  * The subject for this caller's sessions: their number, like an SMS to them (`phoneSubject`), or the call itself
  * when the number is withheld. A withheld number can't get an SMS either: offer another way or skip the screen.
+ * On a call you placed (`startCall`), it's the person called: `to`, since Twilio's `from` is then your number. It
+ * knows the call is outbound from `customParameters.direction`, which your webhook sets to the `Direction` Twilio
+ * posted it (`conversationRelayTwiml({ parameters: { direction } })`), or else from the setup's `direction`, which
+ * Twilio documents only for calls to you.
  */
-export function callSubject(setup: Pick<RelaySetup, "from" | "callSid">) {
-  return /^\+\d{6,}$/.test(setup.from ?? "") ? phoneSubject(setup.from) : `call:${setup.callSid}`;
+export function callSubject(setup: Pick<RelaySetup, "from" | "callSid"> & { to?: string; direction?: string; customParameters?: Record<string, string> }) {
+  const outbound = /^outbound/i.test(setup.customParameters?.direction ?? setup.direction ?? "");
+  const person = outbound ? setup.to : setup.from;
+  return /^\+\d{6,}$/.test(person ?? "") ? phoneSubject(person!) : `call:${setup.callSid}`;
 }
 
 /**

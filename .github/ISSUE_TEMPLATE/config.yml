@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or help
+    url: https://github.com/pausanchez/ui-calling/discussions/categories/q-a
+    about: How do I do X? Is this the right pattern? Ask in Discussions (Q&A).
+  - name: Security vulnerability
+    url: https://github.com/pausanchez/ui-calling/security/policy
+    about: Report it privately, following SECURITY.md. Please don't open a public issue.

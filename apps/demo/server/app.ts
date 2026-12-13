@@ -120,7 +120,7 @@ function seedData() {
   seedReturns();
   seedShifts();
   seedJobs();
-  failures.ordersApi = failures.carrierApi = failures.schedulingApi = failures.serviceWindowClosed = failures.uploadAnswerLost = false;
+  failures.ordersApi = failures.carrierApi = failures.schedulingApi = failures.serviceWindowClosed = failures.uploadAnswerLost = failures.returnsOff = false;
 }
 
 app.post("/api/chat/reset", (c) => {
@@ -155,6 +155,7 @@ app.post("/api/demo/failures", async (c) => {
   if (typeof body.schedulingApi === "boolean") failures.schedulingApi = body.schedulingApi;
   if (typeof body.serviceWindowClosed === "boolean") failures.serviceWindowClosed = body.serviceWindowClosed;
   if (typeof body.uploadAnswerLost === "boolean") failures.uploadAnswerLost = body.uploadAnswerLost;
+  if (typeof body.returnsOff === "boolean") failures.returnsOff = body.returnsOff;
   return c.json(failures);
 });
 

@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/react",
-  "version": "0.1.0-preview.9",
+  "version": "0.1.0-preview.11",
   "description": "React bindings for ui-calling surfaces: typed data, semantic events, automatic lifecycle tracking.",
   "license": "MIT",
   "repository": {
@@ -16,7 +16,8 @@
     "ui-calling",
     "react",
     "agents",
-    "ui"
+    "ui",
+    "human-in-the-loop"
   ],
   "type": "module",
   "exports": {
@@ -52,7 +53,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.9"
+    "@ui-calling/core": "^0.1.0-preview.11"
   },
   "peerDependencies": {
     "react": ">=18"

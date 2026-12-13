@@ -369,6 +369,9 @@ export function SurfaceProvider(props: {
         // Errors for a known link carry its surface and language, so the screen can explain in the user's words.
         const { locale } = json;
         if (json.error === "completed") return setState({ status: "completed", locale });
+        // A link previewer that renders the page (iMessage's): the routes refused it before reading the session. Its
+        // card may be a snapshot of the page, so every screen keeps its loading placeholder, not "couldn't load".
+        if (json.error === "link_preview") return;
         if (res.status === 410) return setState({ status: "expired", locale, error: json.message });
         if (!res.ok) {
           const errorCode = res.status >= 500 && !json.surface ? "network" : (json.error ?? "network");

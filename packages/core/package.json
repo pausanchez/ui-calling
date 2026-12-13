@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/core",
-  "version": "0.1.0-preview.9",
+  "version": "0.1.0-preview.11",
   "description": "Surfaces, handoff sessions and semantic events: let an AI agent call a UI like a function.",
   "license": "MIT",
   "repository": {
@@ -18,7 +18,9 @@
     "llm",
     "tool-calling",
     "ui",
-    "whatsapp"
+    "whatsapp",
+    "ai-agents",
+    "human-in-the-loop"
   ],
   "type": "module",
   "exports": {

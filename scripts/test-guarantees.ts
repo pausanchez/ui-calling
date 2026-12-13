@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, TurnAbortedError, TurnBusyError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, SurfaceError, TurnAbortedError, TurnBusyError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type TraceStep, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
@@ -2293,6 +2293,84 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     assert.deepEqual(await until(() => abandonedOf(after.ui, "abandon-restart"), (a) => a.length > 0), [{ wake: true, late: false }]);
   });
 
+  /** The store, with `method` throwing on its next `n` calls once `armed` is set (UIC-108). */
+  const failing = (store: UiStore, method: "getSession" | "listSessions", n = 1) => {
+    const state = { armed: false, left: n, failed: 0, firstArg: undefined as unknown };
+    const proxied = new Proxy(store, {
+      get: (t, p) => {
+        const v = Reflect.get(t, p, t);
+        if (typeof v !== "function") return v;
+        if (p !== method) return v.bind(t);
+        return (...args: unknown[]) => {
+          if (state.armed && state.left > 0) {
+            state.left--;
+            if (!state.failed++) state.firstArg = args[0];
+            return Promise.reject(new Error(`${method} is down for a moment`));
+          }
+          return v.apply(t, args);
+        };
+      },
+    }) as UiStore;
+    return Object.assign(state, { store: proxied });
+  };
+  // The first retry comes about a second later: up to 10 s for it, on a slow CI runner.
+  const eventually = async <T>(read: () => Promise<T>, ok: (v: T) => boolean) => {
+    let v = await read();
+    for (const end = Date.now() + 10_000; !ok(v) && Date.now() < end; v = await read()) await wait(50);
+    return v;
+  };
+
+  await check(`${name}: an abandon check that fails once (the store threw) is tried again, and the abandon is still recorded`, async () => {
+    const down = failing((await fresh()).store, "getSession");
+    const steps: TraceStep[] = [];
+    const s = bootLive(down.store, options({ abandonTimers: true, ttlSeconds: 60, onTrace: (step) => void steps.push(step) }));
+    const { token } = await s.link("abandon-retry");
+    await s.ui.emit(token, "opened");
+    down.armed = true; // the timer's read, 50 ms from now, is the next getSession
+    await eventually(async () => down.failed, (n) => n === 1);
+    assert.equal(down.failed, 1, "the timer's check hit the failing store");
+    assert.ok(
+      steps.some((t) => t.step === "event.failed" && t.type === "abandoned" && t.kind === "infrastructure" && t.conversationId === "abandon-retry"),
+      "onTrace hears that the check failed",
+    );
+    assert.deepEqual(await eventually(() => abandonedOf(s.ui, "abandon-retry"), (a) => a.length > 0), [{ wake: true, late: false }]);
+  });
+
+  await check(`${name}: a restart whose first read of open screens fails tries again, and still abandons them`, async () => {
+    const { store, another } = await fresh();
+    const before = bootLive(store, options({ ttlSeconds: 60 }));
+    const { token } = await before.link("abandon-restore-retry");
+    await before.ui.emit(token, "opened");
+    await wait(100);
+    const down = failing(another(), "listSessions");
+    down.armed = true;
+    const after = bootLive(down.store, options({ abandonTimers: true, ttlSeconds: 60 }));
+    await after.ui.ready; // resolves after the first attempt, failed or not: a request never waits on it
+    assert.equal(down.failed, 1, "the restore's read failed");
+    assert.deepEqual(await eventually(() => abandonedOf(after.ui, "abandon-restore-retry"), (a) => a.length > 0), [{ wake: true, late: false }]);
+  });
+
+  await check(`${name}: after a restart, a screen past its abandon time whose check fails once is tried again, with the ones after it`, async () => {
+    const { store, another } = await fresh();
+    const before = bootLive(store, options({ ttlSeconds: 60 }));
+    for (const id of ["due-retry-a", "due-retry-b"]) await before.ui.emit((await before.link(id)).token, "opened");
+    await wait(100);
+    const down = failing(another(), "getSession");
+    down.armed = true; // the first overdue screen's check fails; the second waits behind it
+    const after = bootLive(down.store, options({ abandonTimers: true, ttlSeconds: 60 }));
+    await after.ui.ready;
+    for (const id of ["due-retry-a", "due-retry-b"]) {
+      assert.deepEqual(await eventually(() => abandonedOf(after.ui, id), (a) => a.length > 0), [{ wake: true, late: false }], id);
+    }
+    assert.equal(down.failed, 1);
+    // One queue: the second waited for the first instead of going ahead, so after an outage they don't all come back at once.
+    const abandonedAt = async (conversationId: string) => (await after.ui.events(conversationId)).find((e) => e.type === "abandoned")!;
+    const [a, b] = await Promise.all(["due-retry-a", "due-retry-b"].map(abandonedAt));
+    const [failed, other] = a!.sessionId === down.firstArg ? [a!, b!] : [b!, a!];
+    assert.equal(failed.sessionId, down.firstArg, "the failed check was one of the two screens'");
+    assert.ok(Date.parse(failed.at) <= Date.parse(other.at), "the screen after the failed one waited for it");
+  });
+
   await check(`${name}: after a restart, screens already past their abandon time are checked one at a time, not all at once`, async () => {
     const { store, another } = await fresh();
     const before = bootLive(store, options());
@@ -2450,7 +2528,8 @@ async function turnScenarios(name: string, fresh: Fresh) {
         const second = a.turn("c-inf", () => "second", { waitMs: Infinity, timeoutMs: 2 ** 40 });
         const longLease = a.turn("c-inf-lease", () => new Promise<string>((r) => setTimeout(() => r("long lease"), 30)), { ttlMs: Infinity });
         const hugeLease = a.turn("c-huge-lease", () => new Promise<string>((r) => setTimeout(() => r("huge lease"), 30)), { ttlMs: 2 ** 32 });
-        await new Promise((r) => setTimeout(r, 30));
+        // The first turn starts once its lease is taken, which a slow runner can take more than 30 ms to do.
+        for (const by = Date.now() + 5000; !end; await new Promise((r) => setTimeout(r, 5))) assert.ok(Date.now() < by, "the first turn never started");
         end();
         assert.equal(await first, "first");
         assert.equal(await second, "second");
@@ -2529,14 +2608,15 @@ async function turnScenarios(name: string, fresh: Fresh) {
               if (++calls > 1) return new Promise<boolean>(() => {}); // renewals never answer
               sent = Date.now();
               const ok = await t.acquireTurn!(...args);
-              await new Promise((r) => setTimeout(r, 45)); // the store took the lease; its answer arrives 45 ms later
+              await new Promise((r) => setTimeout(r, 270)); // the store took the lease; its answer arrives 270 ms later
               return ok;
             }
           : Reflect.get(t, p, t),
     }) as UiStore;
-    await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 300, timeoutMs: 0 }), TurnAbortedError);
-    // 5/6 of ttlMs after the lease was taken, with room for timers: not on a grid shifted by the acquire's answer.
-    assert.ok(Date.now() - sent < 275, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 300`);
+    await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 1800, timeoutMs: 0 }), TurnAbortedError);
+    // 5/6 of ttlMs (1500 ms) after the lease was taken, with 150 ms for slow timers: not on a grid shifted by the
+    // acquire's answer, which would stop it at 1770 ms. 300 ms left a slow CI runner 25 ms (UIC-147).
+    assert.ok(Date.now() - sent < 1650, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
   });
 
   await check(`${name}: one renewal that fails or is slow doesn't stop a turn whose lease is still good`, async () => {
@@ -3140,15 +3220,16 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
   await check(`${name}: a restart right after storing: the retry gets the stored file, not too_many_files`, async () => {
     const inner = await fresh();
     const dying = mortal(inner);
-    const before = bootUploads(dying.store, { eventKeyStaleMs: 80 });
+    // The key goes stale after 1 s: a CI runner that stalls a few hundred ms still retries while it is fresh (UIC-145).
+    const before = bootUploads(dying.store, { eventKeyStaleMs: 1000 });
     const t = await before.open();
     before.behave.hangAfterPut = new Promise(() => {}); // the instance dies here: stored, key never finished
     void before.upload(t, "up-crash-001");
     await until(async () => (await before.stored()) === 1);
     dying.die();
-    const after = bootUploads(inner, { eventKeyStaleMs: 80 });
+    const after = bootUploads(inner, { eventKeyStaleMs: 1000 });
     assert.equal((await after.upload(t, "up-crash-001")).status, 409, "too soon: it may still be running");
-    await sleep(120);
+    await sleep(1200);
     const retried = await after.upload(t, "up-crash-001");
     assert.equal(retried.status, 200, retried.json.reason);
     const [file] = await inner.listFiles!((await inner.listSessions!({}))[0].id);

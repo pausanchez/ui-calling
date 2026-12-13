@@ -25,7 +25,7 @@ Each step carries:
 | `handler.finished` | Your handler returned or threw | `ms`, `outcome`: `ok`, `unchanged` or `failed` |
 | `event.recorded` | The event is stored, and the agent will read it | `eventId`, `wake` |
 | `event.repeat` | A retry of an action that already ran: answered from the first try, nothing ran | `eventId` |
-| `event.failed` | The request failed | `kind`, `code`, `reason` |
+| `event.failed` | The request failed, or an abandon check couldn't read the store (`type: "abandoned"`, tried again later) | `kind`, `code`, `reason` |
 
 `kind` says which failure it was:
 

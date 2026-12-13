@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/bedrock",
-  "version": "0.1.0-preview.9",
+  "version": "0.1.0-preview.11",
   "description": "Use ui-calling surfaces as tools with the Amazon Bedrock Converse API. No SDK dependency.",
   "license": "MIT",
   "repository": {
@@ -14,10 +14,14 @@
   },
   "keywords": [
     "ui-calling",
+    "experimental",
     "bedrock",
     "aws",
     "converse",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {
@@ -50,7 +54,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.9"
+    "@ui-calling/core": "^0.1.0-preview.11"
   },
   "publishConfig": {
     "access": "public"

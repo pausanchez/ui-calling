@@ -28,7 +28,7 @@ const SUGGESTIONS = [
   "¿Hay turnos libres esta semana?",
   "Busco trabajo, ¿tenéis ofertas?",
 ];
-const NO_FAILURES = { ordersApi: false, carrierApi: false, schedulingApi: false, serviceWindowClosed: false };
+const NO_FAILURES = { ordersApi: false, carrierApi: false, schedulingApi: false, serviceWindowClosed: false, returnsOff: false };
 
 // `?conversation=wa:…` watches a real WhatsApp user's chat (the API logs the link); you reply from your phone.
 const WATCHING = new URLSearchParams(location.search).get("conversation");
@@ -246,6 +246,10 @@ export function Chat() {
             <label className="flex cursor-pointer items-center gap-2" title="Woken turns can't write freely: an abandoned application gets an approved template with a fresh link instead.">
               <input type="checkbox" checked={failures.serviceWindowClosed} onChange={() => toggleFailure("serviceWindowClosed")} />
               24-hour window closed (user last wrote yesterday)
+            </label>
+            <label className="flex cursor-pointer items-center gap-2" title="The team's feature flag: new return links are refused, links already sent keep working.">
+              <input type="checkbox" checked={failures.returnsOff} onChange={() => toggleFailure("returnsOff")} />
+              Return screen switched off (rollout flag)
             </label>
           </div>
 
