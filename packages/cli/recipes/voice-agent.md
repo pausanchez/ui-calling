@@ -272,7 +272,7 @@ async function model(messages: Anthropic.MessageParam[], woken: boolean, reply?:
     for (const b of blocks) if (b.type === "text") reply?.write(b.text);
     return blocks;
   }
-  const stream = anthropic.messages.stream({ model: MODEL, max_tokens: 300, system: SYSTEM, tools, messages });
+  const stream = anthropic.messages.stream({ model: MODEL, max_tokens: 300, system: SYSTEM, tools, messages, cache_control: { type: "ephemeral" } }); // once the call's history passes the cache minimum, a faster first word
   stream.on("text", (delta) => (reply?.stopped ? stream.abort() : reply?.write(delta)));
   const message = await stream.finalMessage().catch((err) => (reply?.stopped ? null : Promise.reject(err))); // aborted when the caller cut in
   return (message?.content ?? []).flatMap((b): Anthropic.ContentBlockParam[] =>

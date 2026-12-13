@@ -166,8 +166,10 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
       };
       const offered: string[][] = [];
       const stop = (step: Step, calls: unknown[]) => (step === "cut" ? "max_tokens" : calls.length ? "tool_use" : "end_turn");
-      const anthropicReply = (body: { messages: any[]; tools?: { name: string }[] }) => {
+      const anthropicReply = (body: { messages: any[]; tools?: { name: string }[]; cache_control?: unknown }) => {
         if (body.tools) offered.push(body.tools.map((t) => t.name)); // left out when the runner continues a thread
+        // Every request resends tools, system prompt and history: the manual loop caches them (UIC-153).
+        if (name === "manual" || name === "runner") assert.deepEqual(body.cache_control, { type: "ephemeral" }, `${name}: the request asks for prompt caching`);
         const { step, calls, text } = next(body.messages);
         const content = [...(text ? [{ type: "text", text }] : []), ...calls.map(({ id, name, input }) => ({ type: "tool_use", id, name, input }))];
         return { id: "m", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: stop(step, calls), content };
@@ -406,8 +408,9 @@ ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
     };
     const client = {
       messages: {
-        create: async ({ messages, tools }: { messages: unknown; tools: { name: string }[] }, options?: { signal?: AbortSignal }) => {
+        create: async ({ messages, tools, cache_control }: { messages: unknown; tools: { name: string }[]; cache_control?: unknown }, options?: { signal?: AbortSignal }) => {
           if (script[0] === "hang") return hang(options?.signal);
+          assert.deepEqual(cache_control, { type: "ephemeral" }, "the request asks for prompt caching");
           assert.deepEqual(tools.map((t) => t.name), ["show_ticket", STAY_SILENT], "the same list on every turn");
           const { step, calls, text } = next(messages);
           return {
