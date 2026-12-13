@@ -3113,6 +3113,68 @@ async function limitsWhenUneven(name: string, fresh: Fresh) {
   });
 }
 
+/**
+ * What a store still holds of a session: its events and files through the store's own methods, and every row (or
+ * entry) left in its tables, keys included, for the stores whose tables the test can read.
+ */
+async function leftOf(store: UiStore, id: string) {
+  const left: string[] = [];
+  for (const e of await store.listEvents({ sessionId: id })) left.push(`event ${e.type}`);
+  for (const f of (await store.listFiles?.(id)) ?? []) left.push(`file ${f.id}`);
+  if (store instanceof MemoryStore) {
+    const inner = store as unknown as { events: { sessionId: string }[]; files: Map<string, { file: { sessionId: string } }>; keyring: { keys: Map<string, unknown> } };
+    for (const k of inner.keyring.keys.keys()) if (k.startsWith(`${id}:`)) left.push(`key ${k}`);
+    if (inner.events.some((e) => e.sessionId === id)) left.push("an event in memory");
+    if ([...inner.files.values()].some((f) => f.file.sessionId === id)) left.push("a file in memory");
+  } else if ("db" in store) {
+    const db = (store as ReturnType<typeof sqliteStore>).db;
+    for (const table of ["ui_events", "ui_files", "ui_event_keys"]) {
+      for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id = ?`).all(id)) left.push(`${table} ${String((row as { key?: string; id?: string }).key ?? (row as { id?: string }).id)}`);
+    }
+  } else if (pg) {
+    for (const table of ["ui_events", "ui_files", "ui_event_keys"]) {
+      for (const row of (await pg.query<{ key?: string; id?: string }>(`SELECT * FROM ${table} WHERE session_id = $1`, [id])).rows) left.push(`${table} ${row.key ?? row.id}`);
+    }
+  }
+  return left;
+}
+
+/** `ui.forget()` while an action or an upload is still running leaves nothing of that user once it ends (UIC-133). */
+async function forgetScenarios(name: string, fresh: () => Promise<UiStore>) {
+  await check(`${name}: forget during an action leaves nothing once it ends: no event, no key`, async () => {
+    const store = await fresh();
+    const s = boot(store);
+    const t = await s.open();
+    const id = (await store.listSessions!({}))[0]!.id;
+    const go = gate();
+    s.behave.hang = go.opened;
+    const tap = s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-forget-01" });
+    await until(() => s.runs.length === 1);
+    const gone = await s.ui.forget({ subject: who.subject });
+    assert.equal(gone.sessions, 1);
+    go.open();
+    await tap;
+    assert.deepEqual(await leftOf(store, id), [], "nothing of the forgotten session is stored");
+    assert.deepEqual(await store.listEvents({ conversationId: who.conversationId }), [], "nor in the conversation");
+    assert.deepEqual(await s.ui.forget({ subject: who.subject }), { sessions: 0, events: 0, files: 0 });
+  });
+
+  await check(`${name}: forget during an upload leaves nothing once it ends: no file, no key`, async () => {
+    const store = await fresh();
+    const s = bootUploads(store);
+    const t = await s.open();
+    const id = (await store.listSessions!({}))[0]!.id;
+    const go = gate();
+    s.behave.hang = go.opened;
+    const sending = s.upload(t, "upload-forget-01");
+    await until(() => s.behave.puts === 1);
+    await s.ui.forget({ subject: who.subject });
+    go.open();
+    await sending;
+    assert.deepEqual(await leftOf(store, id), [], "nothing of the forgotten session is stored");
+  });
+}
+
 /** What a link gets back with time, on a clock the test moves (Postgres claims go by the database's clock). */
 async function limitsOverTime(name: string, fresh: () => UiStore) {
   await check(`${name}: a link that used up its wakes gets them back after a minute`, async () => {
@@ -3454,6 +3516,7 @@ try {
   for (const [name, fresh] of stores) {
     await scenarios(name, async () => (await fresh()).store);
     await uploadScenarios(name, async () => (await fresh()).store);
+    await forgetScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
     await verifyPerBrowser(name, fresh);

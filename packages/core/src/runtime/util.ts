@@ -1,4 +1,5 @@
 // Small helpers the runtime's modules share.
+import type { EventKeyClaim } from "../store";
 
 /** The built-in tool a woken turn can call instead of writing to the user. Not prefixed: it isn't a surface. */
 export const STAY_SILENT = "stay_silent";
@@ -66,4 +67,32 @@ export function canonicalJson(value: unknown) {
   return JSON.stringify(value, (_, v: unknown) =>
     v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))) : v,
   );
+}
+
+/**
+ * Event keys in this process's memory: `MemoryStore`'s, and the runtime's own on a store without claims. Keyed by
+ * `<sessionId>:<key>`, so `MemoryStore.forget` can find a session's (the runtime's own are only IDs, kept until restart).
+ */
+export function memoryKeys() {
+  const keys = new Map<string, { done: boolean; eventId?: string; at: number; holder?: string }>();
+  return {
+    keys,
+    async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
+      const k = `${sessionId}:${key}`;
+      const found = keys.get(k);
+      if (found?.done) return { status: "done", ...(found.eventId ? { eventId: found.eventId } : {}) };
+      const mine = holder !== undefined && found?.holder === holder;
+      if (found && !mine && found.at > Date.now() - staleMs) return { status: "running" };
+      keys.set(k, { done: false, at: Date.now(), holder });
+      return { status: "claimed" };
+    },
+    async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
+      keys.set(`${sessionId}:${key}`, { done: true, eventId, at: Date.now() });
+    },
+    async releaseEventKey(sessionId: string, key: string, holder?: string) {
+      const k = `${sessionId}:${key}`;
+      const found = keys.get(k);
+      if (found && !found.done && (holder === undefined || found.holder === undefined || found.holder === holder)) keys.delete(k);
+    },
+  };
 }

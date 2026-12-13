@@ -9,7 +9,7 @@ import { createLive } from "./runtime/live";
 import { createTools } from "./runtime/tools";
 import { createTurns } from "./runtime/turns";
 import { createVerify } from "./runtime/verify";
-import { STAY_SILENT, UNCHANGED, limit, pickLocalized, randomId, sha256 } from "./runtime/util";
+import { STAY_SILENT, UNCHANGED, limit, memoryKeys, pickLocalized, randomId, sha256 } from "./runtime/util";
 import { CountsElsewhere, type RuntimeContext, type Claim } from "./runtime/context";
 import { MemoryStore, addWithin, type ForgetFilter, type ForgetResult, type SessionCounter, type UiStore } from "./store";
 import { UiCallingError, type UiEvent, type UiFileRef, type UiSession } from "./types";
@@ -475,7 +475,7 @@ export function createUiCalling(opts: UiCallingOptions) {
   const hasClaims = Boolean(store.claimEventKey && store.finishEventKey && store.releaseEventKey);
 
   // Where the runtime's own claims are kept: on a store without claims, they hold within this process.
-  const keys = (hasClaims ? store : new MemoryStore()) as Required<Pick<UiStore, "claimEventKey" | "finishEventKey" | "releaseEventKey">>;
+  const keys = (hasClaims ? store : memoryKeys()) as Required<Pick<UiStore, "claimEventKey" | "finishEventKey" | "releaseEventKey">>;
   /**
    * Claim a key for a session, in this attempt's own name: another attempt that takes it later can't lose it to this
    * one. While the work goes on the claim is renewed, so a slow handler keeps its key and only a dead instance's goes
