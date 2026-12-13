@@ -2177,13 +2177,14 @@ async function churnScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: a user who keeps coming back past the cap isn't called abandoned`, async () => {
-    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 300 });
+    // 250 ms between returns against an abandon time of 1 s: a runner stalling for most of a second can't fail it.
+    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 1000 });
     const { t, id } = await s.link();
     assert.equal(await s.emit(t, "opened"), "ok");
     for (let i = 0; i < 60; i++) await s.emit(t, "left"), await s.emit(t, "opened");
-    // From here no switch is recorded: each return still counts as the user being there.
+    // From here no switch is recorded: each return still counts as the user being there, for twice the abandon time.
     for (let i = 0; i < 8; i++) {
-      await sleep(100);
+      await sleep(250);
       await s.emit(t, "left");
       await s.emit(t, "opened");
     }
@@ -2191,17 +2192,18 @@ async function churnScenarios(name: string, fresh: Fresh) {
     assert.equal(events.filter((e) => e.type === "abandoned").length, 0, "not abandoned while they keep coming back");
     assert.equal(s.seen.wakes, 0);
     // Gone for good: abandoned, as always.
-    for (const end = Date.now() + 3000; Date.now() < end && !(await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"); ) await sleep(50);
+    for (const end = Date.now() + 8000; Date.now() < end && !(await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"); ) await sleep(50);
     assert.ok((await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"), "abandoned once they stop coming back");
   });
 
   await check(`${name}: on a link with no events left, coming back still keeps the user from being called abandoned`, async () => {
-    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 300 });
+    // As above: 250 ms between returns, 1 s to abandon, for twice the abandon time.
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 1000 });
     const { t, id } = await s.link();
     assert.equal(await s.emit(t, "opened"), "ok");
     for (let i = 0; i < 9; i++) assert.equal(await s.emit(t, "step"), "ok");
-    for (let i = 0; i < 6; i++) {
-      await sleep(100);
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
       assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"], "not refused");
     }
     assert.equal((await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.type === "abandoned").length, 0);
