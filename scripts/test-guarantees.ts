@@ -2265,6 +2265,83 @@ async function abandonScenarios(name: string, fresh: Fresh) {
   const abandonedOf = async (ui: ReturnType<typeof bootLive>["ui"], conversationId: string) =>
     (await ui.events(conversationId)).filter((e) => e.type === "abandoned").map((e) => ({ wake: e.wake, late: (e.payload as { late?: boolean }).late === true }));
 
+  // UIC-151: the agent must never hear "they left partway" about someone who finished, or was finishing.
+  await check(`${name}: a screen whose action is still running when the abandon time passes isn't abandoned`, async () => {
+    const s = bootLive((await fresh()).store, options({ ttlSeconds: 60 }));
+    const { token } = await s.link("abandon-acting");
+    await s.ui.emit(token, "opened", {});
+    await wait(20);
+    let release!: () => void;
+    s.behave.hang = new Promise<void>((r) => (release = r));
+    const confirming = s.ui.emit(token, "confirmed", {});
+    await wait(80); // idle since the open for longer than abandonAfterMs, but the user is acting
+    assert.equal((await s.ui.sweep()).abandoned, 0, "the action started before the abandon time");
+    release();
+    await confirming;
+    await wait(80);
+    assert.equal((await s.ui.sweep()).abandoned, 0, "they finished");
+    assert.deepEqual((await s.ui.events("abandon-acting")).map((e) => e.type), ["opened", "confirmed"]);
+  });
+
+  await check(`${name}: a long action still running after a short one ended keeps the screen from being abandoned`, async () => {
+    const s = bootLive((await fresh()).store, options({ ttlSeconds: 60 }));
+    const { token } = await s.link("abandon-overlap");
+    await s.ui.emit(token, "opened", {});
+    let release!: () => void;
+    s.behave.hang = new Promise<void>((r) => (release = r));
+    const long = s.ui.emit(token, "confirmed", {});
+    await wait(10);
+    await s.ui.emit(token, "amount_corrected", { amount: 12 }); // starts after the long one, ends first
+    await wait(80);
+    assert.equal((await s.ui.sweep()).abandoned, 0, "the long action is still running");
+    release();
+    await long;
+    assert.ok(!(await s.ui.events("abandon-overlap")).some((e) => e.type === "abandoned"));
+  });
+
+  await check(`${name}: a completed that arrives while the abandon is being written is recorded after it, never before`, async () => {
+    // The abandon's write takes a while (a slow pool, a stalled event loop): `completed` must wait for it.
+    const inner = (await fresh()).store;
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop !== "appendEvent") return typeof v === "function" ? v.bind(target) : v;
+        return async (e: Parameters<typeof target.appendEvent>[0]) => {
+          if (e.type === "abandoned") await wait(120);
+          return target.appendEvent(e);
+        };
+      },
+    });
+    const s = bootLive(store, options({ ttlSeconds: 60 }));
+    const { token, sessionId } = await s.link("abandon-slow-write");
+    await s.ui.emit(token, "opened", {});
+    await wait(60);
+    await Promise.all([s.ui.sweep(), wait(30).then(() => s.ui.emit(token, "completed", {}))]);
+    const types = (await s.ui.events("abandon-slow-write")).map((e) => e.type);
+    assert.ok(!types.includes("abandoned") || types.indexOf("abandoned") < types.indexOf("completed"), types.join(", "));
+    assert.equal((await store.getSession(sessionId))?.status, "completed");
+  });
+
+  await check(`${name}: a finish and an abandon check at the same moment never leave "abandoned" after the finish, or a finished screen abandoned`, async () => {
+    for (const [how, store] of [["", (await fresh()).store], [" (no updateSessionIf)", without(slow((await fresh()).store), "updateSessionIf")]] as const) {
+      const s = bootLive(store, options({ ttlSeconds: 60 }));
+      for (let i = 0; i < 8; i++) {
+        for (const finish of ["confirmed", "completed"] as const) {
+          const id = `abandon-race-${finish}-${i}`;
+          const { token, sessionId } = await s.link(id);
+          await s.ui.emit(token, "opened", {});
+          await wait(45 + (i % 4) * 3); // the finish lands just before, at or just after the abandon time
+          // A step at the same moment too: it mustn't leave a finished screen anything but completed.
+          await Promise.all([s.ui.sweep(), s.ui.emit(token, finish, {}), s.ui.emit(token, "amount_corrected", { amount: i }).catch(() => undefined)]);
+          const types = (await s.ui.events(id)).map((e) => e.type);
+          const at = types.indexOf("abandoned");
+          if (at >= 0) assert.ok(at < types.indexOf(finish), `${how} ${id}: ${types.join(", ")}`);
+          if (finish === "completed") assert.equal((await store.getSession(sessionId))?.status, "completed", `${how} ${id}: ${types.join(", ")}`);
+        }
+      }
+    }
+  });
+
   await check(`${name}: an abandon is recorded and wakes the agent the same way from a timer and from sweep(), even after the link expired`, async () => {
     // One after the other: on PGlite, fresh() empties the one database.
     const timer = bootLive((await fresh()).store, options({ abandonTimers: true }));
@@ -2417,7 +2494,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     await wait(100);
     reads = 0;
     assert.equal((await s.ui.sweep()).abandoned, 1);
-    assert.equal(reads, 1, "one read of the log, however many questions the check asks");
+    // Two: once unlocked, and once more under the lock because the abandon was due (UIC-151). Never one per question.
+    assert.equal(reads, 2, "one read of the log per pass, however many questions the check asks");
     assert.deepEqual(await abandonedOf(s.ui, "no-find"), [{ wake: true, late: false }]);
   });
 

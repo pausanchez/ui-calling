@@ -34,6 +34,10 @@ export type UiSession = {
   verifySends?: number;
   /** Events this link recorded or is recording, out of `maxEventsPerSession`. */
   eventsTaken?: number;
+  /** Actions the user started on the screen whose handlers haven't returned yet: the abandon check waits for them. */
+  acting?: number;
+  /** When the user last started one: their latest activity, and how a count left by an instance that died expires. */
+  actingAt?: string;
   /**
    * When an abandon check found this link finished (a waking event) after it expired: nothing can change on it any more,
    * so `ui.sweep()` and a restart skip it instead of reading its events on every run. Its status stays `opened`.
