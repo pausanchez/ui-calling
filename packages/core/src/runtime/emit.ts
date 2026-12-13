@@ -19,7 +19,7 @@ type Files = ReturnType<typeof createFiles>;
 export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
-  Pick<ReturnType<typeof createAbandon>, "watchAbandon"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "complete"> &
   Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
     hasClaims: boolean;
     claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -54,7 +54,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon,
+    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, complete,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
@@ -145,6 +145,7 @@ export function createEmit(
     } finally {
       // However it ended. One neither finished nor freed (the store failed after the handler ran) goes stale from here.
       held.key?.stop();
+      await held.endAction?.();
       // Nothing was recorded: a repeat, `ctx.unchanged()`, or a store that failed.
       await giveBack(held);
     }
@@ -177,7 +178,7 @@ export function createEmit(
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
-      if (t === "completed") await updateSession(session.id, { status: "completed" });
+      if (t === "completed") await complete(session.id);
       try {
         session = (await store.getSession(session.id))!;
         // On first open, capture what the user is looking at: data may have changed since the link was sent.
@@ -271,6 +272,9 @@ export function createEmit(
       await own?.release();
       throw err;
     }
+    // The handler runs from here: an abandon check waits until the action ends (in emitEvent's finally). Not before:
+    // a request refused above (a bad payload, over the limit, a repeat) isn't the user acting.
+    held.endAction = await startAction(session);
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
     let data: unknown;
     const started = Date.now();

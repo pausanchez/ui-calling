@@ -135,9 +135,12 @@ export function createEvents(
   /** Apply `patch` only if the session is still `from`, so two requests or instances can't both make the move. */
   async function moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>) {
     if (store.updateSessionIf) return store.updateSessionIf(id, from, patch);
-    if ((await store.getSession(id))?.status !== from) return false;
-    await updateSession(id, patch);
-    return true;
+    // A store that can't do it in one step: at least one move per session at a time in this process.
+    return oneAtATime(`status:${id}`, async () => {
+      if ((await store.getSession(id))?.status !== from) return false;
+      await updateSession(id, patch);
+      return true;
+    });
   }
 
   async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent) {

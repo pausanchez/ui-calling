@@ -59,6 +59,8 @@ export type HeldEvent = {
   id?: string;
   /** The request's own claim: on its action's key, or on the link's first open. */
   key?: OwnClaim;
+  /** Ends the action's count for the abandon check (`startAction`), however the request ends. */
+  endAction?: () => Promise<void>;
 };
 /** A key claimed by one attempt. `release` never throws: a claim that couldn't be freed goes stale. */
 export type OwnClaim = { status: "claimed"; finish(eventId?: string): Promise<void>; release(): Promise<void>; stop(): void };
