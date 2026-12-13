@@ -184,7 +184,7 @@ Experimental doesn't mean untested or unmaintained: it means the maintainer does
 
 ## Roadmap
 
-Next up: a hosted demo you can try without cloning. The rest, with no dates, is in [ROADMAP.md](ROADMAP.md).
+What's next, with no dates, is in [ROADMAP.md](ROADMAP.md).
 
 ## License
 

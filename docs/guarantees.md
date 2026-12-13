@@ -40,6 +40,7 @@ By default, when a success wakes the agent in a chat, the guidance it reads tell
 
 The proof of concept most teams want (a chat, a screen with several steps, a user who stops halfway and comes back) already runs:
 
-- **The demo,** in five minutes with no API key: `git clone`, `npm install`, `npm run dev`. A simulated WhatsApp chat opens a five-step return with photo upload and a job application, abandons wake the agent, and the "Under the hood" panel shows every tool call and event. [Running the demo](getting-started.md#running-the-demo).
+- **The hosted demo,** on your phone with nothing to install: [ui-calling-try.vercel.app](https://ui-calling-try.vercel.app). One order screen and a scripted agent, Next.js on Vercel with `postgresStore` ([`examples/try`](../examples/try)).
+- **The full demo,** in five minutes with no API key: `git clone`, `npm install`, `npm run dev`. A simulated WhatsApp chat opens a five-step return with photo upload and a job application, abandons wake the agent, and the "Under the hood" panel shows every tool call and event. [Running the demo](getting-started.md#running-the-demo).
 - **In your own app:** `npx ui-calling new <name> --template steps` writes a screen with steps, a saved draft per step, resume from the last saved step, and `abandoned` naming where the user stopped. [The multistep-form recipe](../packages/cli/recipes/multistep-form.md) walks through it.
 - **On a phone call:** [the voice-agent recipe](../packages/cli/recipes/voice-agent.md) is a whole server with a check that runs without a phone or a Twilio account.
