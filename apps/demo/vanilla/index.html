@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Acme Store · Change delivery</title>
+    <style>
+      body { font: 16px/1.4 system-ui, sans-serif; max-width: 420px; margin: 24px auto; padding: 0 16px; color: #111; }
+      button { font: inherit; padding: 10px 14px; margin: 4px 0; border: 1px solid #111; background: #fff; border-radius: 6px; width: 100%; }
+      button.primary { background: #111; color: #fff; }
+      #log { font: 12px/1.4 ui-monospace, monospace; background: #f4f4f4; padding: 8px; white-space: pre-wrap; min-height: 3em; }
+    </style>
+  </head>
+  <body>
+    <!--
+      Spike UIC-123: a page the company already has, with no framework and its own data. It doesn't render the
+      ui-calling screen: it loads ui-calling.js and tells the agent what the user does, through the surface's events.
+      Open it with a link's token: /vanilla/?uic=<token> (a token from the order_status surface).
+      Served elsewhere: add &api=http://localhost:5173/api/ui (the event routes send no CORS headers: see the spike notes).
+    -->
+    <h1>Acme Store</h1>
+    <p id="order">Order A-1042 · arriving soon</p>
+    <button id="items">Show items</button>
+    <ul id="item-list" hidden><li>1× Wireless headphones</li><li>2× USB-C cable</li></ul>
+    <button id="reschedule" class="primary">Deliver on the 2nd slot instead</button>
+    <button id="problem">The box arrived damaged</button>
+    <button id="sdk-fail">Simulate a payment SDK error</button>
+    <button id="done">Done</button>
+    <p id="log"></p>
+
+    <script type="module">
+      import { connect } from "./ui-calling.js";
+      const log = (line) => (document.getElementById("log").textContent += line + "\n");
+
+      // The page's own data would come from the company's backend; here ui-calling's `resolve` happens to have it.
+      // ?api=<origin>/api/ui: the routes on another origin (needs CORS there).
+      const api = new URL(location.href).searchParams.get("api") ?? undefined;
+      const ui = await connect({ endpoint: api }).catch((err) => (log(`not connected: ${err.code ?? ""} ${err.message}`), undefined));
+      if (ui) {
+        const { data, surface, locale } = ui.session;
+        log(`connected: ${surface} (${locale})`);
+        const slot = data?.rescheduleOptions?.[1];
+        const run = (label, p) => p.then(() => log(`${label}: sent`), (e) => log(`${label}: ${e.code} ${e.reason ?? ""} ${e.message}`));
+
+        document.getElementById("items").onclick = () => {
+          document.getElementById("item-list").hidden = false;
+          run("viewed_items", ui.emit("viewed_items"));
+        };
+        document.getElementById("reschedule").onclick = () => run("reschedule_delivery", ui.emit("reschedule_delivery", slot));
+        document.getElementById("problem").onclick = () =>
+          run("report_problem", ui.emit("report_problem", { reason: "damaged", details: "The box was crushed" }));
+        document.getElementById("sdk-fail").onclick = () =>
+          ui.reportError(Object.assign(new Error("Card declined by issuer"), { code: "card_declined" }), "payment step").then(() => log("error: reported"));
+        document.getElementById("done").onclick = () => run("completed", ui.complete());
+      }
+    </script>
+  </body>
+</html>
