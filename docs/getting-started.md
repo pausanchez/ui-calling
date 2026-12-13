@@ -1,6 +1,6 @@
 # Getting started
 
-ui-calling is a preview (`0.1.0-preview` on npm). The contract is frozen ([what's stable](../packages/cli/GUIDE.md#whats-stable)); blocks, templates and the CLI keep growing. What it is and why: the [overview](../README.md).
+ui-calling is a preview (`0.1.0-preview` on npm). The contract is frozen; blocks, parts, templates, the files `init` writes and the CLI's messages aren't. ([What's stable](../packages/cli/GUIDE.md#whats-stable).) New to it? [Five minutes: one screen, one agent](quickstart.md). What it is and why: the [overview](../README.md).
 
 It fits when the agent's channel can't, or shouldn't, show the screen a task needs but can send a link (WhatsApp, SMS, email, a web chat), and the agent has to learn what happened on that screen to carry on. If the channel can't carry a link either, ui-calling alone doesn't solve it.
 
@@ -111,7 +111,7 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 
 ## Packages
 
-`openai`, `bedrock`, `adk`, `mcp` and `otel` are **experimental**: tested, but their API may change in any preview or minor release without a deprecation first. Every other package, and the CLI, is core. [What that means](../packages/cli/GUIDE.md#whats-stable).
+`openai`, `bedrock`, `adk`, `mcp` and `otel` are **experimental**: tested, but they may change without a deprecation. The rest are core. Both, and what's frozen: [What's stable](../packages/cli/GUIDE.md#whats-stable).
 
 | Package | What it does |
 |---|---|

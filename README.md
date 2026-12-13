@@ -37,7 +37,7 @@ Your agent is talking to a customer on WhatsApp. To process a return it needs th
 
 It writes back in the chat: "Want to send the photos later? Your progress is saved." The link, or a new one once it expires, opens at the photos. (Abandon is opt-in: nothing wakes the agent until you set `abandonAfterMs`.)
 
-That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat, a phone call), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP. Screens are React, copied into your repo, and it's self-hosted.
+That's ui-calling: tool calling lets an agent call your functions, ui-calling lets it call a screen. A screen's link works in any channel (WhatsApp, SMS, email, a web chat, a phone call), and its whole life comes back into the agent's context (opened, left, came back, each action and its outcome, errors, completed, abandoned). It works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP. Screens are React, copied into your repo; the runtime is a set of npm packages, and it's self-hosted.
 
 **On a phone call too:** with `@ui-calling/twilio`, a voice agent texts the link and hears what the caller does on the screen while they keep talking. [Recipe](packages/cli/recipes/voice-agent.md).
 
@@ -62,7 +62,7 @@ Other tools let a bot open screens. ui-calling lets your agent know what happens
 - **Failures are explained, not lost.** When an API is down or the slot is gone, the agent learns what the user tried and why it failed, and can say so in the chat.
 - **The agent never answers blind.** `summarize` tells it what the user is looking at.
 - **Typed end to end.** One `defineSurface` is the tool schema, the server's validation and the screen's types.
-- **No new platform.** It plugs into the agent you have, and the screens are yours, copied into your project as source you own and can edit (the way shadcn/ui works), not installed as a dependency.
+- **No new platform.** It plugs into the agent you have, and the screens are yours: they're copied into your project as source you own and can edit (the way shadcn/ui works). What runs them (the runtime, the routes, `useSurface`) is a dependency you install, `@ui-calling/*`.
 
 ## How it compares
 
@@ -131,12 +131,12 @@ npx ui-calling init
 npx ui-calling new shift-picker
 ```
 
-[Getting started](docs/getting-started.md) has the install command, the words the API uses, what `init` writes for Next.js, Vite, React Router and Express, the packages, and the three primitives (contract, implementation, screen). [GUIDE.md](packages/cli/GUIDE.md) has the patterns and rules, written so coding agents can follow them too.
+New to it? [Five minutes: one screen, one agent](docs/quickstart.md) takes you from an empty Next.js app to an agent that hears what you did on a screen. [Getting started](docs/getting-started.md) has the install command, the words the API uses, what `init` writes for Next.js, Vite, React Router and Express, the packages, and the three primitives (contract, implementation, screen). [GUIDE.md](packages/cli/GUIDE.md) has the patterns and rules, written so coding agents can follow them too.
 
 ## Errors reach the agent too
 
 - When something behind the screen fails (an API down when the page loads, a timeout on an action, a crash in the browser), the agent gets an `error` event that says what the user tried. It never claims an action happened.
-- The first error of each kind wakes the agent, so it can say so in the chat; retries are recorded quietly.
+- The first error with each code wakes the agent, so it can say so in the chat; retries are recorded quietly.
 - The user sees a generic message in their language, and raw error messages, which can carry secrets, stay in your server's log.
 
 Where errors come from and how to throw your own: [GUIDE.md](packages/cli/GUIDE.md#errors).
@@ -171,16 +171,7 @@ The whole model, plus persistence, languages and WhatsApp identity: [GUIDE.md](p
 
 ## What's stable
 
-The contract is frozen for the `0.1` previews: `defineSurface` and `event`, `implement` (`resolve`, `summarize`, `on`, `ctx`), `useSurface`, `createUiCalling`'s options, the HTTP routes and the events the agent reads. Changes there are additive until `1.0`; anything else comes with a deprecation first. Blocks, parts, templates, the CLI's output and the demo keep growing. [GUIDE.md](packages/cli/GUIDE.md#whats-stable) has the list.
-
-### Core and experimental packages
-
-| Tier | Packages |
-|---|---|
-| **Core** (the frozen contract, deprecation before any removal) | `@ui-calling/core`, `server`, `react`, `sqlite`, `postgres`, `twilio`, `anthropic`, `ai-sdk`, and the CLI `ui-calling` |
-| **Experimental** (tested in CI, but may change in any preview or minor release, with no deprecation first) | `@ui-calling/openai`, `bedrock`, `adk`, `mcp`, `otel` |
-
-Experimental doesn't mean untested or unmaintained: it means the maintainer doesn't yet promise their API holds still. Each one's README says so at the top. [What exactly you can rely on](packages/cli/GUIDE.md#whats-stable).
+The contract a product builds on (contracts, `implement`, `createUiCalling`, `useSurface`, the HTTP routes, what the agent reads, `UiStore`) is frozen for the `0.1` previews: until `1.0` it only changes by adding, and a removal comes with a deprecation first. Blocks, parts, templates, the files `init` writes and the CLI's messages aren't frozen. `@ui-calling/openai`, `bedrock`, `adk`, `mcp` and `otel` are experimental: tested, but they may change without a deprecation. The full list, in one place: [What's stable](packages/cli/GUIDE.md#whats-stable).
 
 ## Roadmap
 

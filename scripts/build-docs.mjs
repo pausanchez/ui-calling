@@ -50,6 +50,7 @@ const recipes = readdirSync(recipesDir).filter((f) => f.endsWith(".md") && f !==
 const pages = [
   // README's h1 is the banner image, so the home page names its title here.
   { src: "README.md", href: "index.html", nav: "Overview", title: "ui-calling", about: "What ui-calling is, when to use it, and how the loop works" },
+  { src: "docs/quickstart.md", href: "quickstart.html", nav: "5 minutes", about: "From an empty Next.js app to an agent that hears what you did on a screen" },
   { src: "docs/getting-started.md", href: "getting-started.html", nav: "Getting started", about: "Set it up in your app and open a first screen" },
   { src: "packages/cli/GUIDE.md", href: "guide.html", nav: "Guide", guide: "npx ui-calling guide", about: "Building surfaces: contracts, events, the server, the screen, testing, and what's stable" },
   { src: "docs/guarantees.md", href: "guarantees.html", nav: "Guarantees", about: "What the runtime promises when things fail, the test that checks each promise, and what isn't covered yet" },
