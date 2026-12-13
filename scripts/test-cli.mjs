@@ -675,7 +675,7 @@ try {
       }
     };
     walk("");
-    assert.equal(htmlPages.length, 18, "the site has its 18 pages");
+    assert.equal(htmlPages.length, 19, "the site has its 19 pages");
     const llms = readFileSync(join(site, "llms.txt"), "utf8");
     const llmsLinks = [...llms.matchAll(/^- \[[^\]]+\]\(([^)]+)\): \S/gm)].map((m) => m[1]);
     let mdLinks = 0;

@@ -7,7 +7,7 @@
 
 <div align="center">
 
-**[Docs](https://pausanchez.github.io/ui-calling/)** · **[Demo](#try-the-demo)** · **[Recipes](packages/cli/recipes/README.md)** · **[Guide for agents](packages/cli/GUIDE.md)**
+**[Docs](https://pausanchez.github.io/ui-calling/)** · **[Demo](#try-the-demo)** · **[Recipes](packages/cli/recipes/README.md)** · **[Guide for agents](packages/cli/GUIDE.md)** · **[For product owners](packages/cli/recipes/plan-for-failure.md)**
 
 [![npm (preview)](https://img.shields.io/npm/v/@ui-calling/core/next?label=npm%20%28preview%29&color=00785f&labelColor=10201a)](https://www.npmjs.com/package/@ui-calling/core) [![CI](https://img.shields.io/github/actions/workflow/status/pausanchez/ui-calling/ci.yml?branch=main&label=CI&labelColor=10201a)](https://github.com/pausanchez/ui-calling/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-00785f?labelColor=10201a)](LICENSE) [![Contract: frozen](https://img.shields.io/badge/contract-frozen-00785f?labelColor=10201a)](#whats-stable)
 
@@ -164,6 +164,7 @@ The whole model, plus persistence, languages and WhatsApp identity: [GUIDE.md](p
 - **Several instances.** A screen event and a user message must never run the agent at once, or it answers twice. Run every turn through `ui.turn(conversationId, fn)`: it queues turns per conversation and takes a lease in the store. That holds only across instances that reach the same store: SQLite on one machine (a cluster sharing the file), `postgresStore()` across machines. [GUIDE.md](packages/cli/GUIDE.md#persistence)
 - **Seeing what users did on the screen.** If your agent already sends its turns to OpenTelemetry (Langfuse, Logfire, Sentry, Jaeger, any OTLP backend), add `@ui-calling/otel` and spread `otelTrace()` into `createUiCalling`: the link, the user opening it minutes later, each tap, its handler and any failure appear as spans under the turn that sent the link. No OpenTelemetry yet? `onTrace` hands the same steps to your logger. [Recipe](packages/cli/recipes/trace-an-interaction.md)
 - **Changing a screen that's already open.** List the fields the agent owns in the contract's `live` and call `ui.update(contract, { conversationId }, { amount: 42 })`: the open screen shows it within a moment, through tunnels and on serverless, and a reload keeps it. On a call, the agent writes down the case while the caller watches it fill in. [Recipe](packages/cli/recipes/live-screen.md)
+- **What do I decide before launch?** If you own the product, fill in a one-page plan: what counts as success, what the agent says when the user stops or a system is down, what it must never do, the limits, and the rollout. It says what ui-calling covers and what's yours, and the demo's return screen is filled in as an example. [Plan for failure](packages/cli/recipes/plan-for-failure.md)
 - **Why the name?** Tool calling lets an agent call your functions. ui-calling lets it call a screen, and hear back from it.
 
 ## What's stable

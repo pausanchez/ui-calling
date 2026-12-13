@@ -119,7 +119,7 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 
 `UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
 
-`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back.
+`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back. `{"returnsOff":true}` is a feature flag switched off: the agent is refused `show_order_return`, while return links already sent keep working (`plan-for-failure` recipe, checked by `server/plan-check.ts`).
 
 ### End to end, in a browser
 
