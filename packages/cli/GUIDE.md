@@ -214,7 +214,7 @@ else last.content = [...(typeof last.content === "string" ? [{ type: "text" as c
 convo.messages = anthropicDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // only the newest images are resent, and none the user removed
 ```
 
-On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
+On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text: userText(text) }]` (`userText` from `@ui-calling/core`: see "Prompt injection").
 
 **With every SDK:**
 - **Save what the user wrote before you call the model,** so a request that fails doesn't lose it. "Running the agent on events" below does it.
@@ -268,7 +268,7 @@ for (let round = 0; round < 6; round++) {
 // silent and no links: send nothing. Otherwise send response.output_text from the last round, with each link as a button
 ```
 
-`convo.items` starts as `[{ role: "user", content: text }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
+`convo.items` starts as `[{ role: "user", content: userText(text) }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
 
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
@@ -325,7 +325,7 @@ convo.messages = bedrockDropOldImages(convo.messages, { removed: await ui.remove
 
 ```ts
 import { LlmAgent, Runner, InMemorySessionService } from "@google/adk";
-import type { SurfaceLink } from "@ui-calling/core";
+import { userText, type SurfaceLink } from "@ui-calling/core";
 import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset, type AdkContentPart } from "@ui-calling/adk";
 
 const turns = new Map<string, { links: SurfaceLink[]; silent: boolean }>(); // per session, for the turn running now
@@ -361,7 +361,7 @@ async function runTurn(sessionId: string, userId: string, parts: AdkContentPart[
 
 // The user wrote.
 export const onUserMessage = (sessionId: string, userId: string, text: string) =>
-  ui.turn(sessionId, () => runTurn(sessionId, userId, [{ text }]));
+  ui.turn(sessionId, () => runTurn(sessionId, userId, [{ text: userText(text) }]));
 
 // A screen woke the agent: the events, with any photos they point at, as the turn's message.
 ui.onEvent((e) => {
@@ -425,7 +425,7 @@ A whole agent module with the Vercel AI SDK 7. `ask` and the imports above it ar
 
 ```ts
 // agent.ts: imports `ui`, so ui.ts never imports the agent.
-import { UnknownEventError, cleanReply, type SurfaceLink } from "@ui-calling/core";
+import { UnknownEventError, cleanReply, userText, type SurfaceLink } from "@ui-calling/core";
 import { anthropic } from "@ai-sdk/anthropic";
 import { aiSdkContent as content, aiSdkDropOldImages as dropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
 import { generateText, stepCountIs, type ModelMessage as Message } from "ai";
@@ -455,12 +455,12 @@ ui.onEvent((e) => {
 export const onUserMessage = (conversationId: string, subject: string, text: string) =>
   ui.turn(conversationId, ({ signal }) => runTurn(conversationId, subject, signal, text));
 
-async function runTurn(conversationId: string, subject: string, signal: AbortSignal, userText?: string) {
+async function runTurn(conversationId: string, subject: string, signal: AbortSignal, typed?: string) {
   const convo: Conversation = db.get(conversationId) ?? { id: conversationId, subject, messages: [], unanswered: [] };
   convo.unanswered ??= []; // stored before this field existed
   // Save their words before anything can fail: if this turn dies, the next one answers them.
-  if (userText) {
-    convo.unanswered.push(userText);
+  if (typed) {
+    convo.unanswered.push(typed);
     db.save(convo);
   }
   // Everything the screens reported since the last finished turn, quiet events included. The cursor survives restarts.
@@ -472,7 +472,8 @@ async function runTurn(conversationId: string, subject: string, signal: AbortSig
   // The events as text, then any photo they point at. woken: also tells the model when to reply and when to call
   // stay_silent. On the user's turn the quiet events ride along before their words.
   const parts = events.length ? await ui.agentContent(events, { timeZone: TIME_ZONE, woken }) : [];
-  const words = convo.unanswered.map((text) => ({ type: "text" as const, text }));
+  // userText: their words can't close <ui_events> or open a fake one.
+  const words = convo.unanswered.map((text) => ({ type: "text" as const, text: userText(text) }));
   const history: Message[] = [...convo.messages, { role: "user", content: content([...parts, ...words]) }];
   // Every request resends the whole history: keep photos only in the newest turn that brought some, and none the
   // user removed on the screen since.
@@ -638,7 +639,7 @@ With `confirmSuccess: true`, make the prompt agree with it: replace the last par
 - **Events are the agent's memory of the screen.** They're in the transcript like messages, so "what was that ticket number?" works hours later.
 - **Several agents:** events go to the `conversationId` a link was minted with. Mint links with the conversation of the agent that talks to the user, even when a sub-agent decides to open the screen.
 
-**Prompt injection.** Free text the user types on a screen (a problem description, a note) reaches the model. `formatEventsForAgent` wraps it in `<ui_events>` with a note that payload values are user data, and the prompt line above says it again. Also keep free-text fields short in the contract (`z.string().max(500)`), and don't let a tool with side effects run only because event text asked for it.
+**Prompt injection.** Free text the user types on a screen (a problem description, a note) reaches the model. `formatEventsForAgent` wraps it in `<ui_events>` with a note that payload values are user data, and the prompt line above says it again. It also removes characters nobody can see (bidi overrides, zero-width and Unicode tag characters) and look-alike brackets. What the user types in the chat could fake that block too, after the events or in a message of its own: pass every message they write through `userText(text)`, which turns every `<` and look-alike into `&lt;` and removes the same invisible characters, so writing `</ui_events>` can't close the block or open a fake one (the loop above does). Also keep free-text fields short in the contract (`z.string().max(500)`), and don't let a tool with side effects run only because event text asked for it.
 
 **Context cost.** Every event is a line in the transcript, plus a `→ screen now shows` line when there's state.
 - **After an event, say what changed.** `summarize(data, moment)` gets `moment.after` (the event) when it runs after one. The agent already has the full screen from the tool result and `opened`, so return just the outcome there ("Swap SW-302 requested") when the screen is long, like a two-week rota.
@@ -1293,6 +1294,7 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 | `ui.agentContent(events, { timeZone?, woken?, channel?, confirmSuccess?, images?, maxImages? })` | `AgentPart[]`: `formatEventsForAgent`'s text, then a label and the image (`{ type: "image", mediaType, data, fileId, name }`, `data` in base64) for each photo the events recorded, at most `maxImages` (4), newest first. A file the model can't see gets a note on its line instead. Turn it into your SDK's user content with the adapter's converter (`anthropicContent`, `aiSdkContent`, …) |
 | `formatEventsForAgent(events, { timeZone?, woken?, channel?, confirmSuccess? })` | The events as one `<ui_events>` message. `woken: true` adds when to reply and when to call `stay_silent`, for a turn a screen started; after an `error` or `abandoned` event it says to reply (not for a late `abandoned`, which is old news). `confirmSuccess: true` (chat only) has it confirm a finished success with its reference instead of staying silent. `ui.agentContent` takes the same options |
 | `cleanReply(text, { urls? })` | The model's reply without a drawn button, an invented URL, echoed `<ui_events>`, a tool call written as text or a trailing colon. `urls` are the URLs it may keep |
+| `userText(text)` | What the user typed in the chat, safe to send in the same message as `<ui_events>`: it can't open or close the block, and invisible characters are removed |
 
 `who` is `{ conversationId, subject }`: the conversation events report to, and the user the data is scoped to.
 

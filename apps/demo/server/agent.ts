@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
-import { STAY_SILENT, cleanReply, type SurfaceLink, type ToolRun, type UiEvent } from "@ui-calling/core";
+import { STAY_SILENT, cleanReply, userText, type SurfaceLink, type ToolRun, type UiEvent } from "@ui-calling/core";
 import {
   insideServiceWindow,
   parseWhatsAppStatuses,
@@ -480,7 +480,8 @@ type UserBlock = Anthropic.Beta.BetaTextBlockParam | Anthropic.Beta.BetaImageBlo
 // reference instead of ending in stay_silent.
 export async function userContent(events: UiEvent[], turn: { woken?: boolean; text?: string }): Promise<UserBlock[]> {
   const blocks: UserBlock[] = events.length ? anthropicContent(await ui.agentContent(events, { timeZone: TIME_ZONE, woken: turn.woken, confirmSuccess: true })) : [];
-  return turn.text === undefined ? blocks : [...blocks, { type: "text", text: turn.text }];
+  // In the same message as <ui_events>: what they typed can't close the block and fake events.
+  return turn.text === undefined ? blocks : [...blocks, { type: "text", text: userText(turn.text) }];
 }
 
 /** A turn that ended with stay_silent leaves its tool_result last: the next turn's content joins that user message. */

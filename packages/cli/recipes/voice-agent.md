@@ -40,7 +40,7 @@ import { createServer } from "node:http";
 import Anthropic from "@anthropic-ai/sdk";
 import express from "express";
 import { WebSocketServer } from "ws";
-import { STAY_SILENT, type Who } from "@ui-calling/core";
+import { STAY_SILENT, userText, type Who } from "@ui-calling/core";
 import { anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
@@ -185,7 +185,7 @@ wss.on("connection", (ws) => {
   /** The caller's turn: what happened on the screen since the agent last looked, their words, then one reply per round of tool calls. */
   async function answer(text: string) {
     const events = (await screen?.unseen()) ?? "";
-    history.push({ role: "user", content: events ? `${events}\n\n${text}` : text });
+    history.push({ role: "user", content: events ? `${events}\n\n${userText(text)}` : userText(text) });
     for (let round = 0; ; round++) {
       const reply = relay.reply();
       const blocks = await model(history, false, reply);
@@ -634,7 +634,7 @@ import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropi
 ```ts
   async function answer(text: string) {
     const parts = (await screen?.unseenContent()) ?? []; // changed: unseenContent(), not unseen(); [] when nothing is new
-    history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text }] }); // changed
+    history.push({ role: "user", content: [...anthropicContent(parts), { type: "text", text: userText(text) }] }); // changed
     for (let round = 0; ; round++) {
       const reply = relay.reply();
       const blocks = await model(history, false, reply);
