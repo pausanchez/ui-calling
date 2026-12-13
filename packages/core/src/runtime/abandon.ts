@@ -41,15 +41,40 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
    * agent reads (abandoned, then the action) is what happened. Returns the action's end. Bookkeeping only: if the store
    * fails here the action still runs, as it did before.
    */
+  /**
+   * The gate, waiting for it a little: a check holds it for a few store calls. Past ~1 s (a check stalled, or its
+   * instance died with it: stale after 10 s), undefined, and the caller goes on without it. On a store without claims
+   * it's held in this process only, like the other in-process fallbacks.
+   */
+  async function waitForGate(sessionId: string) {
+    let own = await gate(sessionId);
+    for (let wait = 10; !own && wait <= 320; wait *= 2) {
+      await new Promise((r) => setTimeout(r, wait));
+      own = await gate(sessionId);
+    }
+    return own;
+  }
+
+  /**
+   * Finish the screen: `completed` from whatever state it's in now, never with a blind write. Under the gate, so an
+   * abandon being written lands before it: the agent never reads "abandoned" after "completed".
+   */
+  async function complete(sessionId: string) {
+    const own = abandonMs((await store.getSession(sessionId))?.surface ?? "") ? await waitForGate(sessionId).catch(() => undefined) : undefined;
+    try {
+      for (let i = 0; i < 5; i++) {
+        const now = (await store.getSession(sessionId))?.status;
+        if (!now || now === "completed" || (await moveSession(sessionId, now, { status: "completed" }))) return;
+      }
+    } finally {
+      await own?.release();
+    }
+  }
+
   async function startAction(session: UiSession): Promise<(() => Promise<void>) | undefined> {
     if (session.status !== "opened" || !abandonMs(session.surface)) return;
     try {
-      let own = await gate(session.id);
-      // A check holds it for a few store calls: wait for it, briefly. Past that, go on without it.
-      for (let i = 0; !own && i < 25; i++) {
-        await new Promise((r) => setTimeout(r, 20));
-        own = await gate(session.id);
-      }
+      const own = await waitForGate(session.id);
       try {
         if (!(await moveSession(session.id, "opened", { actingAt: new Date().toISOString() }))) return;
         if ((await count(session, "acting", 1)) === undefined) return;
@@ -78,20 +103,24 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
    * how long to wait before checking again when the user is still within the time, or undefined when there's nothing to watch.
    */
   async function checkAbandon(sessionId: string): Promise<number | "abandoned" | undefined> {
-    const first = await store.getSession(sessionId);
-    if (!first || first.status !== "opened" || !abandonMs(first.surface)) return;
+    // Without the gate first: most checks find the user finished or still within the time, and lock nothing.
+    const due = await judge(sessionId, false);
+    if (due !== "due") return due;
     // Another check, or an action starting: try again shortly.
     const own = await gate(sessionId);
     if (!own) return 250;
     try {
-      return await checkHeld(sessionId);
+      return await judge(sessionId, true);
     } finally {
       await own.release();
     }
   }
 
-  async function checkHeld(sessionId: string): Promise<number | "abandoned" | undefined> {
-    // Read again under the gate: what it says now holds until the move below.
+  /** Whether the screen is abandoned. Unlocked, "due" when it looks so; under the gate, it records it. */
+  async function judge(sessionId: string, locked: false): Promise<number | "due" | undefined>;
+  async function judge(sessionId: string, locked: true): Promise<number | "abandoned" | undefined>;
+  async function judge(sessionId: string, locked: boolean): Promise<number | "due" | "abandoned" | undefined> {
+    // Under the gate, what this read says holds until the move below.
     const session = await store.getSession(sessionId);
     if (!session || session.status !== "opened") return;
     const after = abandonMs(session.surface);
@@ -127,6 +156,7 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     const idle = Date.now() - lastActive;
     if (idle < after) return after - idle;
     // Found long after it happened: still recorded, the link expired or not, but too late to be worth waking for.
+    if (!locked) return "due";
     const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
@@ -263,5 +293,5 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     return { abandoned };
   }
 
-  return { abandonMs, startAction, checkAbandon, watchAbandon, restore, sweep };
+  return { abandonMs, startAction, complete, checkAbandon, watchAbandon, restore, sweep };
 }

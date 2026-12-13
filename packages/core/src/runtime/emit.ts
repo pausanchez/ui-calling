@@ -19,7 +19,7 @@ type Files = ReturnType<typeof createFiles>;
 export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
-  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "complete"> &
   Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
     hasClaims: boolean;
     claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -54,7 +54,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction,
+    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, complete,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
@@ -178,14 +178,7 @@ export function createEmit(
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
-      // Only from the state it's in now, read again each time: a blind write could undo an abandon being recorded or
-      // be undone by one (a store without updateSessionIf), and a finished screen never goes back.
-      if (t === "completed") {
-        for (let i = 0; i < 5; i++) {
-          const now = (await store.getSession(session.id))?.status;
-          if (!now || now === "completed" || (await moveSession(session.id, now, { status: "completed" }))) break;
-        }
-      }
+      if (t === "completed") await complete(session.id);
       try {
         session = (await store.getSession(session.id))!;
         // On first open, capture what the user is looking at: data may have changed since the link was sent.
@@ -221,8 +214,6 @@ export function createEmit(
     // Own keys only: "constructor" or "__proto__" aren't events.
     const def = Object.hasOwn(impl.surface.events, type) ? impl.surface.events[type] : undefined;
     if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
-    // From here the user is acting: an abandon check waits until the action ends (in emitEvent's finally).
-    held.endAction = await startAction(session);
     const parsed = def.payload.safeParse(rawPayload);
     if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
     const payload = def.files?.length ? withFileIds(session, def.files, parsed.data) : parsed.data;
@@ -281,6 +272,9 @@ export function createEmit(
       await own?.release();
       throw err;
     }
+    // The handler runs from here: an abandon check waits until the action ends (in emitEvent's finally). Not before:
+    // a request refused above (a bad payload, over the limit, a repeat) isn't the user acting.
+    held.endAction = await startAction(session);
     const handler = impl.on?.[type as never] as ((p: unknown, c: SurfaceContext) => Promise<unknown>) | undefined;
     let data: unknown;
     const started = Date.now();

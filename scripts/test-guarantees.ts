@@ -2299,6 +2299,29 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     assert.ok(!(await s.ui.events("abandon-overlap")).some((e) => e.type === "abandoned"));
   });
 
+  await check(`${name}: a completed that arrives while the abandon is being written is recorded after it, never before`, async () => {
+    // The abandon's write takes a while (a slow pool, a stalled event loop): `completed` must wait for it.
+    const inner = (await fresh()).store;
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop !== "appendEvent") return typeof v === "function" ? v.bind(target) : v;
+        return async (e: Parameters<typeof target.appendEvent>[0]) => {
+          if (e.type === "abandoned") await wait(120);
+          return target.appendEvent(e);
+        };
+      },
+    });
+    const s = bootLive(store, options({ ttlSeconds: 60 }));
+    const { token, sessionId } = await s.link("abandon-slow-write");
+    await s.ui.emit(token, "opened", {});
+    await wait(60);
+    await Promise.all([s.ui.sweep(), wait(30).then(() => s.ui.emit(token, "completed", {}))]);
+    const types = (await s.ui.events("abandon-slow-write")).map((e) => e.type);
+    assert.ok(!types.includes("abandoned") || types.indexOf("abandoned") < types.indexOf("completed"), types.join(", "));
+    assert.equal((await store.getSession(sessionId))?.status, "completed");
+  });
+
   await check(`${name}: a finish and an abandon check at the same moment never leave "abandoned" after the finish, or a finished screen abandoned`, async () => {
     for (const [how, store] of [["", (await fresh()).store], [" (no updateSessionIf)", without(slow((await fresh()).store), "updateSessionIf")]] as const) {
       const s = bootLive(store, options({ ttlSeconds: 60 }));
@@ -2471,7 +2494,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     await wait(100);
     reads = 0;
     assert.equal((await s.ui.sweep()).abandoned, 1);
-    assert.equal(reads, 1, "one read of the log, however many questions the check asks");
+    // Two: once unlocked, and once more under the lock because the abandon was due (UIC-151). Never one per question.
+    assert.equal(reads, 2, "one read of the log per pass, however many questions the check asks");
     assert.deepEqual(await abandonedOf(s.ui, "no-find"), [{ wake: true, late: false }]);
   });
 
