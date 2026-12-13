@@ -14,10 +14,6 @@ function retryDelay(failures: number) {
 const RETRY_FIRST_MS = 1000;
 const RETRY_MAX_MS = 5 * 60_000;
 
-/**
- * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
- * restart, and by `ui.sweep()` from a cron where no process stays alive.
- */
 /** How long an action whose instance died (it never ended its count) still keeps a screen from being abandoned. */
 const ACTING_STALE_MS = 60_000;
 /** The lock a check and an action's start take, so a check either sees the action or decides before it began. */
@@ -28,6 +24,10 @@ type AbandonDeps = {
   count(session: UiSession, counter: SessionCounter, by: number): Promise<number | undefined>;
 };
 
+/**
+ * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
+ * restart, and by `ui.sweep()` from a cron where no process stays alive.
+ */
 export function createAbandon({ opts, store, impls, time, moveSession, record, trace }: RuntimeContext, { claimKey, count }: AbandonDeps) {
   /** The gate, held for a few store calls at most: gone stale in 10 s if its holder died. */
   async function gate(sessionId: string) {
@@ -36,13 +36,7 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
   }
 
   /**
-   * The user started an action: count it while its handler runs, so no check calls them gone meanwhile (UIC-151).
-   * Under the gate: a check either sees the count, or moved the screen to `abandoned` before it, and then the order the
-   * agent reads (abandoned, then the action) is what happened. Returns the action's end. Bookkeeping only: if the store
-   * fails here the action still runs, as it did before.
-   */
-  /**
-   * The gate, waiting for it a little: a check holds it for a few store calls. Past ~1 s (a check stalled, or its
+   * The gate, waiting for it a little: a check holds it for a few store calls. Past ~0.6 s (a check stalled, or its
    * instance died with it: stale after 10 s), undefined, and the caller goes on without it. On a store without claims
    * it's held in this process only, like the other in-process fallbacks.
    */
@@ -71,6 +65,13 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     }
   }
 
+  /**
+   * The user started an action: count it while its handler runs, so no check calls them gone meanwhile (UIC-151).
+   * Under the gate: a check either sees the count, or moved the screen to `abandoned` before it: then the agent reads
+   * "abandoned", then the action, the order in which the server saw them (a tap still on its way when the check
+   * decided counts as after). Returns the action's end. Bookkeeping only: if the store
+   * fails here the action still runs, as it did before.
+   */
   async function startAction(session: UiSession): Promise<(() => Promise<void>) | undefined> {
     if (session.status !== "opened" || !abandonMs(session.surface)) return;
     try {
