@@ -32,7 +32,8 @@ export function anthropicTools(ui: UiCalling, filter?: (toolName: string) => boo
  * Run one `tool_use` block from a manual loop. Returns the `tool_result` block to send back and the
  * run: deliver `run.link` when `run.ok`, and send nothing this turn when `run.silent`. Failures come back
  * as `is_error` results, never throws.
- * Pass the `filter` you gave `anthropicTools`, so a tool the model wasn't offered is refused.
+ * Pass your `filter` here, so a tool it excludes is refused. Give it to `anthropicTools` too only if the list may
+ * change mid-conversation: that rewrites the cached prompt, and models that keep their reasoning reject it.
  */
 export async function anthropicToolResult(
   ui: UiCalling,

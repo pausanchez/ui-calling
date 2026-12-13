@@ -158,6 +158,7 @@ In the loops below, `convo` is the conversation you store, already ending in the
 const links: SurfaceLink[] = [];
 const runner = client.beta.messages.toolRunner({
   model: "claude-opus-5-5", max_tokens: 16000, messages: convo.messages, // Anthropic.Beta.BetaMessageParam[]
+  cache_control: { type: "ephemeral" }, // see "Prompt caching"
   tools: anthropicRunnableTools(ui, { conversationId, subject }, { onLink: (l) => links.push(l) }),
 });
 const final = await runner;
@@ -172,13 +173,14 @@ convo.messages = said.some((b) => b.type === "text") ? [...rounds, { role: "assi
 **Anthropic SDK, manual loop** (`client.messages.create` in your own loop): `anthropicTools(ui, filter?)` for `tools`, and `anthropicToolResult(ui, block, who, filter?)` for each `tool_use`. It returns `{ result, run }`: send `result` back, deliver `run.link` when `run.ok`. It never throws. `woken` goes to both, on every turn: see "A woken turn may say nothing" below.
 
 ```ts
-const filter = (name: string) => true;   // e.g. only show_link_account until the user is known; same for both calls
+const filter = (name: string) => true;   // e.g. only show_link_account until the user is known: refused when called, the list stays whole
 const links: SurfaceLink[] = [];
 let silent = false;
 for (let round = 0; round < 6; round++) {
   const reply = await client.messages.create({
     model: "claude-opus-5-5", max_tokens: 16000, system: SYSTEM_PROMPT,
-    messages: convo.messages, tools: anthropicTools(ui, filter, { woken }), // messages: Anthropic.MessageParam[]
+    cache_control: { type: "ephemeral" }, // caches tools, system prompt and history: see "Prompt caching"
+    messages: convo.messages, tools: anthropicTools(ui, undefined, { woken }), // messages: Anthropic.MessageParam[]
   });
   if (reply.stop_reason !== "tool_use") {
     // A reply cut short can hold a tool call that never ran: the next request is refused if it's in the history.
@@ -379,7 +381,7 @@ ui.onEvent((e) => {
 
 **Any MCP client** (`@ui-calling/mcp`): `createUiCallingMcpServer(ui, { who: (extra) => … })`, connected to any transport. MCP knows nothing of your end user, so `who` derives the user from the request (e.g. `extra.authInfo`).
 
-**Only some surfaces for this agent:** every adapter takes a `filter`, e.g. `anthropicRunnableTools(ui, who, { filter: (name) => name !== "show_link_account" })`; `adkToolset`'s also gets the tool context, `(name, ctx) => …`. The OpenAI, Bedrock and `anthropicTools` helpers take it as their second argument, and the helpers that run a call (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `bedrockToolResult`, `ui.runTool`) as their last: pass the same one, so a tool the model wasn't offered is refused. Use it to offer a sign-in surface until the user is identified, and the rest after.
+**Only some surfaces for this agent:** every adapter takes a `filter`, e.g. `anthropicRunnableTools(ui, who, { filter: (name) => name !== "show_link_account" })`; `adkToolset`'s also gets the tool context, `(name, ctx) => …`. The OpenAI, Bedrock and `anthropicTools` helpers take it as their second argument, and the helpers that run a call (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `bedrockToolResult`, `ui.runTool`) as their last: pass the same one, so a tool the model wasn't offered is refused. Use it to offer a sign-in surface until the user is identified, and the rest after. With Claude models that keep their reasoning, or to keep the prompt cached, give it to the run helper alone: the list stays whole and what it excludes is refused (see "Prompt caching").
 
 **Anything else:** `ui.tools()` gives JSON Schema tools, and `ui.runTool(name, input, who, filter?)` returns `{ ok, content, link }` (or `{ ok: true, silent: true, reason }` for `stay_silent`). `content` is what goes back to the model, and errors come back as results, not exceptions.
 
@@ -554,6 +556,7 @@ async function ask(messages: Message[], who: { conversationId: string; subject: 
   for (let round = 0; round < 6; round++) {
     const reply = await client.messages.create({
       model: "claude-opus-5-5", max_tokens: 16000, system: SYSTEM_PROMPT,
+      cache_control: { type: "ephemeral" }, // see "Prompt caching"
       messages: [...messages, ...turn.added], tools: anthropicTools(ui, undefined, { woken: turn.woken }),
     }, { signal });
     if (reply.stop_reason !== "tool_use") {
@@ -645,6 +648,12 @@ With `confirmSuccess: true`, make the prompt agree with it: replace the last par
 - **Don't repeat the payload.** Each domain event shows its payload as JSON after `describe` (empty ones are left out). When `describe` already quotes it, set `includePayload: false` on the event.
 - **Filter events you don't use** before formatting them (for example `left` and `returned`). In long conversations, summarize old events like any other old messages.
 - **Times carry their zone.** `formatEventsForAgent(events, { timeZone: "Europe/Madrid" })` writes `25 Nov 17:04:35 CET`; without it, UTC. Use the zone the rest of your prompt uses.
+
+**Prompt caching.** Every round of the loop resends the tools, the system prompt and the whole history, so cache them: it's usually the easiest saving in an agent's bill. With the Anthropic SDK, `cache_control: { type: "ephemeral" }` on the request (as in the loops above) caches everything up to the last block and moves forward as the conversation grows. A request within 5 minutes of the last reads it for a small fraction of the input price; writing it costs about a quarter more than plain input. Rounds of one turn always land within that; a user who comes back from a screen later may not: `{ type: "ephemeral", ttl: "1h" }` keeps it an hour, for writes at twice the input price. `reply.usage.cache_read_input_tokens` shows it working; under the model's minimum (512 tokens on current models) nothing is cached. The cache is a prefix in the order tools, system prompt, messages: one byte that changes invalidates everything after it. So:
+- **Keep the system prompt the same on every turn.** Facts that change (the user's orders, whether they're linked yet) go in a message, like the demo's `<context>` block. A system prompt written once per conversation is fine; one rebuilt each turn with a timestamp in it is never read from the cache.
+- **Keep the tool list the same.** Pass `woken` on every turn, so `stay_silent` is always in it. A `filter` given to `anthropicTools` rewrites the start of the prompt each time its answer changes: give it to `anthropicToolResult` alone, which refuses what it excludes, and say in the prompt which tools need what.
+- **Only ever add after what was sent.** ui-calling's own context does: events and their `→ screen now shows` lines go after the last message the model saw. `anthropicDropOldImages` changes old messages when it trims a photo, so the cache is written again from there, once.
+- **Other SDKs:** OpenAI caches long prefixes on its own; Bedrock and the AI SDK take their own cache marker. The same rules apply.
 
 ## What a link's states mean
 

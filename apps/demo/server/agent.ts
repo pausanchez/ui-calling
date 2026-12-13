@@ -571,6 +571,9 @@ async function runClaude(c: Conversation, woken: boolean, signal: AbortSignal) {
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
       output_config: { effort: "low" },
+      // Caches tools, system prompt and history up to the last block: the next step, or a turn within 5 minutes, reads
+      // it for a fraction of the input price. What changes (<context>, <ui_events>) is always appended after it.
+      cache_control: { type: "ephemeral" },
       system: SYSTEM_PROMPT,
       tools,
       messages: c.messages,
