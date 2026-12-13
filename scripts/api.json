@@ -108,10 +108,12 @@
     "validateTwilioSignature"
   ],
   "@ui-calling/twilio/voice": [
+    "answeredBy",
     "callSubject",
     "conversationRelay",
     "conversationRelayTwiml",
     "heardText",
+    "machineTwiml",
     "speakScreenEvents",
     "startCall"
   ],

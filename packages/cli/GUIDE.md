@@ -917,6 +917,18 @@ What changes from a chat:
 - **Latency is the product.** The caller hears silence until the first sentence is ready: pick a fast model, keep thinking off or low, and stream. Under 1.5 s from the end of their words to the agent's voice feels like a conversation.
 - **Check the signature on the webhook and on the WebSocket.** `validateTwilioSignature(authToken, url, params, header)` from `@ui-calling/twilio`, with the public URL Twilio called (behind a tunnel, not the one your server sees). The WebSocket ConversationRelay opens carries the header too: validate its `wss://` URL with no params, and close the socket if it fails.
 
+### Calling them
+
+`startCall(credentials, { to, from, url, statusCallback })` from `@ui-calling/twilio/voice` places the call; Twilio requests `url`, your voice webhook, when it's answered, and the rest is the same call. What a placed call adds:
+
+- **Voicemail picks up like a person.** Twilio reports a call the voicemail answered as answered, so the agent would talk to the recording. Two options keep it from happening:
+  - `ringSeconds` (default 15, Twilio's `Timeout`): it rings that long and ends as "no-answer". Carriers send an unanswered call to voicemail after about 20 s, and Twilio can add up to 5 s of its own: a longer ring reaches it.
+  - `machineDetection` (off by default): Twilio listens to whoever answered before requesting your webhook, and says what it heard in the form. `answeredBy(form)` reads it: "human", "machine", "fax", "unknown" (Twilio couldn't tell in time), or `undefined` with detection off. For a machine, answer `machineTwiml()` instead of `conversationRelayTwiml()`: the call hangs up and the agent never starts. `"hang-up"` (Twilio's `Enable`) decides as soon as it can; `"leave-message"` (`DetectMessageEnd`) waits for the end of a voicemail's greeting, so `machineTwiml({ message, language })` is said onto the recording. It catches what `ringSeconds` can't: a rejected call can go to voicemail at once. The person who answers waits a second or two in silence while it decides, Twilio charges for it, and it can mistake a person for a machine. Synchronous on purpose (no `AsyncAmd`): the agent never starts and has nothing to undo.
+- **Tell your page how it went.** Keep a state per call SID: `statusCallback` gets `CallStatus` "no-answer" (nobody picked up within `ringSeconds`, or they rejected it), "busy", "failed" or "completed"; your webhook learns "machine" from `answeredBy` (keep it when "completed" follows). Your page reads it, so a judge or customer who didn't pick up sees "no answer" and can ask again.
+- **The subject is the person called.** On a placed call Twilio's `from` is your number: `callSubject(setup)` uses `to` when `setup.direction` is outbound, so the link is texted to them.
+- **Never dial from an open endpoint.** A route that calls any number it's given is a phone bill anyone can run up: put it behind your sign-in, a limit per person, and the countries you serve.
+- **Check it without a phone.** `fakeTwilioApi()` from `@ui-calling/twilio/testing` takes `startCall`'s calls (`{ fetch }`, as for `sendSms`) and plays each outcome: `calls[i].answer()` (a person, as `simulateCall`), `answerByMachine()` (a voicemail, with `AnsweredBy` when you asked for detection) and `unanswered("no-answer" | "busy" | "failed")`, each posting to your `statusCallback` as Twilio would. The recipe `voice-agent` has the server and the check.
+
 ## Errors
 
 When something behind the screen fails, the agent hears about it as an `error` event. It never claims an action happened, and it can pick up the conversation from there.

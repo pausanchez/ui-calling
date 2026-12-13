@@ -46,7 +46,7 @@ import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
 import { sendSms } from "@ui-calling/twilio/sms";
 import { fakeTwilioApi } from "@ui-calling/twilio/testing";
-import { callSubject, conversationRelay, conversationRelayTwiml, speakScreenEvents, type RelayReply, type ScreenEvents, type ScreenEventsTurn } from "@ui-calling/twilio/voice";
+import { answeredBy, callSubject, conversationRelay, conversationRelayTwiml, machineTwiml, speakScreenEvents, startCall, type RelayReply, type ScreenEvents, type ScreenEventsTurn } from "@ui-calling/twilio/voice";
 import { ui } from "./ui.ts"; // init --deliver sms: the model is told the link goes by text and never sees the URL
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -58,13 +58,14 @@ const credentials: TwilioCredentials = { accountSid: process.env.TWILIO_ACCOUNT_
 const LANGUAGE = "es-ES";
 const locale = LANGUAGE.startsWith("es") ? "es" : "en";
 export const MESSAGES = {
-  en: { greeting: "Hi, how can I help?", opening: "I'm texting you a link so you can do it on the screen.", sent: "It's on its way: open it whenever you like.", noSms: "I can't text you the link, sorry. I'll help you over the phone.", ack: "I see it on my side, thanks.", listening: "Okay, I'm listening.", recall: "What were you saying?", said: "I said:" },
-  es: { greeting: "Hola, ¿en qué te ayudo?", opening: "Te mando un enlace por SMS para que lo hagas en la pantalla.", sent: "Ya te lo he enviado: ábrelo cuando quieras.", noSms: "No puedo mandarte el enlace, lo siento. Te ayudo por teléfono.", ack: "Ya lo veo en mi pantalla, gracias.", listening: "Vale, te escucho.", recall: "¿Qué me decías?", said: "Te decía:" },
+  en: { voicemail: "Hi, this is the assistant returning your call. Ask for another call whenever suits you.", greeting: "Hi, how can I help?", opening: "I'm texting you a link so you can do it on the screen.", sent: "It's on its way: open it whenever you like.", noSms: "I can't text you the link, sorry. I'll help you over the phone.", ack: "I see it on my side, thanks.", listening: "Okay, I'm listening.", recall: "What were you saying?", said: "I said:" },
+  es: { voicemail: "Hola, soy el asistente: te llamaba como pediste. Pide otra llamada cuando te vaya bien.", greeting: "Hola, ¿en qué te ayudo?", opening: "Te mando un enlace por SMS para que lo hagas en la pantalla.", sent: "Ya te lo he enviado: ábrelo cuando quieras.", noSms: "No puedo mandarte el enlace, lo siento. Te ayudo por teléfono.", ack: "Ya lo veo en mi pantalla, gracias.", listening: "Vale, te escucho.", recall: "¿Qué me decías?", said: "Te decía:" },
 }[locale];
 const SYSTEM = `You are a phone agent. Reply in one or two short sentences to be spoken: no lists, links or markdown; say amounts and dates in words. Being interrupted is normal: carry on from what the caller heard. Speak ${LANGUAGE}.`;
 
-// Without Twilio credentials, texts go to a fake Twilio and the console instead: the check reads them there.
-export const texts = fakeTwilioApi({ onMessage: (sms) => console.log(`[sms to ${sms.to}] ${sms.body}`) });
+// Without Twilio credentials, texts and calls go to a fake Twilio (texts to the console too): the check reads them
+// there and plays each call's outcome, signed with your Auth Token as Twilio would.
+export const texts = fakeTwilioApi({ authToken: AUTH_TOKEN, onMessage: (sms) => console.log(`[sms to ${sms.to}] ${sms.body}`) });
 const twilioFetch: { fetch?: typeof fetch } = process.env.TWILIO_ACCOUNT_SID ? {} : { fetch: texts.fetch };
 if (!AUTH_TOKEN) console.warn("TWILIO_AUTH_TOKEN isn't set: anyone can call this agent. Set it before you give Twilio this address.");
 
@@ -90,7 +91,39 @@ if (process.env.NODE_ENV === "production") {
 app.post("/voice", express.urlencoded({ extended: false }), async (req, res) => {
   const signature = req.get("x-twilio-signature");
   if (AUTH_TOKEN && !(await validateTwilioSignature(AUTH_TOKEN, `${PUBLIC_URL}/voice`, req.body, signature))) return void res.sendStatus(403);
+  // On a call callPerson placed, Twilio says who answered (none on a call to you). A voicemail never gets the agent:
+  // leave the message and hang up. "unknown" (Twilio couldn't tell in time) gets the agent: hanging up on a person is worse.
+  const by = answeredBy(req.body);
+  if (by) placed.set(req.body.CallSid, by === "machine" || by === "fax" ? "machine" : "in-progress");
+  if (by === "machine" || by === "fax") return void res.type("text/xml").send(machineTwiml({ message: MESSAGES.voicemail, language: LANGUAGE }));
   res.type("text/xml").send(conversationRelayTwiml({ url: `${PUBLIC_URL.replace(/^http/, "ws")}/ws`, language: LANGUAGE, welcomeGreeting: MESSAGES.greeting }));
+});
+
+// Calling them instead: how each call placed went, for your page to show ("ringing", "no-answer", "busy", "failed",
+// "machine", "in-progress", "completed"). Keep it in your database if the page is served from another instance.
+export const placed = new Map<string, string>();
+/**
+ * Call `to` and connect them to this agent. Call it from your own route, behind your sign-in and a limit per
+ * person: an open endpoint that dials any number is a bill anyone can run up.
+ */
+export async function callPerson(to: string) {
+  const { sid } = await startCall(
+    credentials,
+    // Rings 15 s (ringSeconds), then "no-answer", before the carrier's voicemail picks up; a voicemail that answers
+    // sooner (a rejected call) is caught by machineDetection, and /voice leaves the message.
+    { to, from: NUMBER, url: `${PUBLIC_URL}/voice`, statusCallback: `${PUBLIC_URL}/call-status`, machineDetection: "leave-message" },
+    twilioFetch,
+  );
+  placed.set(sid, "ringing");
+  return sid;
+}
+// Twilio posts each placed call's end here: signed like /voice.
+app.post("/call-status", express.urlencoded({ extended: false }), async (req, res) => {
+  const signature = req.get("x-twilio-signature");
+  if (AUTH_TOKEN && !(await validateTwilioSignature(AUTH_TOKEN, `${PUBLIC_URL}/call-status`, req.body, signature))) return void res.sendStatus(403);
+  // A voicemail's call "completes" too: keep "machine".
+  if (placed.get(req.body.CallSid) !== "machine") placed.set(req.body.CallSid, req.body.CallStatus);
+  res.sendStatus(204);
 });
 
 export const server = createServer(app);
@@ -292,6 +325,7 @@ server.listen(PORT, () => console.log(`Voice agent on ${PUBLIC_URL}: point your 
 Run it with `npx tsx server/voice.ts`. Then point your number's voice webhook at `PUBLIC_URL/voice` (a tunnel in development), with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER` and `ANTHROPIC_API_KEY` set. What each part does:
 
 - **`/voice`** answers with TwiML. Twilio posts a form, so `express.urlencoded()` parses it on that route only: the screens' API reads the raw body and must come before any body parser. `conversationRelayTwiml` turns on speaker events, which the relay needs to know who is speaking, and `ignoreBackchannel` (Twilio's default is off), so a "vale" while the agent speaks doesn't cut it off.
+- **Calling them.** `callPerson(to)` places the call with `startCall`: it rings 15 s (`ringSeconds`) and ends as "no-answer", since carriers send an unanswered call to voicemail after about 20 s. A rejected call can reach voicemail at once, so `machineDetection: "leave-message"` has Twilio listen before it requests `/voice`, and tell it who answered (`answeredBy(req.body)`): a voicemail gets `machineTwiml({ message })` after its beep, never the agent. `placed` keeps each call's state for your page: `/call-status` gets "no-answer", "busy", "failed" or "completed" from Twilio, `/voice` sets "machine". The person waits a second or two in silence while Twilio decides; leave detection out (and the cost Twilio charges for it) if your calls go to people who expect them on a line with no voicemail. `callSubject(setup)` is the person called on these calls (`to`), not your number.
 - **Signatures, on both.** The webhook is signed for the URL Twilio called, with its form; the WebSocket handshake for its `wss://` URL, with no params. The server refuses a bad one before upgrading. Without `TWILIO_AUTH_TOKEN` it checks nothing and warns: set it before Twilio has the address.
 - **One message per round, text and tool calls together.** The API wants a reply's text and its `tool_use` blocks in one assistant message, and their `tool_result`s in the next one. Each round streams into a new `relay.reply()`, the follow-up after a tool call too; it queues behind the reply still playing, so the agent never cuts its own sentence.
 - **Four rounds at most.** If every round calls a tool, the turn ends on their results, which the API accepts, and the model answers them on the caller's next turn. Raise it if your agent chains more tools.
@@ -361,7 +395,7 @@ process.env.PORT = String(port);
 process.env.PUBLIC_URL = `http://localhost:${port}`;
 process.env.TWILIO_AUTH_TOKEN = "check"; // signed and checked as Twilio would
 delete process.env.TWILIO_ACCOUNT_SID; // texts go to the fake Twilio, never to a phone
-const { server, texts, MESSAGES } = await import("./voice.ts");
+const { server, texts, MESSAGES, callPerson, placed } = await import("./voice.ts");
 if (!server.listening) await new Promise((resolve) => server.once("listening", resolve));
 
 const webhook = `http://localhost:${port}/voice`;
@@ -457,7 +491,25 @@ console.log(`agent, number withheld: ${await withheld.say("Quiero cambiar la hor
 assert.equal(texts.messages.length, sent);
 await withheld.hangUp();
 
-console.log("ok: the call, the SMS, the page, the screen's comment, interruptions, a refused SMS and a withheld number");
+// Calling them: nobody picks up, a voicemail picks up, a person picks up. The fake Twilio plays each outcome.
+const noAnswer = await callPerson("+34600000002");
+await texts.calls.at(-1)!.unanswered(); // rang ringSeconds (Timeout 15) with nobody there
+assert.equal(placed.get(noAnswer), "no-answer");
+const toVoicemail = await callPerson("+34600000002");
+assert.equal(texts.calls.at(-1)!.params.Timeout, "15");
+const voicemail = await texts.calls.at(-1)!.answerByMachine();
+assert.ok(!voicemail.connected, "the agent never talks to a voicemail");
+assert.deepEqual(voicemail.said, [MESSAGES.voicemail]);
+assert.equal(placed.get(toVoicemail), "machine");
+const toPerson = await callPerson("+34600000002");
+const person = await texts.calls.at(-1)!.answer({ quietMs });
+assert.equal(placed.get(toPerson), "in-progress");
+console.log(`agent, calling them: ${await person.say("Quiero cambiar la hora de mi visita")}`);
+assert.equal(texts.messages.at(-1)!.to, "+34600000002", "the link goes to the person called, not to our number");
+await person.hangUp();
+assert.equal(placed.get(toPerson), "completed");
+
+console.log("ok: the call, the SMS, the page, the screen's comment, interruptions, a refused SMS, a withheld number, and calls placed: no answer, a voicemail and a person");
 server.close();
 process.exit(0);
 ```
@@ -478,9 +530,10 @@ What you have, in full (the comments in `node_modules/@ui-calling/twilio/dist/te
 
 | | |
 |---|---|
-| `simulateCall({ … })` | `webhook` (required), `authToken` (sign as Twilio; leave out for no signature), `from` (default `"+34600000001"`; `"anonymous"` is withheld), `to`, `callSid`, `lang` (default the TwiML's `language`, else `"en-US"`), `msPerChar` (default 5), `quietMs` (default 1000), `onMessage(msg, direction)` |
+| `simulateCall({ … })` | `webhook` (required), `authToken` (sign as Twilio; leave out for no signature), `from` (default `"+34600000001"`; `"anonymous"` is withheld), `to`, `callSid`, `direction` (default `"inbound"`), `answeredBy` (Twilio's `AnsweredBy`), `lang` (default the TwiML's `language`, else `"en-US"`), `msPerChar` (default 5), `quietMs` (default 1000), `onMessage(msg, direction)` |
 | the call | `say(text, { timeoutMs })` and `interrupt(text, { timeoutMs })` resolve with the agent's answer, or `""` after `timeoutMs` (default 15 s); `listen({ timeoutMs })` the same for words it says unasked; `speaking()`; `hangUp()`; `heard` (every segment played, greeting first); `setup`; `twiml` |
-| `fakeTwilioApi({ onMessage })` | `fetch` (pass it as `sendSms(credentials, sms, { fetch })`), `messages` (each `{ to, from, body }`), `fail` (set `{ status, code, message }` to refuse texts, e.g. code 21408) |
+| `fakeTwilioApi({ onMessage, authToken })` | `fetch` (pass it as `sendSms(credentials, sms, { fetch })` or `startCall(credentials, call, { fetch })`), `messages` (each `{ to, from, body }`), `calls` (each `startCall`: `sid`, `to`, `from`, `url`, `statusCallback`, `params` as sent), `fail` (set `{ status, code, message }` to refuse texts, e.g. code 21408); `authToken` signs what the calls post, as Twilio does |
+| a placed call (`calls[i]`) | `answer({ quietMs, … })`: a person picks up, a `simulateCall` (with `AnsweredBy: "human"` under machine detection; its `hangUp()` posts "completed"); `answerByMachine()`: a voicemail picks up, resolves `{ twiml, answeredBy, connected, said, hungUp }` and posts "completed"; `unanswered(status)`: "no-answer" (default), "busy" or "failed" to `statusCallback` |
 | a woken `turn` (`ScreenEventsTurn`) | `prompt` (the events to say something about), `content()` (the same with the caller's photos; use one or the other), `events` (the `UiEvent`s it read), `who` (pass it to `runTool`, `woken: true` included) |
 
 ### Try the screen in a browser
