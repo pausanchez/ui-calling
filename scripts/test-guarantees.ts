@@ -2146,6 +2146,98 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** Coming and going, and a screen whose data is down, don't use up the link's events (UIC-109). */
+async function churnScenarios(name: string, fresh: Fresh) {
+  await check(`${name}: after 1,000 tab switches an action still runs, and the agent reads that they're back`, async () => {
+    const { store, another } = await fresh();
+    const s = bootLimits([store, another()]);
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    // A hidden tab sends `left`, a visible one `opened` (stored as `returned`), from any instance.
+    for (let i = 0; i < 1000; i += 10) {
+      const both = await burst(10, async (j) => `${await s.emit(t, "left", i + j)}/${await s.emit(t, "opened", i + j + 1)}`);
+      assert.deepEqual(both, { "ok/ok": 10 }, "never refused: the screen isn't told anything went wrong");
+    }
+    assert.equal(await s.emit(t, "step"), "ok", "a real action isn't refused with too_many_events");
+    assert.equal(s.seen.runs, 1);
+    const events = await s.ui.store.listEvents({ sessionId: id });
+    assert.ok(events.length < 200, `comings and goings stop being recorded (${events.length} stored)`);
+    const lifecycle = events.filter((e) => e.kind === "lifecycle");
+    assert.equal(lifecycle.at(-1)!.type, "returned", "the last one the agent reads says they came back");
+  });
+
+  await check(`${name}: on a link that records 100, switching tabs takes at most a fifth of them: 80 actions still run`, async () => {
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 100 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 60; i++) assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"]);
+    const lifecycle = (await s.ui.store.listEvents({ sessionId: id })).length;
+    assert.ok(lifecycle <= 21, `${lifecycle} lifecycle events stored`);
+    assert.deepEqual(await burst(100, (i) => s.emit(t, "step", i), 1), { ok: 100 - lifecycle, too_many_events: lifecycle });
+  });
+
+  await check(`${name}: a user who keeps coming back past the cap isn't called abandoned`, async () => {
+    // 250 ms between returns against an abandon time of 1 s: a runner stalling for most of a second can't fail it.
+    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 1000 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 60; i++) await s.emit(t, "left"), await s.emit(t, "opened");
+    // From here no switch is recorded: each return still counts as the user being there, for twice the abandon time.
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      await s.emit(t, "left");
+      await s.emit(t, "opened");
+    }
+    const events = await s.ui.store.listEvents({ sessionId: id });
+    assert.equal(events.filter((e) => e.type === "abandoned").length, 0, "not abandoned while they keep coming back");
+    assert.equal(s.seen.wakes, 0);
+    // Gone for good: abandoned, as always.
+    for (const end = Date.now() + 8000; Date.now() < end && !(await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"); ) await sleep(50);
+    assert.ok((await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"), "abandoned once they stop coming back");
+  });
+
+  await check(`${name}: on a link with no events left, coming back still keeps the user from being called abandoned`, async () => {
+    // As above: 250 ms between returns, 1 s to abandon, for twice the abandon time.
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 1000 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 9; i++) assert.equal(await s.emit(t, "step"), "ok");
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"], "not refused");
+    }
+    assert.equal((await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.type === "abandoned").length, 0);
+  });
+
+  await check(`${name}: a load that fails again after the screen worked is recorded again`, async () => {
+    const s = bootLimits([(await fresh()).store]);
+    const { t, id } = await s.link();
+    s.behave.loads = false;
+    assert.equal(await s.open(t), "orders_down");
+    assert.equal(await s.open(t), "orders_down");
+    s.behave.loads = true;
+    assert.equal(await s.emit(t, "opened"), "ok");
+    assert.equal(await s.emit(t, "step"), "ok");
+    s.behave.loads = false;
+    assert.equal(await s.open(t), "orders_down");
+    assert.equal(await s.open(t), "orders_down");
+    const types = (await s.ui.store.listEvents({ sessionId: id })).map((e) => e.type);
+    assert.deepEqual(types, ["error", "opened", "step", "error"]);
+  });
+
+  await check(`${name}: a screen that can't load, reloaded 50 times, records its error once per code, and an action still runs`, async () => {
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 20 });
+    const { t, id } = await s.link();
+    s.behave.loads = false;
+    for (let i = 0; i < 50; i++) assert.equal(await s.open(t), "orders_down");
+    s.behave.loads = true;
+    assert.equal(await s.emit(t, "step"), "ok");
+    const errors = (await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.kind === "error");
+    assert.equal(errors.length, 1);
+    assert.equal(s.seen.wakes, 1);
+  });
+}
+
 /** A deploy that removes a surface while links to it still work (UIC-134). */
 async function removedSurfaceScenarios(name: string, fresh: Fresh) {
   await check(`${name}: a live link to a surface the next deploy removed answers expired (surface_removed), not 500; a new one, retryable while a deploy rolls out`, async () => {
@@ -2844,11 +2936,17 @@ async function limitScenarios(name: string, fresh: Fresh) {
       assert.deepEqual(await burst(20, (i) => s.emit(t, "step", i), 1), { ok: 3, too_many_events: 17 });
     });
 
-    await check(`${name}: 30 times leaving the screen on a link that records 10 record 10 (${how})`, async () => {
+    await check(`${name}: 30 times leaving the screen on a link that records 10 aren't refused, and leave its actions the rest (${how})`, async () => {
       const s = bootLimits(await stores(), { maxEventsPerSession: 10 });
       const { t, id } = await s.link();
-      assert.deepEqual(await burst(30, (i) => s.emit(t, "left", i), 2), { ok: 10, too_many_events: 20 });
-      assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 10);
+      // Sent at once, some get past the cap before it counts them: none is refused, and the link records 10 at most.
+      assert.deepEqual(await burst(30, (i) => s.emit(t, "left", i), 2), { ok: 30 });
+      assert.ok((await s.ui.store.listEvents({ sessionId: id })).length <= 10);
+      // One after another, as a screen sends them, a link of 10 keeps 2 for them and 8 for actions.
+      const other = await s.link();
+      for (let i = 0; i < 30; i++) assert.equal(await s.emit(other.t, "left", i), "ok");
+      assert.equal((await s.ui.store.listEvents({ sessionId: other.id })).length, 2);
+      assert.deepEqual(await burst(20, (i) => s.emit(other.t, "step", i), 1), { ok: 8, too_many_events: 12 });
     });
 
     await check(`${name}: wakes from before they were claimed count for their minute (${how})`, async () => {
@@ -3468,6 +3566,7 @@ try {
     await abandonScenarios(name, fresh);
     await deviceScenarios(name, fresh);
     await removedSurfaceScenarios(name, fresh);
+    await churnScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());

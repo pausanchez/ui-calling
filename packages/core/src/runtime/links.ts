@@ -2,7 +2,7 @@ import { z } from "zod";
 import { UiCallingError, type UiSession } from "../types";
 import type { SurfaceImpl, Who } from "../runtime";
 import type { createAbandon } from "./abandon";
-import type { RuntimeContext } from "./context";
+import { eventFinder, type RuntimeContext } from "./context";
 import type { createEmit } from "./emit";
 import type { createEvents } from "./events";
 import type { createLive } from "./live";
@@ -99,7 +99,14 @@ export function createLinks(
       data = await impl.resolve(session.input as never, ctxOf(session));
     } catch (err) {
       const info = toErrorInfo(err);
-      await recordError(session, info, "load");
+      // Reloading a screen whose data is down fails the same way each time: while this code's last load error is the
+      // newest thing the agent has, another copy tells it nothing, and each would take one of the link's events, until
+      // the user's actions are refused (UIC-109). After anything newer (it loaded, they acted), it's recorded again.
+      const find = eventFinder(store, session.id);
+      const last = await find({ kind: "error", payload: { source: "load", code: info.code }, last: true });
+      const told = last && !(await find({ after: last.id }));
+      if (told) console.warn(`[ui-calling] ${session.surface} load error ${info.code} again, not recorded twice: ${info.message}`);
+      else await recordError(session, info, "load");
       throw atSession(
         info.refused
           ? new UiCallingError("refused", "This screen can't be shown", 422, info.retryable, info.code)
