@@ -110,7 +110,7 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
   const url = attr(twiml, "url");
   if (!url) throw new Error(`The voice webhook's TwiML has no <ConversationRelay url="…">: ${twiml.slice(0, 200)}`);
   const lang = opts.lang ?? attr(twiml, "language") ?? "en-US";
-  // The TwiML's <Parameter>s arrive in setup as customParameters.
+  // The TwiML's <Parameter>s arrive in setup as customParameters (name before value, as conversationRelayTwiml writes them).
   const customParameters = Object.fromEntries(
     [...twiml.matchAll(/<Parameter\b[^>]*?\sname="([^"]*)"[^>]*?\svalue="([^"]*)"/g)].map((m) => [unescape(m[1]!), unescape(m[2]!)]),
   );

@@ -1630,6 +1630,8 @@ await check("answeredBy reads Twilio's verdict; machineTwiml leaves the message 
 });
 
 await check("callSubject on a call we placed is the person called, not our number", () => {
+  // A webhook form without Direction (a hand-made request) loses the hint, not the call.
+  assert.doesNotMatch(conversationRelayTwiml({ url: "wss://x.example.com/ws", parameters: { direction: undefined, empty: "" } }), /<Parameter/);
   assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", direction: "outbound-api" }), phoneSubject("+34600000001"));
   assert.equal(callSubject({ from: "+34600000001", to: "+15550000000", callSid: "CA1", direction: "inbound" }), phoneSubject("+34600000001"));
   // The webhook's Direction is documented for placed calls; the setup's isn't: the webhook passes it on, and it wins.

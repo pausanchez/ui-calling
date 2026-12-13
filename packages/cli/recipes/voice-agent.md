@@ -495,7 +495,7 @@ await withheld.hangUp();
 
 // Calling them: nobody picks up, a voicemail picks up, a person picks up. The fake Twilio plays each outcome.
 const noAnswer = await callPerson("+34600000002");
-await texts.calls.at(-1)!.unanswered(); // rang ringSeconds (Timeout 15) with nobody there
+await texts.calls.at(-1)!.unanswered(); // rang ringSeconds (Timeout 20) with nobody there
 assert.equal(placed.get(noAnswer), "no-answer");
 const toVoicemail = await callPerson("+34600000002");
 assert.equal(texts.calls.at(-1)!.params.Timeout, "20");

@@ -50,8 +50,8 @@ export type ConversationRelayTwimlOptions = {
    * the speaker events to know when it may speak.
    */
   events?: string[];
-  /** Arrive in the `setup` message as `customParameters`, e.g. which customer or queue this call is for. */
-  parameters?: Record<string, string>;
+  /** Arrive in the `setup` message as `customParameters`, e.g. which customer or queue this call is for. Empty or `undefined` ones are left out. */
+  parameters?: Record<string, string | undefined>;
   /** `<Connect action>`: Twilio requests it when the session ends (a handoff to a person, see `end()`). */
   action?: string;
   /** Any other `<ConversationRelay>` attribute, as Twilio names it. */
@@ -85,6 +85,7 @@ export function conversationRelayTwiml(opts: ConversationRelayTwimlOptions): str
     .map(([k, v]) => ` ${k}="${esc(String(v))}"`)
     .join("");
   const params = Object.entries(opts.parameters ?? {})
+    .filter((e): e is [string, string] => e[1] !== undefined && e[1] !== "")
     .map(([k, v]) => `\n      <Parameter name="${esc(k)}" value="${esc(v)}" />`)
     .join("");
   const relay = params ? `<ConversationRelay${list}>${params}\n    </ConversationRelay>` : `<ConversationRelay${list} />`;
