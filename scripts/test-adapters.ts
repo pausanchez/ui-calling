@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { Client } from "@modelcontextprotocol/sdk/client";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { MemoryStore, STAY_SILENT, SurfaceError, createUiCalling, formatEventsForAgent, type UiEvent, defineSurface, event, implement, type SilentWake, type SurfaceLink } from "@ui-calling/core";
+import { MemoryStore, STAY_SILENT, SurfaceError, createUiCalling, formatEventsForAgent, type UiEvent, defineSurface, event, implement, type SilentWake, type SurfaceLink, type Who } from "@ui-calling/core";
+import { ToolError } from "@anthropic-ai/sdk/lib/tools/ToolError";
 import Anthropic from "@anthropic-ai/sdk";
-import { generateText, type ModelMessage } from "ai";
+import { convertToModelMessages, generateText, type ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { anthropicContent, anthropicDropOldImages, anthropicRunnableTools, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
 import { aiSdkContent, aiSdkDropOldImages, aiSdkTools } from "@ui-calling/ai-sdk";
@@ -354,6 +355,84 @@ await check("adk: one agent for every user; links, filter and stay_silent follow
   llm.offered = [];
   await turn("anonymous", anon.id);
   assert.deepEqual(llm.offered, [[STAY_SILENT]], "filter reads the session");
+
+  // `allow`: the list stays whole (models with preserved thinking need that) and what it excludes is refused.
+  const allowLinks: SurfaceLink[] = [];
+  const allowing = new InMemoryRunner({
+    appName: "support",
+    agent: new LlmAgent({
+      name: "support",
+      model: llm,
+      tools: [adkToolset(ui, { allow: (name, ctx) => ctx.userId !== "anonymous" || name !== "show_ticket", onLink: (l) => void allowLinks.push(l) })],
+    }),
+  });
+  const anon2 = await allowing.sessionService.createSession({ appName: "support", userId: "anonymous" });
+  llm.offered = [];
+  llm.next = { name: "show_ticket", args: input };
+  const responses: unknown[] = [];
+  for await (const e of allowing.runAsync({ userId: "anonymous", sessionId: anon2.id, newMessage: { role: "user", parts: [{ text: "hi" }] } }))
+    for (const p of e.content?.parts ?? []) if (p.functionResponse) responses.push(p.functionResponse.response);
+  assert.deepEqual(llm.offered[0], ["show_ticket", STAY_SILENT], "allow keeps the list whole");
+  assert.equal((responses[0] as { error?: { code?: string } }).error?.code, "unknown_surface", "a failure goes back under `error`, which Gemini reads as a failed call");
+  assert.equal(llm.offered.length, 2, "refused, so the model hears why and answers");
+  assert.deepEqual(allowLinks, [], "no link for a tool allow excludes");
+});
+
+await check("allow, errors and the user's turn are the same on every adapter (UIC-115)", async () => {
+  const notAllowed = (content: string) => assert.equal(JSON.parse(content).code, "unknown_surface");
+
+  // Anthropic tool runner: `allow` keeps the list, and a failure is thrown as a ToolError, which the runner sends
+  // back as an `is_error` result with this content.
+  const runnable = anthropicRunnableTools(ui, who, { allow: () => false });
+  assert.deepEqual(runnable.map((t) => t.name), ["show_ticket"], "allow keeps the list whole");
+  const refused = await Promise.resolve(runnable[0]!.run(input as never)).then(() => undefined, (e: unknown) => e);
+  assert.ok(refused instanceof ToolError, "a refusal is thrown as a ToolError, so the runner marks it is_error");
+  notAllowed(String(refused.content));
+  const [plain] = anthropicRunnableTools(ui, who);
+  const missing = await Promise.resolve(plain!.run({ ticket_id: "missing" } as never)).then(() => undefined, (e: unknown) => e);
+  assert.ok(missing instanceof ToolError, "a surface's error is marked too");
+  assert.equal(JSON.parse(String(missing.content)).code, "ticket_not_found");
+
+  // AI SDK: the model gets failures as `error-json`, successes as `json`; execute's output stays the object.
+  const ai = aiSdkTools(ui, who, { allow: () => false });
+  assert.deepEqual(Object.keys(ai), ["show_ticket"], "allow keeps the list whole");
+  const out = await ai.show_ticket!.execute!(input, { toolCallId: "1", messages: [] } as never);
+  notAllowed(JSON.stringify(out));
+  const toModel = (t: (typeof ai)[string], output: unknown) => t.toModelOutput!({ toolCallId: "1", input, output } as never);
+  assert.deepEqual(await toModel(ai.show_ticket!, out), { type: "error-json", value: out });
+  const ok = aiSdkTools(ui, who);
+  const linkOut = await ok.show_ticket!.execute!(input, { toolCallId: "2", messages: [] } as never);
+  assert.deepEqual(await toModel(ok.show_ticket!, linkOut), { type: "json", value: linkOut });
+  // A history saved as JSON and rebuilt (useChat, a database) keeps the mark: the same prompt, so the cache still hits.
+  const saved = JSON.parse(JSON.stringify(out)) as unknown;
+  const rebuilt = await convertToModelMessages([{ id: "m1", role: "assistant", parts: [{ type: "tool-show_ticket", toolCallId: "1", state: "output-available", input, output: saved }] }] as never, { tools: ai });
+  const part = (rebuilt.find((m) => m.role === "tool")?.content as { output?: { type?: string } }[] | undefined)?.[0];
+  assert.equal(part?.output?.type, "error-json", "a failure rebuilt from JSON is still an error");
+
+  // MCP: `allow` sees the request, so one server can refuse per user; `who` says whose turn it is.
+  let turn: Who = { ...who, woken: false };
+  const server = createUiCallingMcpServer(ui, { who: () => turn, staySilent: true, allow: (name, extra) => extra.sessionId !== "anon" || name !== "show_ticket" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  const client = new Client({ name: "test", version: "0.0.1" });
+  await client.connect(ct);
+  assert.deepEqual((await client.listTools()).tools.map((t) => t.name), ["show_ticket", STAY_SILENT]);
+  const userTurn = await client.callTool({ name: STAY_SILENT, arguments: { reason: "nothing new" } });
+  assert.equal(userTurn.isError, true, "stay_silent is refused on a turn `who` says the user wrote");
+  turn = { ...who, woken: true };
+  assert.ok(!(await client.callTool({ name: STAY_SILENT, arguments: { reason: "nothing new" } })).isError, "and works on a woken one");
+  await client.close();
+  const anonServer = createUiCallingMcpServer(ui, { who: () => who, allow: (name, extra) => extra.sessionId !== "anon" || name !== "show_ticket" });
+  const [act, ast] = InMemoryTransport.createLinkedPair();
+  ast.sessionId = "anon";
+  await anonServer.connect(ast);
+  const anonClient = new Client({ name: "test", version: "0.0.1" });
+  await anonClient.connect(act);
+  assert.deepEqual((await anonClient.listTools()).tools.map((t) => t.name), ["show_ticket"]);
+  const anonCall = await anonClient.callTool({ name: "show_ticket", arguments: input });
+  assert.equal(anonCall.isError, true);
+  notAllowed((anonCall.content as { text: string }[])[0]!.text);
+  await anonClient.close();
 });
 
 // A surface that takes photos and documents, to check what the agent gets for the files its events point at.

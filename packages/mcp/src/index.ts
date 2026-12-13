@@ -1,6 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { SurfaceLink, UiCalling, Who } from "@ui-calling/core";
+import { STAY_SILENT, type SurfaceLink, type UiCalling, type Who } from "@ui-calling/core";
 // Bundled at build time: the server announces the version that is installed, never one a release forgot to bump.
 import { version as packageVersion } from "../package.json";
 
@@ -11,12 +11,20 @@ export type McpAdapterOptions = {
   version?: string;
   /**
    * Who a tool call is for. MCP has no notion of your end user, so derive it from the request,
-   * e.g. from `extra.authInfo` (the authenticated user) and `extra.sessionId`.
+   * e.g. from `extra.authInfo` (the authenticated user) and `extra.sessionId`. With `staySilent`, also return `woken`
+   * when your host says whose turn it is (`true` when a screen started it, `false` when the user wrote, e.g. from
+   * `extra._meta`): with `false`, `stay_silent` is refused, so the user always gets an answer.
    */
   who: (extra: CallExtra) => Who | Promise<Who>;
   /** Called with every link a tool call creates. */
   onLink?: (link: SurfaceLink) => void;
+  /** Offer only some surfaces: the others aren't listed. It's asked without a request, so it's the same for everyone. */
   filter?: (toolName: string) => boolean;
+  /**
+   * Refuse a listed tool for this request, e.g. everything but an account-linking screen until the user is known.
+   * The list is the same for every client; a tool it excludes is refused when called. Never asked for `stay_silent`.
+   */
+  allow?: (toolName: string, extra: CallExtra) => boolean | Promise<boolean>;
   /**
    * Also list `stay_silent`, for a host that runs the model on screen events without a user message.
    * MCP tool lists don't change per turn, so its description tells the model it's only for those turns.
@@ -59,7 +67,8 @@ export function createUiCallingMcpServer(ui: UiCalling, opts: McpAdapterOptions)
     if (!visible().some((t) => t.name === name)) {
       return { content: [{ type: "text" as const, text: JSON.stringify({ status: "error", code: "unknown_tool", message: `No tool ${name}` }) }], isError: true };
     }
-    const run = await ui.runTool(name, request.params.arguments ?? {}, await opts.who(extra));
+    const allowed = opts.allow && name !== STAY_SILENT ? await opts.allow(name, extra) : true;
+    const run = await ui.runTool(name, request.params.arguments ?? {}, await opts.who(extra), () => allowed);
     if (run.ok && run.silent) opts.onSilent?.(run.reason);
     else if (run.ok) opts.onLink?.(run.link);
     return { content: [{ type: "text" as const, text: run.content }], isError: !run.ok };
