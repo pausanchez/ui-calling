@@ -3140,15 +3140,16 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
   await check(`${name}: a restart right after storing: the retry gets the stored file, not too_many_files`, async () => {
     const inner = await fresh();
     const dying = mortal(inner);
-    const before = bootUploads(dying.store, { eventKeyStaleMs: 80 });
+    // The key goes stale after 1 s: a CI runner that stalls a few hundred ms still retries while it is fresh (UIC-145).
+    const before = bootUploads(dying.store, { eventKeyStaleMs: 1000 });
     const t = await before.open();
     before.behave.hangAfterPut = new Promise(() => {}); // the instance dies here: stored, key never finished
     void before.upload(t, "up-crash-001");
     await until(async () => (await before.stored()) === 1);
     dying.die();
-    const after = bootUploads(inner, { eventKeyStaleMs: 80 });
+    const after = bootUploads(inner, { eventKeyStaleMs: 1000 });
     assert.equal((await after.upload(t, "up-crash-001")).status, 409, "too soon: it may still be running");
-    await sleep(120);
+    await sleep(1200);
     const retried = await after.upload(t, "up-crash-001");
     assert.equal(retried.status, 200, retried.json.reason);
     const [file] = await inner.listFiles!((await inner.listSessions!({}))[0].id);
