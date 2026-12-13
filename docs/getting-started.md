@@ -111,6 +111,8 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 
 ## Packages
 
+`openai`, `bedrock`, `adk`, `mcp` and `otel` are **experimental**: tested, but their API may change in any preview or minor release without a deprecation first. Every other package, and the CLI, is core. [What that means](../packages/cli/GUIDE.md#whats-stable).
+
 | Package | What it does |
 |---|---|
 | `@ui-calling/core` | `defineSurface`, `implement`, `createUiCalling` (tools, sessions, events), `formatEventsForAgent`, WhatsApp CTA adapter |
