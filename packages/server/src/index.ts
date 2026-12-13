@@ -170,9 +170,9 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     // Events are small: an ID and the user's choices. Anything bigger is a mistake or abuse.
     bodyLimit({ maxSize: 64 * 1024, onError: (c) => c.json({ error: "payload_too_large", message: "Event too large" }, 413) }),
     async (c) => {
-    type Body = { type?: string; payload?: unknown; key?: unknown };
+    type Body = { type?: unknown; payload?: unknown; key?: unknown };
     const body = await c.req.json<Body>().catch(() => ({}) as Body);
-    if (!body.type) return c.json({ error: "invalid_payload", message: "Missing event type" }, 400);
+    if (typeof body.type !== "string" || !body.type) return c.json({ error: "invalid_payload", message: "The event type must be a non-empty string" }, 400);
     if (body.key !== undefined && typeof body.key !== "string") return c.json({ error: "invalid_payload", message: "The event key must be a string" }, 400);
     const result = await ui.emit(c.req.param("token"), body.type, body.payload, { key: body.key });
     const { event, data, live } = result;

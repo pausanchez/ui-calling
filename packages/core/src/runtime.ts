@@ -786,6 +786,8 @@ export function createUiCalling(opts: UiCallingOptions) {
      * same one when it retries an action, and an action that already ran isn't run or recorded again (`repeat`).
      */
     async emit(token: string, type: string, rawPayload: unknown = {}, { key }: { key?: string } = {}) {
+      // From the request body, so anything: an array passed `Object.hasOwn` as its string and was stored as an array.
+      if (typeof type !== "string" || !type) throw new UiCallingError("invalid_payload", "The event type must be a non-empty string");
       let session: UiSession | undefined;
       try {
         return await emitEvent(token, type, rawPayload, key, (s) => {

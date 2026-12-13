@@ -56,6 +56,19 @@ async function check(name: string, fn: () => Promise<void>) {
   console.log(`ok  ${name}`);
 }
 
+await check("an event type that isn't a string is refused, by the route and by emit, and nothing is stored", async () => {
+  const t = token((await ui.call("show_ticket", { ticket_id: "T-150" }, { conversationId: "c150", subject: "user-150" })).url);
+  assert.equal((await http(`/sessions/${t}/events`, { type: "opened" })).status, 200);
+  // `Object.hasOwn(events, ["closed"])` reads the array as "closed": it was accepted and stored as an array (UIC-150).
+  for (const type of [["closed"], ["opened"], { toString: () => "closed" }, 7]) {
+    const res = await http(`/sessions/${t}/events`, { type, payload: {} });
+    assert.equal(res.status, 400, JSON.stringify(type));
+    assert.equal(((await res.json()) as { error: string }).error, "invalid_payload");
+    await assert.rejects(ui.emit(t, type as unknown as string, {}), (e: { code?: string }) => e.code === "invalid_payload");
+  }
+  assert.deepEqual((await ui.events("c150")).map((e) => e.type), ["opened"]);
+});
+
 await check("completed: the link stops working for reads, actions and lifecycle events", async () => {
   const t = token((await ui.call("show_ticket", { ticket_id: "T-1" }, who)).url);
   assert.equal((await http(`/sessions/${t}`)).status, 200);
