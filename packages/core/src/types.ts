@@ -149,6 +149,7 @@ export class UiCallingError extends Error {
     public reason?: string,
   ) {
     super(message);
+    this.name = "UiCallingError";
   }
   /** Set once the link is known, so the screen can pick the right surface and language for the error. */
   surface?: string;
@@ -173,6 +174,7 @@ export class SurfaceError extends Error {
     } = {},
   ) {
     super(message);
+    this.name = "SurfaceError";
   }
 }
 
