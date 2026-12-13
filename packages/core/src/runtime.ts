@@ -722,7 +722,10 @@ export function createUiCalling(opts: UiCallingOptions) {
     sweep() {
       return sweep();
     },
-    /** Resolves once state from a previous run (abandon timers) has been restored. The first request also starts it. */
+    /**
+     * Resolves once restoring state from a previous run (abandon timers) has been tried. The first request also starts
+     * it. If the store failed, it's tried again in the background, waiting longer each time.
+     */
     get ready() {
       return restore();
     },

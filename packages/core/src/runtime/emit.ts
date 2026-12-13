@@ -200,7 +200,7 @@ export function createEmit(
         }, held);
         recorded(held);
         await first?.own?.finish(event.id).catch((err) => console.error("[ui-calling] couldn't mark the first open done", err));
-        if (t === "opened") watchAbandon(session.id, session.surface);
+        if (t === "opened") watchAbandon(session);
         return { event, data: undefined };
       } catch (err) {
         // The first open wasn't stored: free it, so the next load is recorded as `opened`. If this write fails too,
