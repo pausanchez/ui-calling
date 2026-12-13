@@ -27,8 +27,8 @@ export type PgQueryable = {
 
 /**
  * Sessions, events, files and turn leases in Postgres, for several instances or hosts without a lasting disk.
- * Every method that must be atomic (the turn lease, a status move, forget) is one statement, so it's safe on a
- * pool shared by many processes.
+ * Every method that must be atomic (the turn lease, a status move) is one statement, so it's safe on a pool shared
+ * by many processes. `forget` is two, and safe to run again if the second fails.
  *
  *   import { Pool } from "pg";
  *   createUiCalling({ store: postgresStore(new Pool({ connectionString: process.env.DATABASE_URL })), ... })
@@ -72,18 +72,19 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
         [session.id, tokenHash, session.conversationId, session.subject, session.status, session.expiresAt, JSON.stringify(session)],
       );
     },
+    // A session that `forget` is deleting, or deleted (see forget), is gone for every session method.
     async getSessionByTokenHash(tokenHash: string) {
-      return (await q("SELECT data FROM ui_sessions WHERE token_hash = $1", [tokenHash])).rows[0]?.data as UiSession | undefined;
+      return (await q(`SELECT data FROM ui_sessions WHERE token_hash = $1 AND ${LIVE}`, [tokenHash])).rows[0]?.data as UiSession | undefined;
     },
     async getSession(id: string) {
-      return (await q("SELECT data FROM ui_sessions WHERE id = $1", [id])).rows[0]?.data as UiSession | undefined;
+      return (await q(`SELECT data FROM ui_sessions WHERE id = $1 AND ${LIVE}`, [id])).rows[0]?.data as UiSession | undefined;
     },
     // jsonb `||` merges in the database, so two instances patching different fields don't overwrite each other.
     async updateSession(id: string, patch: Partial<UiSession>) {
-      await q("UPDATE ui_sessions SET status = coalesce($2, status), data = data || $3::jsonb WHERE id = $1", [id, patch.status ?? null, JSON.stringify(patch)]);
+      await q(`UPDATE ui_sessions SET status = coalesce($2, status), data = data || $3::jsonb WHERE id = $1 AND ${LIVE}`, [id, patch.status ?? null, JSON.stringify(patch)]);
     },
     async updateSessionIf(id: string, status: SessionStatus, patch: Partial<UiSession>) {
-      const r = await q("UPDATE ui_sessions SET status = coalesce($3, status), data = data || $4::jsonb WHERE id = $1 AND status = $2", [
+      const r = await q(`UPDATE ui_sessions SET status = coalesce($3, status), data = data || $4::jsonb WHERE id = $1 AND status = $2 AND ${LIVE}`, [
         id,
         status,
         patch.status ?? null,
@@ -99,7 +100,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
            'revision', coalesce((data #>> '{live,revision}')::int, 0) + 1,
            'data', (coalesce(data #> '{live,data}', '{}'::jsonb) || $2::jsonb) - $4::text[],
            'at', $3::text))
-         WHERE id = $1 RETURNING data -> 'live' AS live`,
+         WHERE id = $1 AND ${LIVE} RETURNING data -> 'live' AS live`,
         [id, JSON.stringify(patch), at, release],
       );
       return r.rows[0]?.live as LiveState | undefined;
@@ -108,7 +109,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       // One statement: a second one at once waits for the row, then checks `max` against what the first wrote.
       const r = await q(
         `UPDATE ui_sessions SET data = jsonb_set(data, ARRAY[$2::text], to_jsonb(coalesce((data ->> $2)::int, 0) + $3::int))
-         WHERE id = $1 AND ($4::int IS NULL OR coalesce((data ->> $2)::int, 0) + $3::int <= $4::int)
+         WHERE id = $1 AND ${LIVE} AND ($4::int IS NULL OR coalesce((data ->> $2)::int, 0) + $3::int <= $4::int)
          RETURNING (data ->> $2)::int AS n`,
         [id, counter, by, max ?? null],
       );
@@ -116,7 +117,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     },
     async listSessions({ status, conversationId, subject }: { status?: SessionStatus; conversationId?: string; subject?: string }) {
       const r = await q(
-        "SELECT data FROM ui_sessions WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2) AND ($3::text IS NULL OR subject = $3)",
+        `SELECT data FROM ui_sessions WHERE ${LIVE} AND ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR conversation_id = $2) AND ($3::text IS NULL OR subject = $3)`,
         [status ?? null, conversationId ?? null, subject ?? null],
       );
       return r.rows.map((row) => row.data as UiSession);
@@ -127,10 +128,13 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     // be skipped by a reader that caught up in between. So a conversation's inserts take turns, each holding its
     // conversation's lock until it commits, and take their number only once they hold it: within a conversation,
     // `seq` order is commit order. Other conversations don't wait.
+    // Not for a session `forget` deleted (notForgotten), like files and keys: an action that ends after it stores
+    // nothing (UIC-133).
     async appendEvent(event: UiEvent) {
       await q(
         `INSERT INTO ui_events (id, session_id, conversation_id, kind, wake, at, data)
-         SELECT $1, $2, $3, $4, $5, $6, $7 FROM (SELECT pg_advisory_xact_lock(${EVENT_ORDER_LOCK}, hashtext($3))) AS turn`,
+         SELECT $1, $2, $3, $4, $5, $6, $7 FROM (SELECT pg_advisory_xact_lock(${EVENT_ORDER_LOCK}, hashtext($3))) AS turn
+          WHERE ${notForgotten("$2")}`,
         [
         event.id,
         event.sessionId,
@@ -226,7 +230,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
 
     // Bytes in a bytea column: fine for photos and documents. For large files, implement these four on object storage.
     async putFile(file: UiFile, bytes: Uint8Array) {
-      await q("INSERT INTO ui_files (id, session_id, data, bytes) VALUES ($1, $2, $3, $4)", [file.id, file.sessionId, JSON.stringify(file), bytes]);
+      await q(`INSERT INTO ui_files (id, session_id, data, bytes) SELECT $1, $2, $3, $4 WHERE ${notForgotten("$2")}`, [file.id, file.sessionId, JSON.stringify(file), bytes]);
     },
     async getFile(id: string) {
       const row = (await q("SELECT data, bytes FROM ui_files WHERE id = $1", [id])).rows[0];
@@ -242,7 +246,12 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       return (await q("SELECT 1 FROM ui_files WHERE id = $1", [id])).rows.length > 0;
     },
 
-    // One statement: a pool may run each query on a different connection, so BEGIN … COMMIT across calls wouldn't hold.
+    // A pool may run each query on a different connection, so BEGIN … COMMIT across calls wouldn't hold. So, two
+    // statements. The first marks the sessions FORGETTING, once the writes that hold their row (notForgotten) commit:
+    // from then on no write stores anything for them. The second, which reads after those commits, deletes all they
+    // have and leaves of each session only its ID, FORGOTTEN, so a write that ends later is refused too (UIC-133);
+    // it also deletes those older than FORGOTTEN_KEEP_MS. If it fails, the sessions stay marked: their links no longer
+    // open, their events and files are still there, and forget with the same filter finds them again.
     async forget(filter: ForgetFilter): Promise<ForgetResult> {
       const [where, value] =
         "conversationId" in filter
@@ -250,13 +259,25 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
           : "subject" in filter
             ? ["subject = $1", filter.subject]
             : ["expires_at < $1", filter.expiredBefore];
-      const r = await q(
-        `WITH s AS (DELETE FROM ui_sessions WHERE ${where} RETURNING id),
-              e AS (DELETE FROM ui_events WHERE session_id IN (SELECT id FROM s) RETURNING 1),
-              f AS (DELETE FROM ui_files WHERE session_id IN (SELECT id FROM s) RETURNING 1),
-              k AS (DELETE FROM ui_event_keys WHERE session_id IN (SELECT id FROM s))
-         SELECT (SELECT count(*) FROM s) AS sessions, (SELECT count(*) FROM e) AS events, (SELECT count(*) FROM f) AS files`,
+      // FOR UPDATE, which a write's FOR KEY SHARE waits for (and the mark's own UPDATE alone doesn't take).
+      const marked = await q(
+        `UPDATE ui_sessions SET status = '${FORGETTING}'
+          WHERE id IN (SELECT id FROM ui_sessions WHERE (${where}) AND status <> '${FORGOTTEN}' FOR UPDATE) RETURNING id`,
         [value],
+      );
+      const ids = marked.rows.map((row) => row.id as string);
+      if (!ids.length) return { sessions: 0, events: 0, files: 0 };
+      const now = Date.now();
+      const r = await q(
+        `WITH s AS (UPDATE ui_sessions SET status = '${FORGOTTEN}', token_hash = '${FORGOTTEN}:' || id, conversation_id = '', subject = '',
+                      expires_at = $2, data = '{}'::jsonb
+                     WHERE id = ANY($1::text[]) AND status = '${FORGETTING}' RETURNING id),
+              e AS (DELETE FROM ui_events WHERE session_id = ANY($1::text[]) RETURNING 1),
+              f AS (DELETE FROM ui_files WHERE session_id = ANY($1::text[]) RETURNING 1),
+              k AS (DELETE FROM ui_event_keys WHERE session_id = ANY($1::text[])),
+              old AS (DELETE FROM ui_sessions WHERE status = '${FORGOTTEN}' AND expires_at < $3)
+         SELECT (SELECT count(*) FROM s) AS sessions, (SELECT count(*) FROM e) AS events, (SELECT count(*) FROM f) AS files`,
+        [ids, new Date(now).toISOString(), new Date(now - FORGOTTEN_KEEP_MS).toISOString()],
       );
       const row = r.rows[0];
       return { sessions: Number(row.sessions), events: Number(row.events), files: Number(row.files) };
@@ -267,7 +288,7 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
     // Until a key is done, event_id keeps the claim's holder: no new column, so tables made before holders still work.
     async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
       const r = await q(
-        `INSERT INTO ui_event_keys (session_id, key, claimed_at, event_id) VALUES ($1, $2, now(), $4)
+        `INSERT INTO ui_event_keys (session_id, key, claimed_at, event_id) SELECT $1, $2, now(), $4 WHERE ${notForgotten("$1")}
          ON CONFLICT (session_id, key) DO UPDATE SET claimed_at = excluded.claimed_at, event_id = excluded.event_id
          WHERE NOT ui_event_keys.done
            AND (ui_event_keys.claimed_at <= now() - $3 * interval '1 millisecond' OR ui_event_keys.event_id = excluded.event_id)
@@ -276,11 +297,12 @@ export function postgresStore(db: PgQueryable, opts: { createTables?: boolean } 
       );
       if (r.rows.length) return { status: "claimed" };
       const row = (await q("SELECT done, event_id FROM ui_event_keys WHERE session_id = $1 AND key = $2", [sessionId, key])).rows[0];
+      // None when another instance freed it just now (the next retry gets it), or when its session is gone.
       return row?.done ? { status: "done", ...(row.event_id ? { eventId: row.event_id } : {}) } : { status: "running" };
     },
     async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
       await q(
-        `INSERT INTO ui_event_keys (session_id, key, claimed_at, done, event_id) VALUES ($1, $2, now(), true, $3)
+        `INSERT INTO ui_event_keys (session_id, key, claimed_at, done, event_id) SELECT $1, $2, now(), true, $3 WHERE ${notForgotten("$1")}
          ON CONFLICT (session_id, key) DO UPDATE SET done = true, event_id = excluded.event_id`,
         [sessionId, key, eventId ?? null],
       );
@@ -323,6 +345,22 @@ function fitsText(m: EventMatch): boolean {
 function parseJson<T>(value: unknown): T {
   return (typeof value === "string" ? JSON.parse(value) : value) as T;
 }
+
+/** The statuses `forget` gives the sessions it's deleting, then deleted (see forget). Neither is a session any more. */
+const FORGETTING = "ui-calling:forgetting";
+const FORGOTTEN = "ui-calling:forgotten";
+/** How long a forgotten session's ID is kept, to refuse what an action that was running then writes when it ends. */
+const FORGOTTEN_KEEP_MS = 24 * 60 * 60 * 1000;
+const LIVE = `status NOT IN ('${FORGETTING}', '${FORGOTTEN}')`;
+/**
+ * The condition of an insert of a session's event, file or key, its ID the parameter `id`: that `forget` isn't
+ * deleting the session and didn't delete it. A session this table never had (a store that keeps sessions elsewhere)
+ * isn't refused. FOR KEY SHARE holds the session's row until the insert commits, so forget's mark (FOR UPDATE) waits
+ * for it; an insert that comes during the mark waits for it, and Postgres reads the row again as the mark left it.
+ * OFFSET 0 keeps the planner from moving the status check under the lock: it would then lock only a forgotten row.
+ */
+const notForgotten = (id: string) =>
+  `NOT EXISTS (SELECT 1 FROM (SELECT status FROM ui_sessions WHERE id = ${id} FOR KEY SHARE OFFSET 0) AS s WHERE s.status IN ('${FORGETTING}', '${FORGOTTEN}'))`;
 
 // Any fixed number: instances creating the tables take this lock, so they do it one after another.
 const SCHEMA_LOCK = 7_301_966_412;

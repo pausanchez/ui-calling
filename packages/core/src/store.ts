@@ -1,3 +1,4 @@
+import { memoryKeys } from "./runtime/util";
 import type { LiveState, SessionStatus, UiEvent, UiFile, UiSession } from "./types";
 
 /**
@@ -98,6 +99,7 @@ export type EventKeyClaim = { status: "claimed" } | { status: "running" } | { st
 export class UnknownEventError extends Error {
   constructor(public eventId: string) {
     super(`No event with id "${eventId}" to list events after`);
+    this.name = "UnknownEventError";
   }
 }
 
@@ -105,6 +107,7 @@ export class UnknownEventError extends Error {
 export class TurnBusyError extends Error {
   constructor(public conversationId: string) {
     super(`Another agent turn is still running for conversation "${conversationId}"`);
+    this.name = "TurnBusyError";
   }
 }
 
@@ -123,6 +126,7 @@ export class TurnAbortedError extends Error {
         ? `The agent turn for conversation "${conversationId}" ran past timeoutMs and was stopped`
         : `The agent turn for conversation "${conversationId}" lost its lease and was stopped: another turn may have started`) + hint,
     );
+    this.name = "TurnAbortedError";
   }
 }
 
@@ -161,7 +165,12 @@ export interface UiStore {
    * must never write back an older count.
    */
   addToSession?(id: string, counter: SessionCounter, by: number, max?: number): Promise<number | undefined>;
-  /** Events come back from `listEvents` in the order they were appended. */
+  /**
+   * Events come back from `listEvents` in the order they were appended. Like `putFile`, `claimEventKey` and
+   * `finishEventKey`, it stores nothing for a session `forget` deleted (an action still running then, which ends
+   * after it), and that isn't an error: keep the IDs `forget` deleted for a while. With several instances, a write that
+   * began before `forget` must be deleted by it or refused: see `postgresStore`.
+   */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */
   listEvents(query: EventQuery): Promise<UiEvent[]>;
@@ -253,13 +262,18 @@ export function addWithin(current: number | undefined, by: number, max?: number)
   return max !== undefined && next > max ? undefined : next;
 }
 
+/** How long `MemoryStore` remembers a forgotten session's ID, as the SQL stores do. */
+const FORGOTTEN_KEEP_MS = 24 * 60 * 60 * 1000;
+
 export class MemoryStore implements UiStore {
   private sessions = new Map<string, UiSession>();
   private byToken = new Map<string, string>();
   private events: UiEvent[] = [];
   private files = new Map<string, { file: UiFile; bytes: Uint8Array }>();
   private turns = new Map<string, { holder: string; until: number }>();
-  private keys = new Map<string, { done: boolean; eventId?: string; at: number; holder?: string }>();
+  private keyring = memoryKeys();
+  /** Sessions `forget` deleted, and when: what an action that was running then writes when it ends is refused. */
+  private forgotten = new Map<string, number>();
 
   async createSession(session: UiSession, tokenHash: string) {
     this.sessions.set(session.id, session);
@@ -302,28 +316,22 @@ export class MemoryStore implements UiStore {
     return live;
   }
 
+  // Nothing for a session `forget` deleted while its action or upload was still going.
   async appendEvent(event: UiEvent) {
-    this.events.push(event);
+    if (!this.forgotten.has(event.sessionId)) this.events.push(event);
   }
 
   async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
-    const k = `${sessionId}:${key}`;
-    const found = this.keys.get(k);
-    if (found?.done) return { status: "done", ...(found.eventId ? { eventId: found.eventId } : {}) };
-    const mine = holder !== undefined && found?.holder === holder;
-    if (found && !mine && found.at > Date.now() - staleMs) return { status: "running" };
-    this.keys.set(k, { done: false, at: Date.now(), holder });
-    return { status: "claimed" };
+    if (this.forgotten.has(sessionId)) return { status: "running" };
+    return this.keyring.claimEventKey(sessionId, key, staleMs, holder);
   }
 
   async finishEventKey(sessionId: string, key: string, eventId: string | undefined) {
-    this.keys.set(`${sessionId}:${key}`, { done: true, eventId, at: Date.now() });
+    if (!this.forgotten.has(sessionId)) await this.keyring.finishEventKey(sessionId, key, eventId);
   }
 
   async releaseEventKey(sessionId: string, key: string, holder?: string) {
-    const k = `${sessionId}:${key}`;
-    const found = this.keys.get(k);
-    if (found && !found.done && (holder === undefined || found.holder === undefined || found.holder === holder)) this.keys.delete(k);
+    await this.keyring.releaseEventKey(sessionId, key, holder);
   }
 
   async countEvents(q: CountQuery) {
@@ -335,7 +343,7 @@ export class MemoryStore implements UiStore {
   }
 
   async putFile(file: UiFile, bytes: Uint8Array) {
-    this.files.set(file.id, { file, bytes });
+    if (!this.forgotten.has(file.sessionId)) this.files.set(file.id, { file, bytes });
   }
 
   async getFile(id: string) {
@@ -357,11 +365,16 @@ export class MemoryStore implements UiStore {
   async forget(filter: ForgetFilter) {
     const ids = new Set([...this.sessions.values()].filter((s) => matchesForget(s, filter)).map((s) => s.id));
     const before = { events: this.events.length, files: this.files.size };
-    for (const id of ids) this.sessions.delete(id);
+    const now = Date.now();
+    for (const [id, at] of this.forgotten) if (at < now - FORGOTTEN_KEEP_MS) this.forgotten.delete(id);
+    for (const id of ids) {
+      this.sessions.delete(id);
+      this.forgotten.set(id, now);
+    }
     for (const [hash, id] of this.byToken) if (ids.has(id)) this.byToken.delete(hash);
     this.events = this.events.filter((e) => !ids.has(e.sessionId));
     for (const [id, f] of this.files) if (ids.has(f.file.sessionId)) this.files.delete(id);
-    for (const k of this.keys.keys()) if (ids.has(k.slice(0, k.indexOf(":")))) this.keys.delete(k);
+    for (const k of this.keyring.keys.keys()) if (ids.has(k.slice(0, k.indexOf(":")))) this.keyring.keys.delete(k);
     return { sessions: ids.size, events: before.events - this.events.length, files: before.files - this.files.size };
   }
 

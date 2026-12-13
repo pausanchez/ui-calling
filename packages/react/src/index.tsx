@@ -70,6 +70,7 @@ export class SurfaceActionError extends Error {
     public reason?: string,
   ) {
     super(message);
+    this.name = "SurfaceActionError";
   }
 }
 

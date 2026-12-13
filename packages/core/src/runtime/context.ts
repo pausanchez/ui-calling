@@ -70,5 +70,6 @@ export type Claim = OwnClaim | Exclude<EventKeyClaim, { status: "claimed" }>;
 export class CountsElsewhere extends Error {
   constructor() {
     super("The store's addToSession doesn't find a session its getSession does. If your store spreads another one and keeps sessions elsewhere, replace addToSession too");
+    this.name = "CountsElsewhere";
   }
 }

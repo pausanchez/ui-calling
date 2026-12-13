@@ -158,7 +158,7 @@ async function contract(name: string, store: UiStore) {
     await store.claimEventKey!("fg-1", "key-forget", 60_000);
     await store.finishEventKey!("fg-1", "key-forget", "e-fg-1");
     assert.deepEqual(await store.forget!({ conversationId: "conv-forget" }), { sessions: 1, events: 1, files: 1 });
-    assert.deepEqual(await store.claimEventKey!("fg-1", "key-forget", 60_000), { status: "claimed" }, "its event keys go too");
+    assert.notEqual((await store.claimEventKey!("fg-1", "key-forget", 60_000)).status, "done", "its event keys go too");
     assert.equal(await store.getSessionByTokenHash("h-fg-1"), undefined, "its link no longer opens");
     assert.equal(await store.getFile!("f-fg-1"), undefined);
     assert.equal((await store.listEvents({ conversationId: "conv-keep" })).length, 1, "other conversations stay");
@@ -166,6 +166,32 @@ async function contract(name: string, store: UiStore) {
     assert.equal(await store.getSession("fg-3"), undefined);
     assert.equal((await store.forget!({ subject: "user-9" })).sessions, 1);
     assert.equal(await store.getSession("fg-2"), undefined);
+  });
+  await check(`${name}: nothing is stored for a session forget deleted: no event, file or key (an action that ends after it, UIC-133)`, async () => {
+    const gone = { ...session("fg-gone", "conv-gone"), subject: "user-gone" };
+    await store.createSession(gone, "h-fg-gone");
+    await store.claimEventKey!("fg-gone", "key-running", 60_000);
+    await store.forget!({ subject: "user-gone" });
+    // What an action, an upload or a wake that was still running writes when it ends.
+    await store.appendEvent(ev("e-fg-gone", gone, "booked"));
+    await store.putFile!({ id: "f-fg-gone", sessionId: "fg-gone", slot: "photos", name: "x.png", type: "image/png", size: 1, at: new Date().toISOString() }, new Uint8Array([1]));
+    assert.notEqual((await store.claimEventKey!("fg-gone", "key-new", 60_000)).status, "claimed", "a new key isn't claimed");
+    await store.finishEventKey!("fg-gone", "key-running", "e-fg-gone");
+    await store.finishEventKey!("fg-gone", "key-unchanged", undefined);
+    assert.deepEqual(await store.listEvents({ conversationId: "conv-gone" }), []);
+    assert.equal(await store.getFile!("f-fg-gone"), undefined);
+    for (const key of ["key-running", "key-unchanged", "key-new"]) {
+      assert.notEqual((await store.claimEventKey!("fg-gone", key, 60_000)).status, "done", `${key} isn't kept`);
+    }
+    assert.equal(await store.getSession("fg-gone"), undefined);
+    assert.equal(await store.getSessionByTokenHash("h-fg-gone"), undefined);
+    assert.deepEqual(await store.listSessions!({}).then((all) => all.filter((x) => x.id === "fg-gone")), []);
+    assert.deepEqual(await store.forget!({ subject: "user-gone" }), { sessions: 0, events: 0, files: 0 });
+    assert.deepEqual(await store.forget!({ expiredBefore: new Date(Date.now() + 86_400_000).toISOString() }).then((r) => r.sessions >= 0), true);
+    // A session the store never had (one that keeps sessions elsewhere) still gets its events.
+    const elsewhere = session("fg-elsewhere", "conv-elsewhere");
+    await store.appendEvent(ev("e-fg-elsewhere", elsewhere, "booked"));
+    assert.deepEqual((await store.listEvents({ conversationId: "conv-elsewhere" })).map((e) => e.id), ["e-fg-elsewhere"]);
   });
   await check(`${name}: one turn lease per conversation, renewed by its holder, free once released or expired`, async () => {
     assert.equal(await store.acquireTurn!("turn-c1", "a", 60_000), true);
@@ -768,6 +794,117 @@ async function serverRaces(server: ReturnType<typeof pgServer>) {
     } finally {
       await slow.query("COMMIT").catch(() => {});
       slow.release();
+    }
+  });
+
+  // UIC-133: what another instance is still writing when forget runs is deleted with it, or never stored.
+  const leftOf = async (id: string) => {
+    const left: string[] = [];
+    for (const t of ["ui_events", "ui_files", "ui_event_keys"]) {
+      const n = (await lock.query(`SELECT count(*)::int AS n FROM ${t} WHERE session_id = $1`, [id])).rows[0].n;
+      if (n) left.push(`${n} in ${t}`);
+    }
+    // Only its ID, as a tombstone.
+    const row = (await lock.query("SELECT conversation_id, subject, data::text AS data FROM ui_sessions WHERE id = $1", [id])).rows[0];
+    if (row && (row.conversation_id || row.subject || row.data !== "{}")) left.push(`the session: ${JSON.stringify(row)}`);
+    return left;
+  };
+  const waitingOnLock = async () => {
+    for (let waited = 0; ; waited += 10) {
+      const { rows } = await lock.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
+      if (rows[0].n > 0) return;
+      assert.ok(waited < 3000, "nothing waited on the lock");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  const file = (id: string, sessionId: string) => ({ id, sessionId, slot: "photos", name: "x.png", type: "image/png", size: 1, at: new Date().toISOString() });
+
+  await check("postgres server: forget while another instance's event, file and keys aren't committed yet deletes them once they are", async () => {
+    const s = { ...session("s-fg-slow", "c-fg-slow"), subject: "user-fg-slow" };
+    await a.createSession(s, "h-fg-slow");
+    await a.claimEventKey!(s.id, "key-run", 60_000);
+    // Instance A's writes as the end of an action would make them, in a transaction this test commits later.
+    const slow = await lock.connect();
+    const slowA = postgresStore({ query: (text, params) => slow.query(text, params) }, { createTables: false });
+    try {
+      await slow.query("BEGIN");
+      await slowA.appendEvent(ev("e-fg-slow", s, "booked"));
+      await slowA.putFile!(file("f-fg-slow", s.id), new Uint8Array([1]));
+      await slowA.finishEventKey!(s.id, "key-run", "e-fg-slow");
+      await slowA.claimEventKey!(s.id, "ui-calling:wake:0", 60_000);
+      const forgot = b.forget!({ subject: s.subject });
+      await waitingOnLock();
+      await slow.query("COMMIT");
+      assert.deepEqual(await forgot, { sessions: 1, events: 1, files: 1 });
+    } finally {
+      await slow.query("ROLLBACK").catch(() => {});
+      slow.release();
+    }
+    assert.deepEqual(await leftOf(s.id), [], "nothing of the session is left");
+  });
+
+  await check("postgres server: a write that reaches the session while forget marks it stores nothing", async () => {
+    const s = { ...session("s-fg-mark", "c-fg-mark"), subject: "user-fg-mark" };
+    await a.createSession(s, "h-fg-mark");
+    await a.claimEventKey!(s.id, "key-run", 60_000);
+    // Forget on instance B, its first statement held uncommitted: the writes start before it ends.
+    const slow = await lock.connect();
+    const pool = db.pool();
+    let marked!: () => void;
+    const markedNow = new Promise<void>((r) => (marked = r));
+    let release!: () => void;
+    const commit = new Promise<void>((r) => (release = r));
+    const slowB = postgresStore({
+      query: async (text, params) => {
+        if (!text.startsWith("UPDATE ui_sessions SET status = 'ui-calling:forgetting'")) return pool.query(text, params);
+        await slow.query("BEGIN");
+        const r = await slow.query(text, params);
+        marked();
+        await commit;
+        await slow.query("COMMIT");
+        return r;
+      },
+    }, { createTables: false });
+    try {
+      const forgot = slowB.forget!({ subject: s.subject });
+      await Promise.race([markedNow, forgot.then(() => assert.fail("forget deleted the session without marking it first"))]);
+      const writes = Promise.all([
+        a.appendEvent(ev("e-fg-mark", s, "booked")),
+        a.putFile!(file("f-fg-mark", s.id), new Uint8Array([1])),
+        a.finishEventKey!(s.id, "key-run", "e-fg-mark"),
+        a.claimEventKey!(s.id, "ui-calling:wake:0", 60_000),
+      ]);
+      await waitingOnLock();
+      release();
+      const [, , , claim] = await writes;
+      assert.notEqual(claim.status, "claimed", "no key claimed for it");
+      assert.deepEqual(await forgot, { sessions: 1, events: 0, files: 0 });
+    } finally {
+      release();
+      await slow.query("ROLLBACK").catch(() => {});
+      slow.release();
+    }
+    assert.deepEqual(await leftOf(s.id), [], "nothing of the session is left");
+    // And what comes after forget ended.
+    await a.appendEvent(ev("e-fg-late", s, "booked"));
+    assert.deepEqual(await leftOf(s.id), [], "nor after");
+  });
+
+  await check("postgres server: writes to a session don't wait for each other's locks, nor for updates of the session", async () => {
+    const s = session("s-fg-busy", "c-fg-busy");
+    await a.createSession(s, "h-fg-busy");
+    // A session update held open: event and key writes for that session go through meanwhile.
+    const holder = await lock.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("UPDATE ui_sessions SET data = data || '{\"x\":1}'::jsonb WHERE id = $1", [s.id]);
+      const done = Promise.all([a.appendEvent(ev("e-fg-busy", s, "booked")), b.claimEventKey!(s.id, "key-busy", 60_000)]).then(() => "written" as const);
+      done.catch(() => {});
+      const late = new Promise<"held back">((r) => setTimeout(() => r("held back"), 1000).unref());
+      assert.equal(await Promise.race([done, late]), "written");
+    } finally {
+      await holder.query("COMMIT").catch(() => {});
+      holder.release();
     }
   });
 

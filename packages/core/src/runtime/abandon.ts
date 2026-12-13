@@ -89,6 +89,20 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     }
   }
 
+  /**
+   * The user came back to the screen and it wasn't recorded (the link has all the comings and goings it keeps): their
+   * latest activity still moves, so the abandon check doesn't call them gone while they keep coming back (UIC-109).
+   * False when it couldn't (the screen was just called abandoned, or the store failed): then the return is recorded.
+   */
+  async function seen(session: UiSession): Promise<boolean> {
+    if (!abandonMs(session.surface)) return true;
+    if (session.status !== "opened") return false;
+    return moveSession(session.id, "opened", { actingAt: new Date().toISOString() }).catch((err) => {
+      console.error("[ui-calling] couldn't note the user coming back for the abandon check", err);
+      return false;
+    });
+  }
+
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
   function abandonMs(surface: string) {
     // A surface this runtime doesn't implement (removed or renamed since the link was sent): without its contract,
@@ -294,5 +308,5 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     return { abandoned };
   }
 
-  return { abandonMs, startAction, complete, checkAbandon, watchAbandon, restore, sweep };
+  return { abandonMs, startAction, seen, complete, checkAbandon, watchAbandon, restore, sweep };
 }

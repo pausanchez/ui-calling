@@ -2230,6 +2230,98 @@ function bootLimits(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
   };
 }
 
+/** Coming and going, and a screen whose data is down, don't use up the link's events (UIC-109). */
+async function churnScenarios(name: string, fresh: Fresh) {
+  await check(`${name}: after 1,000 tab switches an action still runs, and the agent reads that they're back`, async () => {
+    const { store, another } = await fresh();
+    const s = bootLimits([store, another()]);
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    // A hidden tab sends `left`, a visible one `opened` (stored as `returned`), from any instance.
+    for (let i = 0; i < 1000; i += 10) {
+      const both = await burst(10, async (j) => `${await s.emit(t, "left", i + j)}/${await s.emit(t, "opened", i + j + 1)}`);
+      assert.deepEqual(both, { "ok/ok": 10 }, "never refused: the screen isn't told anything went wrong");
+    }
+    assert.equal(await s.emit(t, "step"), "ok", "a real action isn't refused with too_many_events");
+    assert.equal(s.seen.runs, 1);
+    const events = await s.ui.store.listEvents({ sessionId: id });
+    assert.ok(events.length < 200, `comings and goings stop being recorded (${events.length} stored)`);
+    const lifecycle = events.filter((e) => e.kind === "lifecycle");
+    assert.equal(lifecycle.at(-1)!.type, "returned", "the last one the agent reads says they came back");
+  });
+
+  await check(`${name}: on a link that records 100, switching tabs takes at most a fifth of them: 80 actions still run`, async () => {
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 100 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 60; i++) assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"]);
+    const lifecycle = (await s.ui.store.listEvents({ sessionId: id })).length;
+    assert.ok(lifecycle <= 21, `${lifecycle} lifecycle events stored`);
+    assert.deepEqual(await burst(100, (i) => s.emit(t, "step", i), 1), { ok: 100 - lifecycle, too_many_events: lifecycle });
+  });
+
+  await check(`${name}: a user who keeps coming back past the cap isn't called abandoned`, async () => {
+    // 250 ms between returns against an abandon time of 1 s: a runner stalling for most of a second can't fail it.
+    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 1000 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 60; i++) await s.emit(t, "left"), await s.emit(t, "opened");
+    // From here no switch is recorded: each return still counts as the user being there, for twice the abandon time.
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      await s.emit(t, "left");
+      await s.emit(t, "opened");
+    }
+    const events = await s.ui.store.listEvents({ sessionId: id });
+    assert.equal(events.filter((e) => e.type === "abandoned").length, 0, "not abandoned while they keep coming back");
+    assert.equal(s.seen.wakes, 0);
+    // Gone for good: abandoned, as always.
+    for (const end = Date.now() + 8000; Date.now() < end && !(await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"); ) await sleep(50);
+    assert.ok((await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"), "abandoned once they stop coming back");
+  });
+
+  await check(`${name}: on a link with no events left, coming back still keeps the user from being called abandoned`, async () => {
+    // As above: 250 ms between returns, 1 s to abandon, for twice the abandon time.
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 1000 });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 9; i++) assert.equal(await s.emit(t, "step"), "ok");
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"], "not refused");
+    }
+    assert.equal((await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.type === "abandoned").length, 0);
+  });
+
+  await check(`${name}: a load that fails again after the screen worked is recorded again`, async () => {
+    const s = bootLimits([(await fresh()).store]);
+    const { t, id } = await s.link();
+    s.behave.loads = false;
+    assert.equal(await s.open(t), "orders_down");
+    assert.equal(await s.open(t), "orders_down");
+    s.behave.loads = true;
+    assert.equal(await s.emit(t, "opened"), "ok");
+    assert.equal(await s.emit(t, "step"), "ok");
+    s.behave.loads = false;
+    assert.equal(await s.open(t), "orders_down");
+    assert.equal(await s.open(t), "orders_down");
+    const types = (await s.ui.store.listEvents({ sessionId: id })).map((e) => e.type);
+    assert.deepEqual(types, ["error", "opened", "step", "error"]);
+  });
+
+  await check(`${name}: a screen that can't load, reloaded 50 times, records its error once per code, and an action still runs`, async () => {
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 20 });
+    const { t, id } = await s.link();
+    s.behave.loads = false;
+    for (let i = 0; i < 50; i++) assert.equal(await s.open(t), "orders_down");
+    s.behave.loads = true;
+    assert.equal(await s.emit(t, "step"), "ok");
+    const errors = (await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.kind === "error");
+    assert.equal(errors.length, 1);
+    assert.equal(s.seen.wakes, 1);
+  });
+}
+
 /** A deploy that removes a surface while links to it still work (UIC-134). */
 async function removedSurfaceScenarios(name: string, fresh: Fresh) {
   await check(`${name}: a live link to a surface the next deploy removed answers expired (surface_removed), not 500; a new one, retryable while a deploy rolls out`, async () => {
@@ -2623,7 +2715,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: an abandon found long after it happened is recorded quietly, so a first sweep doesn't wake every old conversation`, async () => {
-    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100 }));
+    // Links last a minute: a slow runner opening them later than `ttlSeconds: 0.3` found them expired.
+    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100, ttlSeconds: 60 }));
     const woke: string[] = [];
     s.ui.onEvent((e) => void (e.wake && woke.push(e.type)));
     for (const c of ["old-1", "old-2"]) await s.ui.emit((await s.link(c)).token, "opened");
@@ -2770,15 +2863,16 @@ async function turnScenarios(name: string, fresh: Fresh) {
               if (++calls > 1) return new Promise<boolean>(() => {}); // renewals never answer
               sent = Date.now();
               const ok = await t.acquireTurn!(...args);
-              await new Promise((r) => setTimeout(r, 270)); // the store took the lease; its answer arrives 270 ms later
+              await new Promise((r) => setTimeout(r, 400)); // the store took the lease; its answer arrives 400 ms later
               return ok;
             }
           : Reflect.get(t, p, t),
     }) as UiStore;
     await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 1800, timeoutMs: 0 }), TurnAbortedError);
-    // 5/6 of ttlMs (1500 ms) after the lease was taken, with 150 ms for slow timers: not on a grid shifted by the
-    // acquire's answer, which would stop it at 1770 ms. 300 ms left a slow CI runner 25 ms (UIC-147).
-    assert.ok(Date.now() - sent < 1650, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
+    // 5/6 of ttlMs (1500 ms) after the lease was taken, so it stops before the store's lease runs out (1800 ms): not
+    // counted from the acquire's answer, which would stop it at 1900 ms, past the lease. That leaves slow timers 300 ms;
+    // with the answer 270 ms late the two were 270 ms apart, too close for a slow CI runner (UIC-147, UIC-157).
+    assert.ok(Date.now() - sent < 1800, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
   });
 
   await check(`${name}: one renewal that fails or is slow doesn't stop a turn whose lease is still good`, async () => {
@@ -2926,11 +3020,17 @@ async function limitScenarios(name: string, fresh: Fresh) {
       assert.deepEqual(await burst(20, (i) => s.emit(t, "step", i), 1), { ok: 3, too_many_events: 17 });
     });
 
-    await check(`${name}: 30 times leaving the screen on a link that records 10 record 10 (${how})`, async () => {
+    await check(`${name}: 30 times leaving the screen on a link that records 10 aren't refused, and leave its actions the rest (${how})`, async () => {
       const s = bootLimits(await stores(), { maxEventsPerSession: 10 });
       const { t, id } = await s.link();
-      assert.deepEqual(await burst(30, (i) => s.emit(t, "left", i), 2), { ok: 10, too_many_events: 20 });
-      assert.equal((await s.ui.store.listEvents({ sessionId: id })).length, 10);
+      // Sent at once, some get past the cap before it counts them: none is refused, and the link records 10 at most.
+      assert.deepEqual(await burst(30, (i) => s.emit(t, "left", i), 2), { ok: 30 });
+      assert.ok((await s.ui.store.listEvents({ sessionId: id })).length <= 10);
+      // One after another, as a screen sends them, a link of 10 keeps 2 for them and 8 for actions.
+      const other = await s.link();
+      for (let i = 0; i < 30; i++) assert.equal(await s.emit(other.t, "left", i), "ok");
+      assert.equal((await s.ui.store.listEvents({ sessionId: other.id })).length, 2);
+      assert.deepEqual(await burst(20, (i) => s.emit(other.t, "step", i), 1), { ok: 8, too_many_events: 12 });
     });
 
     await check(`${name}: wakes from before they were claimed count for their minute (${how})`, async () => {
@@ -3197,6 +3297,68 @@ async function limitsWhenUneven(name: string, fresh: Fresh) {
   });
 }
 
+/**
+ * What a store still holds of a session: its events and files through the store's own methods, and every row (or
+ * entry) left in its tables, keys included, for the stores whose tables the test can read.
+ */
+async function leftOf(store: UiStore, id: string) {
+  const left: string[] = [];
+  for (const e of await store.listEvents({ sessionId: id })) left.push(`event ${e.type}`);
+  for (const f of (await store.listFiles?.(id)) ?? []) left.push(`file ${f.id}`);
+  if (store instanceof MemoryStore) {
+    const inner = store as unknown as { events: { sessionId: string }[]; files: Map<string, { file: { sessionId: string } }>; keyring: { keys: Map<string, unknown> } };
+    for (const k of inner.keyring.keys.keys()) if (k.startsWith(`${id}:`)) left.push(`key ${k}`);
+    if (inner.events.some((e) => e.sessionId === id)) left.push("an event in memory");
+    if ([...inner.files.values()].some((f) => f.file.sessionId === id)) left.push("a file in memory");
+  } else if ("db" in store) {
+    const db = (store as ReturnType<typeof sqliteStore>).db;
+    for (const table of ["ui_events", "ui_files", "ui_event_keys"]) {
+      for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id = ?`).all(id)) left.push(`${table} ${String((row as { key?: string; id?: string }).key ?? (row as { id?: string }).id)}`);
+    }
+  } else if (pg) {
+    for (const table of ["ui_events", "ui_files", "ui_event_keys"]) {
+      for (const row of (await pg.query<{ key?: string; id?: string }>(`SELECT * FROM ${table} WHERE session_id = $1`, [id])).rows) left.push(`${table} ${row.key ?? row.id}`);
+    }
+  }
+  return left;
+}
+
+/** `ui.forget()` while an action or an upload is still running leaves nothing of that user once it ends (UIC-133). */
+async function forgetScenarios(name: string, fresh: () => Promise<UiStore>) {
+  await check(`${name}: forget during an action leaves nothing once it ends: no event, no key`, async () => {
+    const store = await fresh();
+    const s = boot(store);
+    const t = await s.open();
+    const id = (await store.listSessions!({}))[0]!.id;
+    const go = gate();
+    s.behave.hang = go.opened;
+    const tap = s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-forget-01" });
+    await until(() => s.runs.length === 1);
+    const gone = await s.ui.forget({ subject: who.subject });
+    assert.equal(gone.sessions, 1);
+    go.open();
+    await tap;
+    assert.deepEqual(await leftOf(store, id), [], "nothing of the forgotten session is stored");
+    assert.deepEqual(await store.listEvents({ conversationId: who.conversationId }), [], "nor in the conversation");
+    assert.deepEqual(await s.ui.forget({ subject: who.subject }), { sessions: 0, events: 0, files: 0 });
+  });
+
+  await check(`${name}: forget during an upload leaves nothing once it ends: no file, no key`, async () => {
+    const store = await fresh();
+    const s = bootUploads(store);
+    const t = await s.open();
+    const id = (await store.listSessions!({}))[0]!.id;
+    const go = gate();
+    s.behave.hang = go.opened;
+    const sending = s.upload(t, "upload-forget-01");
+    await until(() => s.behave.puts === 1);
+    await s.ui.forget({ subject: who.subject });
+    go.open();
+    await sending;
+    assert.deepEqual(await leftOf(store, id), [], "nothing of the forgotten session is stored");
+  });
+}
+
 /** What a link gets back with time, on a clock the test moves (Postgres claims go by the database's clock). */
 async function limitsOverTime(name: string, fresh: () => UiStore) {
   await check(`${name}: a link that used up its wakes gets them back after a minute`, async () => {
@@ -3344,18 +3506,21 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}: an upload slower than eventKeyStaleMs keeps its key and its place in the slot`, async () => {
     const store = await fresh();
-    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 300 }), bootUploads(store, { eventKeyStaleMs: 300 })];
+    // Keys go stale after 1 s and are renewed every 333 ms: a CI runner that stalls a few hundred ms between two
+    // renewals doesn't make the slot's place look free to the other instance (UIC-154). The upload still runs past it.
+    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 1000 }), bootUploads(store, { eventKeyStaleMs: 1000 })];
     const t = await a.open();
     const g = gate();
     a.behave.hang = g.opened;
     const first = a.upload(t, "up-slow-0001");
-    await sleep(700);
+    await sleep(1500);
     assert.equal((await b.upload(t, "up-slow-0001")).status, 409, "the same upload, retried");
     const other = b.upload(t, "up-slow-0002");
     await sleep(100);
     g.open();
     assert.equal((await first).status, 200);
-    assert.equal((await other).json.reason, "too_many_files");
+    const second = await other;
+    assert.equal(second.json.reason, "too_many_files", `the other upload got ${second.status} ${JSON.stringify(second.json)}`);
     assert.equal(b.behave.puts, 0);
     assert.equal(await a.stored(), 1);
   });
@@ -3538,6 +3703,7 @@ try {
   for (const [name, fresh] of stores) {
     await scenarios(name, async () => (await fresh()).store);
     await uploadScenarios(name, async () => (await fresh()).store);
+    await forgetScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
     await verifyScenarios(name, fresh);
     await verifyPerBrowser(name, fresh);
@@ -3547,6 +3713,7 @@ try {
     await abandonScenarios(name, fresh);
     await deviceScenarios(name, fresh);
     await removedSurfaceScenarios(name, fresh);
+    await churnScenarios(name, fresh);
   }
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());
