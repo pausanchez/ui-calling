@@ -1,6 +1,7 @@
 import type { EventDef } from "../surface";
 import type { UiSession } from "../types";
-import { LIFECYCLE_TEXT, eventFinder, type RuntimeContext } from "./context";
+import type { SessionCounter } from "../store";
+import { LIFECYCLE_TEXT, eventFinder, type Claim, type RuntimeContext } from "./context";
 
 /**
  * How long to wait before trying again after the store failed `failures` times in a row: 1 s, doubling, at most
@@ -17,10 +18,51 @@ const RETRY_MAX_MS = 5 * 60_000;
  * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
  * restart, and by `ui.sweep()` from a cron where no process stays alive.
  */
-/** How long an action that never ended (its instance died) still counts as running. */
+/** How long an action whose instance died (it never ended its count) still keeps a screen from being abandoned. */
 const ACTING_STALE_MS = 60_000;
+/** The lock a check and an action's start take, so a check either sees the action or decides before it began. */
+const GATE = "ui-calling:abandon";
 
-export function createAbandon({ opts, store, impls, time, moveSession, record, trace }: RuntimeContext) {
+type AbandonDeps = {
+  claimKey(sessionId: string, key: string, o?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
+  count(session: UiSession, counter: SessionCounter, by: number): Promise<number | undefined>;
+};
+
+export function createAbandon({ opts, store, impls, time, moveSession, record, trace }: RuntimeContext, { claimKey, count }: AbandonDeps) {
+  /** The gate, held for a few store calls at most: gone stale in 10 s if its holder died. */
+  async function gate(sessionId: string) {
+    const claim = await claimKey(sessionId, GATE, { staleMs: 10_000, renew: false });
+    return claim.status === "claimed" ? claim : undefined;
+  }
+
+  /**
+   * The user started an action: count it while its handler runs, so no check calls them gone meanwhile (UIC-151).
+   * Under the gate: a check either sees the count, or moved the screen to `abandoned` before it, and then the order the
+   * agent reads (abandoned, then the action) is what happened. Returns the action's end. Bookkeeping only: if the store
+   * fails here the action still runs, as it did before.
+   */
+  async function startAction(session: UiSession): Promise<(() => Promise<void>) | undefined> {
+    if (session.status !== "opened" || !abandonMs(session.surface)) return;
+    try {
+      let own = await gate(session.id);
+      // A check holds it for a few store calls: wait for it, briefly. Past that, go on without it.
+      for (let i = 0; !own && i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        own = await gate(session.id);
+      }
+      try {
+        if (!(await moveSession(session.id, "opened", { actingAt: new Date().toISOString() }))) return;
+        if ((await count(session, "acting", 1)) === undefined) return;
+      } finally {
+        await own?.release();
+      }
+      return () => count(session, "acting", -1).then(() => undefined, (err) => console.error("[ui-calling] couldn't end an action's count", err));
+    } catch (err) {
+      console.error("[ui-calling] couldn't count an action for the abandon check", err);
+      return;
+    }
+  }
+
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
   function abandonMs(surface: string) {
     // A surface this runtime doesn't implement (removed or renamed since the link was sent): without its contract,
@@ -36,6 +78,20 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
    * how long to wait before checking again when the user is still within the time, or undefined when there's nothing to watch.
    */
   async function checkAbandon(sessionId: string): Promise<number | "abandoned" | undefined> {
+    const first = await store.getSession(sessionId);
+    if (!first || first.status !== "opened" || !abandonMs(first.surface)) return;
+    // Another check, or an action starting: try again shortly.
+    const own = await gate(sessionId);
+    if (!own) return 250;
+    try {
+      return await checkHeld(sessionId);
+    } finally {
+      await own.release();
+    }
+  }
+
+  async function checkHeld(sessionId: string): Promise<number | "abandoned" | undefined> {
+    // Read again under the gate: what it says now holds until the move below.
     const session = await store.getSession(sessionId);
     if (!session || session.status !== "opened") return;
     const after = abandonMs(session.surface);
@@ -57,30 +113,23 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     // Still moving through the steps: check again once they've been idle long enough.
     const last = await find({ kind: "domain", last: true });
     const seen = await find({ type: ["opened", "returned"], last: true });
+    // An action still running: the user isn't idle. Unless its count is older than a minute (its instance died).
+    const actingAt = session.actingAt ? Date.parse(session.actingAt) : 0;
+    if ((session.acting ?? 0) > 0 && Date.now() - actingAt < ACTING_STALE_MS) return Math.min(after, 1000);
     const lastActive = Math.max(
       Date.parse(session.openedAt ?? session.createdAt),
+      // The start of their last action: one that changed nothing (`unchanged`) or failed quietly records no step.
+      actingAt,
       // The agent changing the screen (ui.update) gives the user something new to look at.
       ...(session.live ? [Date.parse(session.live.at)] : []),
       ...[last, seen].filter((e) => e !== undefined).map((e) => Date.parse(e.at)),
     );
-    // An action still running (its handler hasn't returned): the user isn't idle. Up to a minute, in case the
-    // instance running it died; after that the start counts as their last activity.
-    const actingAt = session.actingAt ? Date.parse(session.actingAt) : 0;
-    if (actingAt && !(session.actedAt && Date.parse(session.actedAt) >= actingAt) && Date.now() - actingAt < ACTING_STALE_MS) return Math.min(after, 1000);
-    const idle = Date.now() - Math.max(lastActive, actingAt, session.actedAt ? Date.parse(session.actedAt) : 0);
+    const idle = Date.now() - lastActive;
     if (idle < after) return after - idle;
     // Found long after it happened: still recorded, the link expired or not, but too late to be worth waking for.
     const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
-    // Read again after the move: an action that started, or a finish recorded, since the reads above means the user
-    // isn't gone. A finish that starts after this point began after the screen was abandoned, so the order is true.
-    const now = await store.getSession(sessionId);
-    const acting = now?.actingAt !== undefined && now.actingAt !== session.actingAt;
-    if (acting || (await find({ kind: "domain", type: finishing })) || (await find({ kind: "error", wake: true, payload: { source: "action" } })) || (await find({ type: "completed", kind: "lifecycle" }))) {
-      await moveSession(sessionId, "abandoned", { status: "opened" });
-      return acting ? after : undefined;
-    }
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
@@ -214,5 +263,5 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     return { abandoned };
   }
 
-  return { abandonMs, checkAbandon, watchAbandon, restore, sweep };
+  return { abandonMs, startAction, checkAbandon, watchAbandon, restore, sweep };
 }

@@ -2283,6 +2283,22 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     assert.deepEqual((await s.ui.events("abandon-acting")).map((e) => e.type), ["opened", "confirmed"]);
   });
 
+  await check(`${name}: a long action still running after a short one ended keeps the screen from being abandoned`, async () => {
+    const s = bootLive((await fresh()).store, options({ ttlSeconds: 60 }));
+    const { token } = await s.link("abandon-overlap");
+    await s.ui.emit(token, "opened", {});
+    let release!: () => void;
+    s.behave.hang = new Promise<void>((r) => (release = r));
+    const long = s.ui.emit(token, "confirmed", {});
+    await wait(10);
+    await s.ui.emit(token, "amount_corrected", { amount: 12 }); // starts after the long one, ends first
+    await wait(80);
+    assert.equal((await s.ui.sweep()).abandoned, 0, "the long action is still running");
+    release();
+    await long;
+    assert.ok(!(await s.ui.events("abandon-overlap")).some((e) => e.type === "abandoned"));
+  });
+
   await check(`${name}: a finish and an abandon check at the same moment never leave "abandoned" after the finish, or a finished screen abandoned`, async () => {
     for (const [how, store] of [["", (await fresh()).store], [" (no updateSessionIf)", without(slow((await fresh()).store), "updateSessionIf")]] as const) {
       const s = bootLive(store, options({ ttlSeconds: 60 }));
@@ -2292,7 +2308,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
           const { token, sessionId } = await s.link(id);
           await s.ui.emit(token, "opened", {});
           await wait(45 + (i % 4) * 3); // the finish lands just before, at or just after the abandon time
-          await Promise.all([s.ui.sweep(), s.ui.emit(token, finish, {})]);
+          // A step at the same moment too: it mustn't leave a finished screen anything but completed.
+          await Promise.all([s.ui.sweep(), s.ui.emit(token, finish, {}), s.ui.emit(token, "amount_corrected", { amount: i }).catch(() => undefined)]);
           const types = (await s.ui.events(id)).map((e) => e.type);
           const at = types.indexOf("abandoned");
           if (at >= 0) assert.ok(at < types.indexOf(finish), `${how} ${id}: ${types.join(", ")}`);

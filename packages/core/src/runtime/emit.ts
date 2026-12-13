@@ -19,7 +19,7 @@ type Files = ReturnType<typeof createFiles>;
 export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
-  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "abandonMs"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction"> &
   Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
     hasClaims: boolean;
     claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -54,7 +54,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, abandonMs,
+    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
@@ -145,6 +145,7 @@ export function createEmit(
     } finally {
       // However it ended. One neither finished nor freed (the store failed after the handler ran) goes stale from here.
       held.key?.stop();
+      await held.endAction?.();
       // Nothing was recorded: a repeat, `ctx.unchanged()`, or a store that failed.
       await giveBack(held);
     }
@@ -177,10 +178,13 @@ export function createEmit(
       if (first) t = first.t;
       // Another load is recording this link's first open right now: it speaks for this one too.
       if (!t) return { event: undefined, data: undefined };
-      // Only from a state the screen can be in: a check that's moving it to `abandoned` right now can't be undone by a
-      // write that doesn't look, and a finished screen is never put back.
+      // Only from the state it's in now, read again each time: a blind write could undo an abandon being recorded or
+      // be undone by one (a store without updateSessionIf), and a finished screen never goes back.
       if (t === "completed") {
-        for (const from of ["opened", "abandoned", "sent"] as const) if (await moveSession(session.id, from, { status: "completed" })) break;
+        for (let i = 0; i < 5; i++) {
+          const now = (await store.getSession(session.id))?.status;
+          if (!now || now === "completed" || (await moveSession(session.id, now, { status: "completed" }))) break;
+        }
       }
       try {
         session = (await store.getSession(session.id))!;
@@ -217,6 +221,8 @@ export function createEmit(
     // Own keys only: "constructor" or "__proto__" aren't events.
     const def = Object.hasOwn(impl.surface.events, type) ? impl.surface.events[type] : undefined;
     if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
+    // From here the user is acting: an abandon check waits until the action ends (in emitEvent's finally).
+    held.endAction = await startAction(session);
     const parsed = def.payload.safeParse(rawPayload);
     if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
     const payload = def.files?.length ? withFileIds(session, def.files, parsed.data) : parsed.data;
@@ -269,18 +275,8 @@ export function createEmit(
       }
     }
     // Before the handler: an action that couldn't be recorded doesn't run.
-    let acting = false;
-    // However the action ends. Only while opened: an abandon already recorded or a finished screen stays as it is.
-    const doneActing = () =>
-      acting ? moveSession(session.id, "opened", { actedAt: new Date().toISOString() }).catch((err) => console.error("[ui-calling] couldn't mark the action done", err)) : undefined;
     try {
       if (!(await takeEvent(session, held, stored))) throw tooMany();
-      // The user is acting: an abandon check while the handler runs must not call them gone (UIC-151). Only while
-      // opened, and only where abandons are judged.
-      if (session.status === "opened" && abandonMs(session.surface)) {
-        await moveSession(session.id, "opened", { actingAt: new Date().toISOString() });
-        acting = true;
-      }
     } catch (err) {
       await own?.release();
       throw err;
@@ -294,7 +290,6 @@ export function createEmit(
       data = handler ? await handler(payload, ctxOf(session, key)) : undefined;
     } catch (err) {
       finished("failed");
-      await doneActing();
       // A code the contract doesn't list: the screen has no message for it.
       if (def.reasons && err instanceof SurfaceError && !def.reasons.includes(err.code)) {
         console.warn(`[ui-calling] ${session.surface}: the ${type} handler threw "${err.code}", which the event's reasons don't list`);
@@ -314,7 +309,6 @@ export function createEmit(
     finished(isUnchanged(data) ? "unchanged" : "ok");
     // The handler said nothing happened (a repeat): no event, no wake, just the screen's current data.
     if (isUnchanged(data)) {
-      await doneActing();
       await own?.finish();
       const raw = data.data ?? (await ctxOf(session).resolve().catch(() => undefined));
       const live = await freshLive(session);
@@ -336,7 +330,7 @@ export function createEmit(
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
       ...(requestHash ? { requestHash } : {}),
-    }, held).finally(doneActing);
+    }, held);
     recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     await own?.finish(event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));

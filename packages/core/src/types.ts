@@ -34,18 +34,15 @@ export type UiSession = {
   verifySends?: number;
   /** Events this link recorded or is recording, out of `maxEventsPerSession`. */
   eventsTaken?: number;
+  /** Actions the user started on the screen whose handlers haven't returned yet: the abandon check waits for them. */
+  acting?: number;
+  /** When the user last started one: their latest activity, and how a count left by an instance that died expires. */
+  actingAt?: string;
   /**
    * When an abandon check found this link finished (a waking event) after it expired: nothing can change on it any more,
    * so `ui.sweep()` and a restart skip it instead of reading its events on every run. Its status stays `opened`.
    */
   abandonSettledAt?: string;
-  /**
-   * When the user last started an action on the screen (its handler may still be running). The abandon check counts it
-   * as activity: someone acting isn't idle, though the action's event is recorded only when its handler returns.
-   */
-  actingAt?: string;
-  /** When the last action the user started ended, recorded or failed. Later than `actingAt`: nothing is running. */
-  actedAt?: string;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;
   /**
