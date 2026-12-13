@@ -3261,18 +3261,21 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}: an upload slower than eventKeyStaleMs keeps its key and its place in the slot`, async () => {
     const store = await fresh();
-    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 300 }), bootUploads(store, { eventKeyStaleMs: 300 })];
+    // Keys go stale after 1 s and are renewed every 333 ms: a CI runner that stalls a few hundred ms between two
+    // renewals doesn't make the slot's place look free to the other instance (UIC-154). The upload still runs past it.
+    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 1000 }), bootUploads(store, { eventKeyStaleMs: 1000 })];
     const t = await a.open();
     const g = gate();
     a.behave.hang = g.opened;
     const first = a.upload(t, "up-slow-0001");
-    await sleep(700);
+    await sleep(1500);
     assert.equal((await b.upload(t, "up-slow-0001")).status, 409, "the same upload, retried");
     const other = b.upload(t, "up-slow-0002");
     await sleep(100);
     g.open();
     assert.equal((await first).status, 200);
-    assert.equal((await other).json.reason, "too_many_files");
+    const second = await other;
+    assert.equal(second.json.reason, "too_many_files", `the other upload got ${second.status} ${JSON.stringify(second.json)}`);
     assert.equal(b.behave.puts, 0);
     assert.equal(await a.stored(), 1);
   });
