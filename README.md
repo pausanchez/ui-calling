@@ -101,7 +101,9 @@ The same pieces fit insurance claim intake (the return's steps and photo upload)
 
 ## Try the demo
 
-A hosted demo is on the roadmap; for now it runs from a clone, with no API key needed:
+**On your phone, nothing to install:** [ui-calling-try.vercel.app](https://ui-calling-try.vercel.app). Ask where your order is, open the screen the agent sends, move the delivery and come back: the agent already knows, and under its reply you see the text it read. Switch on "Carrier down" to watch it hear about an outage. It's a scripted agent with no AI model, and the code is in [`examples/try`](examples/try).
+
+The full demo, with returns, photo uploads, shifts and job applications, runs from a clone, with no API key needed:
 
 ```bash
 git clone https://github.com/pausanchez/ui-calling && cd ui-calling && npm install
