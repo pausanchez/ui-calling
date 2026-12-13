@@ -99,6 +99,7 @@ export type EventKeyClaim = { status: "claimed" } | { status: "running" } | { st
 export class UnknownEventError extends Error {
   constructor(public eventId: string) {
     super(`No event with id "${eventId}" to list events after`);
+    this.name = "UnknownEventError";
   }
 }
 
@@ -106,6 +107,7 @@ export class UnknownEventError extends Error {
 export class TurnBusyError extends Error {
   constructor(public conversationId: string) {
     super(`Another agent turn is still running for conversation "${conversationId}"`);
+    this.name = "TurnBusyError";
   }
 }
 
@@ -124,6 +126,7 @@ export class TurnAbortedError extends Error {
         ? `The agent turn for conversation "${conversationId}" ran past timeoutMs and was stopped`
         : `The agent turn for conversation "${conversationId}" lost its lease and was stopped: another turn may have started`) + hint,
     );
+    this.name = "TurnAbortedError";
   }
 }
 
