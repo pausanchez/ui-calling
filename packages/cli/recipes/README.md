@@ -14,6 +14,7 @@ Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide
 | [`multistep-form`](multistep-form.md) | The user gives several answers in order and may stop and come back |
 | [`file-upload`](file-upload.md) | The user has to send a photo or a document, and the agent should see it (in a chat or on a call) |
 | [`prefill`](prefill.md) | The user already said in the chat what the screen asks for |
+| [`trust-the-link`](trust-the-link.md) | Everything depends on the user tapping a link sent by WhatsApp or SMS: your domain, a preview with your brand and nothing personal, a message that says what it's for |
 | [`link-account`](link-account.md) | You must know which customer this WhatsApp user is before showing anything personal |
 | [`verify-before-showing`](verify-before-showing.md) | The screen shows what only that person should see (a payslip, a contract), and phones get shared |
 | [`third-party-failures`](third-party-failures.md) | A system behind the screen can fail, and both the user and the agent should know |
