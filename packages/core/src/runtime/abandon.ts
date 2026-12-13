@@ -3,10 +3,21 @@ import type { UiSession } from "../types";
 import { LIFECYCLE_TEXT, eventFinder, type RuntimeContext } from "./context";
 
 /**
+ * How long to wait before trying again after the store failed `failures` times in a row: 1 s, doubling, at most
+ * 5 min, ±20% so the screens an outage hit don't all come back at the same moment.
+ */
+function retryDelay(failures: number) {
+  const base = Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** Math.max(0, failures - 1));
+  return Math.round(base * (0.8 + Math.random() * 0.4));
+}
+const RETRY_FIRST_MS = 1000;
+const RETRY_MAX_MS = 5 * 60_000;
+
+/**
  * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
  * restart, and by `ui.sweep()` from a cron where no process stays alive.
  */
-export function createAbandon({ opts, store, impls, time, moveSession, record }: RuntimeContext) {
+export function createAbandon({ opts, store, impls, time, moveSession, record, trace }: RuntimeContext) {
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
   function abandonMs(surface: string) {
     // A surface this runtime doesn't implement (removed or renamed since the link was sent): without its contract,
@@ -68,52 +79,111 @@ export function createAbandon({ opts, store, impls, time, moveSession, record }:
     return "abandoned";
   }
 
-  function watchAbandon(sessionId: string, surface: string, delayMs = abandonMs(surface)) {
-    if (!abandonMs(surface) || opts.abandonTimers === false) return;
+  // One timer per screen: re-arming one (a restore retried, a check that ran again) replaces it, never adds another.
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Checks of a screen that failed in a row, for the wait before the next one. Cleared once one gets through.
+  const failures = new Map<string, number>();
+
+  // Screens being checked right now: a restore landing meanwhile leaves them to the check already running.
+  const checking = new Set<string>();
+
+  /**
+   * Run one screen's check, and watch it again when it's not done. Never throws: returns false when the store failed,
+   * after logging and tracing it.
+   */
+  async function checkOnce(session: UiSession): Promise<boolean> {
+    if (checking.has(session.id)) return true;
+    checking.add(session.id);
+    try {
+      const again = await checkAbandon(session.id);
+      failures.delete(session.id);
+      if (typeof again === "number") watchAbandon(session, again);
+      return true;
+    } catch (err) {
+      // A timer has nobody to throw to (an unhandled rejection would stop the process): log and trace it.
+      const n = (failures.get(session.id) ?? 0) + 1;
+      failures.set(session.id, n);
+      console.error(`[ui-calling] abandon check failed (${n} in a row), trying again`, err);
+      // The kind and code any other failed request gets for a store that threw.
+      trace(session, { step: "event.failed", type: "abandoned", kind: "infrastructure", code: "internal" });
+      return false;
+    } finally {
+      checking.delete(session.id);
+    }
+  }
+
+  /** From a timer: a one-off store failure mustn't leave the screen unwatched until the next restart. */
+  async function checkAndWatch(session: UiSession) {
+    if (!(await checkOnce(session))) watchAbandon(session, retryDelay(failures.get(session.id) ?? 1));
+  }
+
+  function watchAbandon(session: UiSession, delayMs = abandonMs(session.surface)) {
+    if (!abandonMs(session.surface) || opts.abandonTimers === false) return;
     // In-process timers stay dependency-free; `restored` below re-arms them after a restart. Hosts that don't
     // keep a process alive turn them off and call `ui.sweep()` from a cron instead.
-    const t = setTimeout(async () => {
-      try {
-        const again = await checkAbandon(sessionId);
-        if (typeof again === "number") watchAbandon(sessionId, surface, again);
-      } catch (err) {
-        // A timer has nobody to report to; an unhandled rejection here would stop the process.
-        console.error("[ui-calling] abandon check failed", err);
-      }
+    clearTimeout(timers.get(session.id));
+    const t = setTimeout(() => {
+      if (timers.get(session.id) === t) timers.delete(session.id);
+      void checkAndWatch(session);
     }, delayMs);
+    // Never keeps the process alive: a server or a test exits with screens still being watched.
     (t as { unref?: () => void }).unref?.();
+    timers.set(session.id, t);
   }
 
   // With a persistent store, screens opened before a restart still get their abandon check,
   // after whatever time they had left.
   // Started on the first request (or `ui.ready`), not at creation: creating the runtime must not open the store,
   // or `next build`, which imports routes, would create the production database.
+  // `ready` resolves after the first attempt, failed or not; a failed one is tried again in the background.
   let restored: Promise<void> | undefined;
+  let restoreFailures = 0;
   const restore = (): Promise<void> => (restored ??=
     opts.abandonTimers !== false && [...impls.keys()].some((name) => abandonMs(name)) && store.listSessions
-      ? store.listSessions({ status: "opened" }).then((sessions) => {
-          const due: UiSession[] = [];
-          for (const s of sessions) {
-            // An expired link is abandoned too: the user left it open and never came back.
-            if (!s.openedAt || s.abandonSettledAt || !abandonMs(s.surface)) continue;
-            const left = Date.parse(s.openedAt) + abandonMs(s.surface) - Date.now();
-            if (left > 0) watchAbandon(s.id, s.surface, left);
-            else due.push(s);
-          }
-          // Already past their time (after downtime, or the first start after updating there can be many): checked
-          // one after another, in the background, so the store isn't hit by all of them at once.
-          void (async () => {
-            for (const s of due) {
-              try {
-                const again = await checkAbandon(s.id);
-                if (typeof again === "number") watchAbandon(s.id, s.surface, again);
-              } catch (err) {
-                console.error("[ui-calling] abandon check failed", err);
-              }
-            }
-          })();
-        }, (err) => console.error("[ui-calling] couldn't restore abandon timers", err))
+      ? restoreOnce()
       : Promise.resolve());
+
+  async function restoreOnce(): Promise<void> {
+    let sessions: UiSession[];
+    try {
+      sessions = await store.listSessions!({ status: "opened" });
+    } catch (err) {
+      // Not memoized as done: until it gets through, screens opened before the restart have no timer.
+      const wait = retryDelay(++restoreFailures);
+      console.error(`[ui-calling] couldn't restore abandon timers (${restoreFailures} in a row), trying again in ${wait} ms`, err);
+      const t = setTimeout(() => void restoreOnce(), wait);
+      (t as { unref?: () => void }).unref?.();
+      return;
+    }
+    restoreFailures = 0;
+    const due: UiSession[] = [];
+    for (const s of sessions) {
+      // An expired link is abandoned too: the user left it open and never came back.
+      if (!s.openedAt || s.abandonSettledAt || !abandonMs(s.surface)) continue;
+      const left = Date.parse(s.openedAt) + abandonMs(s.surface) - Date.now();
+      if (left > 0) watchAbandon(s, left);
+      else due.push(s);
+    }
+    // Already past their time (after downtime, or the first start after updating there can be many): checked
+    // one after another, in the background, so the store isn't hit by all of them at once.
+    void checkDue(due, 0);
+  }
+
+  /**
+   * Check `due` in order. When the store fails, the rest wait together and go on from the screen that failed:
+   * one queue, so after an outage they don't all come back at once.
+   */
+  async function checkDue(due: UiSession[], failed: number): Promise<void> {
+    for (let i = 0; i < due.length; i++) {
+      if (await checkOnce(due[i]!)) {
+        failed = 0;
+        continue;
+      }
+      const t = setTimeout(() => void checkDue(due.slice(i), failed + 1), retryDelay(failed + 1));
+      (t as { unref?: () => void }).unref?.();
+      return;
+    }
+  }
 
   async function sweep(): Promise<{ abandoned: number }> {
     if (!store.listSessions) throw new Error("sweep() needs a store with listSessions(): use sqliteStore(), MemoryStore, or add it to yours");
