@@ -13,8 +13,14 @@ export type AdkAdapterOptions = {
    * so an event's `conversationId` and `subject` are the `sessionId` and `userId` to run the woken turn with.
    */
   who?: (ctx: ReadonlyContext) => Who;
-  /** Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. */
+  /**
+   * Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. It removes the
+   * others from the tool list, so the list changes when its answer does: with models that keep their reasoning, or to
+   * keep the prompt cached, use `allow` instead.
+   */
   filter?: (toolName: string, ctx: ReadonlyContext) => boolean;
+  /** Like `filter`, but the list stays whole: a tool it excludes is refused when the model calls it. */
+  allow?: (toolName: string, ctx: ReadonlyContext) => boolean;
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
   onLink?: (link: SurfaceLink, ctx: Context) => void;
   /** Called when the model calls `stay_silent`. The turn ends there: send nothing for it, whatever text came before. */
@@ -69,14 +75,17 @@ class SurfaceTool extends BaseTool {
 
   async runAsync({ args, toolContext }: RunAsyncToolRequest) {
     const who = { ...(this.opts.who ?? defaultWho)(toolContext), woken: isWoken(toolContext) };
-    const run = await this.ui.runTool(this.name, args, who, this.filter);
+    const { allow } = this.opts;
+    const run = await this.ui.runTool(this.name, args, who, (name) => (this.filter?.(name) ?? true) && (allow?.(name, toolContext) ?? true));
     if (run.ok && run.silent) {
       // End the turn here: no extra model call to hear it say nothing.
       toolContext.actions.skipSummarization = true;
       this.opts.onSilent?.(run.reason, toolContext);
     } else if (run.ok) this.opts.onLink?.(run.link, toolContext);
-    // The model reads this object as the tool output; failures say why instead of throwing.
-    return JSON.parse(run.content) as Record<string, unknown>;
+    // The model reads this object as the tool output; failures say why instead of throwing, under `error`: Gemini
+    // takes a response with an `error` key as a failed call.
+    const output = JSON.parse(run.content) as Record<string, unknown>;
+    return run.ok ? output : { error: output };
   }
 }
 

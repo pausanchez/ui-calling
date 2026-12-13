@@ -1,11 +1,17 @@
-import { jsonSchema, tool, type ToolSet, type UserContent } from "ai";
+import { jsonSchema, tool, type JSONValue, type ToolSet, type UserContent } from "ai";
 import type { AgentPart, SurfaceLink, UiCalling, Who } from "@ui-calling/core";
 
 export type AiSdkAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
   onLink?: (link: SurfaceLink) => void;
-  /** Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. */
+  /**
+   * Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. It removes the
+   * others from the tool list, so the list changes when its answer does: with models that keep their reasoning, or to
+   * keep the prompt cached, use `allow` instead.
+   */
   filter?: (toolName: string) => boolean;
+  /** Like `filter`, but the list stays whole: a tool it excludes is refused when the model calls it. */
+  allow?: (toolName: string) => boolean;
   /**
    * Set on every turn if your agent runs on screen events: `true` when a screen started it, `false` when the user wrote.
    * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
@@ -36,12 +42,19 @@ export function aiSdkTools(ui: UiCalling, who: Who | (() => Who), opts: AiSdkAda
           description: t.description,
           inputSchema: jsonSchema(t.input_schema as Parameters<typeof jsonSchema>[0]),
           execute: async (input: unknown) => {
-            const run = await ui.runTool(t.name, input, withTurn(typeof who === "function" ? who() : who, opts.woken));
+            const run = await ui.runTool(t.name, input, withTurn(typeof who === "function" ? who() : who, opts.woken), opts.allow);
             if (run.ok && run.silent) opts.onSilent?.(run.reason);
             else if (run.ok) opts.onLink?.(run.link);
             // The model reads this object as the tool output; failures say why instead of throwing.
             return JSON.parse(run.content) as Record<string, unknown>;
           },
+          // Failures go to the model as `error-json`, which providers with an error flag set (Anthropic's `is_error`).
+          // Read from the output's shape, not kept aside: this also runs on a history rebuilt from JSON
+          // (`convertToModelMessages`), and the same result must come out the same, or the prompt cache misses.
+          toModelOutput: ({ output }: { output: unknown }) =>
+            (output as { status?: unknown } | null)?.status === "error"
+              ? { type: "error-json" as const, value: output as JSONValue }
+              : { type: "json" as const, value: output as JSONValue },
         }),
       ]),
   );

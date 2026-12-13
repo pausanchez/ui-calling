@@ -1,12 +1,19 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
+import { ToolError } from "@anthropic-ai/sdk/lib/tools/ToolError";
 import type { AgentPart, SurfaceLink, ToolRun, UiCalling, Who } from "@ui-calling/core";
 
 export type AnthropicAdapterOptions = {
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
   onLink?: (link: SurfaceLink) => void;
-  /** Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. */
+  /**
+   * Offer only some surfaces, e.g. hide everything but an account-linking screen until the user is known. It removes the
+   * others from the tool list, so the list changes when its answer does: with models that keep their reasoning, or to
+   * keep the prompt cached, use `allow` instead.
+   */
   filter?: (toolName: string) => boolean;
+  /** Like `filter`, but the list stays whole: a tool it excludes is refused when the model calls it. */
+  allow?: (toolName: string) => boolean;
   /**
    * Set on every turn if your agent runs on screen events: `true` when a screen started it, `false` when the user wrote.
    * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
@@ -57,6 +64,9 @@ export async function anthropicToolResult(
  *     tools: anthropicRunnableTools(ui, { conversationId, subject }, { onLink: (l) => links.push(l) }),
  *   });
  *   // send the final text, with links[] as buttons
+ *
+ * A tool's `run` throws a `ToolError` when the call fails (bad input, a refused tool, the surface's own error), so the
+ * runner sends its content back marked `is_error`. Calling `run` yourself, catch it: `err.content` is the JSON.
  */
 export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), opts: AnthropicAdapterOptions = {}) {
   return ui
@@ -68,9 +78,11 @@ export function anthropicRunnableTools(ui: UiCalling, who: Who | (() => Who), op
         inputSchema: t.input_schema as { type: "object" },
         run: async (input) => {
           const resolved = typeof who === "function" ? who() : who;
-          const run = await ui.runTool(t.name, input, opts.woken === undefined ? resolved : { ...resolved, woken: opts.woken });
-          if (run.ok && run.silent) opts.onSilent?.(run.reason);
-          else if (run.ok) opts.onLink?.(run.link);
+          const run = await ui.runTool(t.name, input, opts.woken === undefined ? resolved : { ...resolved, woken: opts.woken }, opts.allow);
+          // Thrown as a ToolError, the runner sends this content back marked `is_error`.
+          if (!run.ok) throw new ToolError(run.content);
+          if (run.silent) opts.onSilent?.(run.reason);
+          else opts.onLink?.(run.link);
           return run.content;
         },
       }),

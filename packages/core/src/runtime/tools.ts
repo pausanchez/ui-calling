@@ -125,6 +125,7 @@ export function createTools({ opts, time }: RuntimeContext, { prefix, silentList
     } catch (err) {
       const error =
         err instanceof UiCallingError ? { code: err.code, message: err.message } : (({ code, message }) => ({ code, message }))(toErrorInfo(err));
+      // Every failure says `status: "error"`: `aiSdkTools` reads it to mark the result as an error for the model.
       return { ok: false, content: JSON.stringify({ status: "error", ...error }), error };
     }
   }
