@@ -25,6 +25,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 | `packages/cli` | `ui-calling` CLI, `registry/` (blocks, parts and tokens), `templates/` (`ui-calling new`, `--template steps`), `GUIDE.md`, `recipes/` (`ui-calling guide <recipe>`) |
 | `e2e`, `playwright.config.ts` | End-to-end tests: Playwright drives the demo's screens on WebKit (iPhone) and Chromium (`npm run test:e2e`) |
 | `apps/demo` | Simulated WhatsApp chat + order status, returns, shift picker (PIN) and job application surfaces + Claude or scripted agent |
+| `examples/try` | The public demo (UIC-119): Next.js on Vercel + Postgres, a web chat with a scripted agent and the `order-status` block, one conversation per visitor cookie. Not a workspace: it installs the published packages, so a contract change on `main` reaches it only when its versions are bumped. `npm test` there runs it end to end on PGlite; CI's `try-demo` job runs that and `next build` |
 
 ## Commands
 

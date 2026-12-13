@@ -12,6 +12,12 @@
       "runtimeExecutable": "python3",
       "runtimeArgs": ["-m", "http.server", "4400", "--directory", "docs-site"],
       "port": 4400
+    },
+    {
+      "name": "try",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--prefix", "examples/try", "--", "--port", "3119"],
+      "port": 3119
     }
   ]
 }
