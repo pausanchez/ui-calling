@@ -1597,11 +1597,11 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
 });
 
-await check("startCall rings 15 s unless told otherwise, and asks Twilio to tell a machine from a person", async () => {
+await check("startCall rings 20 s unless told otherwise, and asks Twilio to tell a machine from a person", async () => {
   const twilio = fakeTwilioApi();
   const call = { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice" };
   await startCall(creds, call, { fetch: twilio.fetch });
-  assert.equal(twilio.calls[0]!.params.Timeout, "15", "short enough to hang up before the carrier's voicemail picks up");
+  assert.equal(twilio.calls[0]!.params.Timeout, "20", "short enough to hang up before the carrier's voicemail picks up");
   assert.equal(twilio.calls[0]!.params.MachineDetection, undefined, "detection is opt-in: it costs extra and delays the person");
   await startCall(creds, { ...call, ringSeconds: 25, machineDetection: "hang-up" }, { fetch: twilio.fetch });
   assert.equal(twilio.calls[1]!.params.Timeout, "25");
@@ -1632,6 +1632,10 @@ await check("answeredBy reads Twilio's verdict; machineTwiml leaves the message 
 await check("callSubject on a call we placed is the person called, not our number", () => {
   assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", direction: "outbound-api" }), phoneSubject("+34600000001"));
   assert.equal(callSubject({ from: "+34600000001", to: "+15550000000", callSid: "CA1", direction: "inbound" }), phoneSubject("+34600000001"));
+  // The webhook's Direction is documented for placed calls; the setup's isn't: the webhook passes it on, and it wins.
+  assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", customParameters: { direction: "outbound-api" } }), phoneSubject("+34600000001"));
+  assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", direction: "OUTBOUND", customParameters: {} }), phoneSubject("+34600000001"));
+  assert.equal(callSubject({ from: "+34600000001", to: "+15550000000", callSid: "CA1", direction: "outbound-api", customParameters: { direction: "inbound" } }), phoneSubject("+34600000001"));
 });
 
 /** A server that places calls: its voice webhook starts the agent for a person only, and its status callback records how each call ended. */
@@ -1661,14 +1665,15 @@ async function outboundApp(machineDetection?: "hang-up" | "leave-message") {
       return void res.end(machineTwiml(machineDetection === "leave-message" ? { message: "Hola, te llamaba de Acme. Vuelve a probar en la web.", language: "es-ES" } : {}));
     }
     status.set(params.CallSid!, "in-progress");
-    res.end(conversationRelayTwiml({ url: `${base.replace(/^http/, "ws")}/ws`, language: "es-ES", welcomeGreeting: "Hola, soy el agente de Acme." }));
+    res.end(conversationRelayTwiml({ url: `${base.replace(/^http/, "ws")}/ws`, language: "es-ES", welcomeGreeting: "Hola, soy el agente de Acme.", parameters: { direction: params.Direction! } }));
   });
   const wss = new WebSocketServer({ server });
   const subjects: string[] = [];
   wss.on("connection", (ws) => {
     const relay = conversationRelay({
       send: (json) => ws.send(json),
-      onSetup: (setup) => void subjects.push(callSubject(setup)),
+      // As if Twilio's setup carried no direction (it's documented for calls to you only): the parameter decides.
+      onSetup: (setup) => void subjects.push(callSubject({ ...setup, direction: undefined })),
       onPrompt: (text) => {
         prompts.push(text);
         const reply = relay.reply();

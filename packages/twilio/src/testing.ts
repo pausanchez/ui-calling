@@ -110,6 +110,10 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
   const url = attr(twiml, "url");
   if (!url) throw new Error(`The voice webhook's TwiML has no <ConversationRelay url="…">: ${twiml.slice(0, 200)}`);
   const lang = opts.lang ?? attr(twiml, "language") ?? "en-US";
+  // The TwiML's <Parameter>s arrive in setup as customParameters.
+  const customParameters = Object.fromEntries(
+    [...twiml.matchAll(/<Parameter\b[^>]*?\sname="([^"]*)"[^>]*?\svalue="([^"]*)"/g)].map((m) => [unescape(m[1]!), unescape(m[2]!)]),
+  );
 
   const wsHeaders: Record<string, string> = {};
   if (opts.authToken) wsHeaders["x-twilio-signature"] = await twilioSignature(opts.authToken, url);
@@ -208,7 +212,8 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
     return answer;
   };
 
-  send({ type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction, callType: "PSTN", callStatus: direction === "inbound" ? "RINGING" : "IN-PROGRESS", customParameters: {} });
+  // Twilio documents the setup of a call to you only: on a placed call, its direction and callStatus are a guess.
+  send({ type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction, callType: "PSTN", callStatus: direction === "inbound" ? "RINGING" : "IN-PROGRESS", customParameters });
   // The welcome greeting plays from Twilio, before your server says anything: reported like any other text.
   const greeting = attr(twiml, "welcomeGreeting");
   if (greeting) {
@@ -219,7 +224,7 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
 
   return {
     twiml,
-    setup: { type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction },
+    setup: { type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction, customParameters },
     heard,
     say,
     listen,
@@ -283,8 +288,8 @@ export type FakeTwilioCall = {
    * requests the webhook as for a person. Then "completed" goes to `statusCallback`.
    */
   answerByMachine(opts?: { authToken?: string; answeredBy?: string }): Promise<MachineAnswer>;
-  /** Nobody picks up within `Timeout`, or they reject it ("no-answer"), or "busy" or "failed": only `statusCallback` hears of it. */
-  unanswered(status?: "no-answer" | "busy" | "failed", opts?: { authToken?: string }): Promise<void>;
+  /** Nobody picks up within `Timeout`, or they reject it ("no-answer"), or "busy", "failed", "canceled": only `statusCallback` hears of it. */
+  unanswered(status?: "no-answer" | "busy" | "failed" | "canceled", opts?: { authToken?: string }): Promise<void>;
 };
 
 export type FakeTwilioApi = {
@@ -340,7 +345,7 @@ export function fakeTwilioApi(opts: { onMessage?: (sms: FakeTwilioApi["messages"
           hungUp: /<Hangup\b[^>]*\/?>\s*<\/Response>\s*$/.test(twiml),
         };
       },
-      unanswered: (s = "no-answer", o = {}) => status(s, o.authToken ?? opts.authToken),
+      unanswered: (s = "no-answer", o = {}) => status(s, o.authToken ?? opts.authToken, { CallDuration: "0" }),
     };
   };
   const api: FakeTwilioApi = {

@@ -110,22 +110,25 @@ export type StartCallOptions = {
   /** Record in stereo, one channel per side, so you can tell what the person said from what the agent said (and from its echo). */
   record?: boolean;
   /**
-   * How long it rings before Twilio gives up ("no-answer"), in seconds (5 to 600; Twilio's `Timeout`). Default 15:
-   * carriers send an unanswered call to voicemail after about 20 s, and Twilio can add up to 5 s of its own, so a
-   * longer ring reaches the voicemail, which picks up like a person. A rejected call can go to voicemail at once:
-   * only `machineDetection` catches that.
+   * How long Twilio waits for an answer before giving up ("no-answer"), in seconds (5 to 600; Twilio's `Timeout`,
+   * whose default is 60). Default 20: a carrier sends an unanswered call to voicemail after a delay it and the
+   * person set, often 15 to 30 s, and the voicemail picks up like a person. Shorter catches more voicemails and
+   * misses more people: it counts from when Twilio dials, so a call abroad rings a few seconds less. A rejected
+   * call can go to voicemail at once: only `machineDetection` catches that.
    */
   ringSeconds?: number;
   /**
    * Twilio's answering machine detection (`MachineDetection`), synchronous: it listens first and requests `url`
    * only once it knows, with `AnsweredBy` in the form (read it with `answeredBy()`). Answer a machine with
    * `machineTwiml()` instead of ConversationRelay, so the agent never talks to a voicemail.
-   * - "hang-up" (`Enable`): the verdict as soon as Twilio has one, usually 2 to 4 s; hang up on a machine.
+   * - "hang-up" (`Enable`): the verdict as soon as Twilio has one; hang up on a machine.
    * - "leave-message" (`DetectMessageEnd`): a person's verdict comes as fast, a machine's after its greeting ends
    *   (usually at the beep), so `machineTwiml({ message })` is said onto the recording.
-   * Off by default: Twilio charges for it, and the person who answers hears silence until it decides (the
-   * ConversationRelay `welcomeGreeting` plays after). It can mistake a person for a machine, so say on your page
-   * what happened and let them ask for another call. Tune it with `params` (`MachineDetectionTimeout`, …).
+   * Off by default: Twilio charges for it, and the person who answers hears a few seconds of silence while it
+   * decides (the ConversationRelay `welcomeGreeting` plays after). It can mistake a person for a machine, so say
+   * on your page what happened and let them ask for another call. "unknown" comes after `MachineDetectionTimeout`
+   * (30 s; a long voicemail greeting with "leave-message") or 5 s of silence (a person who says nothing): tune them
+   * with `params`.
    */
   machineDetection?: "hang-up" | "leave-message";
   /** Any other Create a Call parameter, as Twilio names it (`MachineDetectionTimeout`, `CallerId`, …). They win over the options above. */
@@ -133,13 +136,14 @@ export type StartCallOptions = {
 };
 
 /**
- * Place a call that Twilio connects to `url` (your voice webhook) when answered. It rings `ringSeconds` (15) and
- * then ends as "no-answer", before the carrier's voicemail picks up; `machineDetection` catches the voicemails
- * that answer sooner.
+ * Place a call that Twilio connects to `url` (your voice webhook) when answered. It rings `ringSeconds` (20) and
+ * then ends as "no-answer", before most carriers' voicemail picks up; `machineDetection` catches the voicemails
+ * that answer sooner. Your webhook gets Twilio's `Direction` ("outbound-api"): pass it on to `callSubject` in
+ * `conversationRelayTwiml({ parameters: { direction: form.Direction } })`.
  */
 export async function startCall(credentials: TwilioCredentials, call: StartCallOptions, opts?: FetchOption): Promise<{ sid: string }> {
-  const ring = call.ringSeconds ?? 15;
-  if (!Number.isInteger(ring) || ring < 5 || ring > 600) throw new RangeError(`ringSeconds must be a whole number of seconds from 5 to 600 (Twilio's Timeout), not ${call.ringSeconds}`);
+  const ring = call.ringSeconds ?? 20;
+  if (!Number.isInteger(ring) || ring < 5 || ring > 600) throw new RangeError(`ringSeconds must be a whole number of seconds from 5 to 600, not ${call.ringSeconds}`);
   const res = await twilioPost(
     credentials,
     "Calls",
@@ -214,11 +218,14 @@ export type RelayMessage =
 /**
  * The subject for this caller's sessions: their number, like an SMS to them (`phoneSubject`), or the call itself
  * when the number is withheld. A withheld number can't get an SMS either: offer another way or skip the screen.
- * On a call you placed (`direction` "outbound-…", as `startCall` makes them), it's the person called: `to`, since
- * Twilio's `from` is then your number.
+ * On a call you placed (`startCall`), it's the person called: `to`, since Twilio's `from` is then your number. It
+ * knows the call is outbound from `customParameters.direction`, which your webhook sets to the `Direction` Twilio
+ * posted it (`conversationRelayTwiml({ parameters: { direction } })`), or else from the setup's `direction`, which
+ * Twilio documents only for calls to you.
  */
-export function callSubject(setup: Pick<RelaySetup, "from" | "callSid"> & { to?: string; direction?: string }) {
-  const person = setup.direction?.startsWith("outbound") ? setup.to : setup.from;
+export function callSubject(setup: Pick<RelaySetup, "from" | "callSid"> & { to?: string; direction?: string; customParameters?: Record<string, string> }) {
+  const outbound = /^outbound/i.test(setup.customParameters?.direction ?? setup.direction ?? "");
+  const person = outbound ? setup.to : setup.from;
   return /^\+\d{6,}$/.test(person ?? "") ? phoneSubject(person!) : `call:${setup.callSid}`;
 }
 

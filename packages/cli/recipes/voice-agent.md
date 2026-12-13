@@ -92,11 +92,13 @@ app.post("/voice", express.urlencoded({ extended: false }), async (req, res) => 
   const signature = req.get("x-twilio-signature");
   if (AUTH_TOKEN && !(await validateTwilioSignature(AUTH_TOKEN, `${PUBLIC_URL}/voice`, req.body, signature))) return void res.sendStatus(403);
   // On a call callPerson placed, Twilio says who answered (none on a call to you). A voicemail never gets the agent:
-  // leave the message and hang up. "unknown" (Twilio couldn't tell in time) gets the agent: hanging up on a person is worse.
+  // leave the message and hang up. "unknown" (Twilio couldn't tell in time: a person who said nothing, or a long
+  // voicemail greeting) gets the agent: hanging up on a person is worse.
   const by = answeredBy(req.body);
   if (by) placed.set(req.body.CallSid, by === "machine" || by === "fax" ? "machine" : "in-progress");
   if (by === "machine" || by === "fax") return void res.type("text/xml").send(machineTwiml({ message: MESSAGES.voicemail, language: LANGUAGE }));
-  res.type("text/xml").send(conversationRelayTwiml({ url: `${PUBLIC_URL.replace(/^http/, "ws")}/ws`, language: LANGUAGE, welcomeGreeting: MESSAGES.greeting }));
+  // Direction ("inbound", or "outbound-api" for callPerson's calls) reaches setup.customParameters: callSubject reads it.
+  res.type("text/xml").send(conversationRelayTwiml({ url: `${PUBLIC_URL.replace(/^http/, "ws")}/ws`, language: LANGUAGE, welcomeGreeting: MESSAGES.greeting, parameters: { direction: req.body.Direction } }));
 });
 
 // Calling them instead: how each call placed went, for your page to show ("ringing", "no-answer", "busy", "failed",
@@ -109,12 +111,12 @@ export const placed = new Map<string, string>();
 export async function callPerson(to: string) {
   const { sid } = await startCall(
     credentials,
-    // Rings 15 s (ringSeconds), then "no-answer", before the carrier's voicemail picks up; a voicemail that answers
+    // Rings 20 s (ringSeconds), then "no-answer", before most carriers' voicemail picks up; a voicemail that answers
     // sooner (a rejected call) is caught by machineDetection, and /voice leaves the message.
     { to, from: NUMBER, url: `${PUBLIC_URL}/voice`, statusCallback: `${PUBLIC_URL}/call-status`, machineDetection: "leave-message" },
     twilioFetch,
   );
-  placed.set(sid, "ringing");
+  if (!placed.has(sid)) placed.set(sid, "ringing"); // its status callback may have come first
   return sid;
 }
 // Twilio posts each placed call's end here: signed like /voice.
@@ -325,7 +327,7 @@ server.listen(PORT, () => console.log(`Voice agent on ${PUBLIC_URL}: point your 
 Run it with `npx tsx server/voice.ts`. Then point your number's voice webhook at `PUBLIC_URL/voice` (a tunnel in development), with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER` and `ANTHROPIC_API_KEY` set. What each part does:
 
 - **`/voice`** answers with TwiML. Twilio posts a form, so `express.urlencoded()` parses it on that route only: the screens' API reads the raw body and must come before any body parser. `conversationRelayTwiml` turns on speaker events, which the relay needs to know who is speaking, and `ignoreBackchannel` (Twilio's default is off), so a "vale" while the agent speaks doesn't cut it off.
-- **Calling them.** `callPerson(to)` places the call with `startCall`: it rings 15 s (`ringSeconds`) and ends as "no-answer", since carriers send an unanswered call to voicemail after about 20 s. A rejected call can reach voicemail at once, so `machineDetection: "leave-message"` has Twilio listen before it requests `/voice`, and tell it who answered (`answeredBy(req.body)`): a voicemail gets `machineTwiml({ message })` after its beep, never the agent. `placed` keeps each call's state for your page: `/call-status` gets "no-answer", "busy", "failed" or "completed" from Twilio, `/voice` sets "machine". The person waits a second or two in silence while Twilio decides; leave detection out (and the cost Twilio charges for it) if your calls go to people who expect them on a line with no voicemail. `callSubject(setup)` is the person called on these calls (`to`), not your number.
+- **Calling them.** `callPerson(to)` places the call with `startCall`: it rings 20 s (`ringSeconds`) and ends as "no-answer", since carriers send an unanswered call to voicemail after a delay they and the person set, often 15 to 30 s (shorter catches more voicemails and misses more people). A rejected call can reach voicemail at once, so `machineDetection: "leave-message"` has Twilio listen before it requests `/voice`, and tell it who answered (`answeredBy(req.body)`): a voicemail gets `machineTwiml({ message })` after its beep, never the agent. `placed` keeps each call's state for your page: `/call-status` gets "no-answer", "busy", "failed" or "completed" from Twilio, `/voice` sets "machine". The person waits a few seconds in silence while Twilio decides; leave detection out (and the cost Twilio charges for it) if your calls go to people who expect them on a line with no voicemail. "unknown" gets the agent: it comes after 5 s of silence (a person who says nothing) or after `MachineDetectionTimeout` (30 s; a long voicemail greeting), both tunable with `startCall`'s `params`. `/voice` passes Twilio's `Direction` to the relay as a parameter, so `callSubject(setup)` is the person called on these calls (`to`), not your number: Twilio documents the setup message's own `direction` only for calls to you.
 - **Signatures, on both.** The webhook is signed for the URL Twilio called, with its form; the WebSocket handshake for its `wss://` URL, with no params. The server refuses a bad one before upgrading. Without `TWILIO_AUTH_TOKEN` it checks nothing and warns: set it before Twilio has the address.
 - **One message per round, text and tool calls together.** The API wants a reply's text and its `tool_use` blocks in one assistant message, and their `tool_result`s in the next one. Each round streams into a new `relay.reply()`, the follow-up after a tool call too; it queues behind the reply still playing, so the agent never cuts its own sentence.
 - **Four rounds at most.** If every round calls a tool, the turn ends on their results, which the API accepts, and the model answers them on the caller's next turn. Raise it if your agent chains more tools.
@@ -496,7 +498,7 @@ const noAnswer = await callPerson("+34600000002");
 await texts.calls.at(-1)!.unanswered(); // rang ringSeconds (Timeout 15) with nobody there
 assert.equal(placed.get(noAnswer), "no-answer");
 const toVoicemail = await callPerson("+34600000002");
-assert.equal(texts.calls.at(-1)!.params.Timeout, "15");
+assert.equal(texts.calls.at(-1)!.params.Timeout, "20");
 const voicemail = await texts.calls.at(-1)!.answerByMachine();
 assert.ok(!voicemail.connected, "the agent never talks to a voicemail");
 assert.deepEqual(voicemail.said, [MESSAGES.voicemail]);
