@@ -300,7 +300,7 @@ export type UiCallingOptions = {
   toolPrefix?: string;
   /** Used when a caller doesn't pass `locale`. */
   defaultLocale?: string;
-  /** Wake the agent the first time each kind of error happens in a session. Default true. */
+  /** Wake the agent the first time an error with each `code` happens in a session (errors the screen reports: once). Default true. */
   wakeOnError?: boolean;
   /**
    * Default `false`. `true`: the first `opened` of each link is recorded with `wake: true`, so `onEvent` runs a turn

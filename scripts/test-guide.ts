@@ -141,6 +141,13 @@ const { ui, model, send, eventsSinceLastTurn } = (globalThis as any).guideAdk as
 const SYSTEM_PROMPT = "Help.";
 ${block("adkToolset(ui, {", "new Runner(").replace(/model: "[^"]+"/, "model")}`,
   );
+  // docs/quickstart.md's agent.ts, as a reader pastes it next to the ui.ts `init` writes: typechecked with the rest.
+  // (It's checked end to end by hand in a new Next.js app: it needs a real model and a browser.)
+  const quickstart = /create `agent\.ts`:\n\n```ts\n([\s\S]*?)^```$/m.exec(readFileSync(join(root, "docs/quickstart.md"), "utf8"))?.[1];
+  assert.ok(quickstart, "docs/quickstart.md shows its agent.ts");
+  mkdirSync(join(tmp, "quickstart", "ui-calling"), { recursive: true });
+  writeFileSync(join(tmp, "quickstart", "agent.ts"), quickstart);
+  writeFileSync(join(tmp, "quickstart", "ui-calling", "ui.ts"), 'import type { UiCalling } from "@ui-calling/core";\nexport declare const ui: UiCalling;\n');
   writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts"] }));
   // With the strict options `tsc --init` sets, as a project that pastes them may have.
   execFileSync("node", [join(root, "scripts/typecheck-strict.mjs"), join(tmp, "tsconfig.json")], { cwd: root, stdio: "inherit" });
