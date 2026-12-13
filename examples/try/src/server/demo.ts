@@ -2,7 +2,7 @@ import { TurnBusyError, createUiCalling } from "@ui-calling/core";
 import { postgresStore } from "@ui-calling/postgres";
 import { uiCallingHandler } from "@ui-calling/server";
 import { orderStatusImpl } from "../ui-calling/order-status.server";
-import { scriptedAgent } from "./agent";
+import { TooFastError, scriptedAgent } from "./agent";
 import type { Db } from "./db";
 import { KEEP_HOURS, MAX_TEXT, conversationOf, isVisitorId, newVisitorId, visitors as visitorsTable } from "./visitors";
 
@@ -43,6 +43,7 @@ export function createDemo({ db, baseUrl, keepAlive = () => {}, cronSecret }: Op
     maxEventsPerSession: 50,
   });
   const agent = scriptedAgent(ui, visitors);
+  const inFlight = new Set<string>();
 
   // A screen woke the agent (the user moved the delivery, or it failed): answer in the chat. The screen's request
   // has already been answered, so the function must stay alive until the turn is done.
@@ -86,15 +87,20 @@ export function createDemo({ db, baseUrl, keepAlive = () => {}, cronSecret }: Op
     if (action === "") {
       const text = typeof body.text === "string" ? clean(body.text).slice(0, MAX_TEXT) : "";
       if (!text) return answer(400, { error: "empty_message" });
-      if (await tooFast(id)) return answer(429, { error: "slow_down" });
+      // One message at a time per visitor on this instance: a burst gets 429 at once instead of queueing.
+      if (inFlight.has(id)) return answer(429, { error: "busy" });
+      inFlight.add(id);
       try {
         const v = await agent.runTurn(id, { text, ...(locale ? { locale } : {}) });
         return answer(200, { messages: v.messages, carrierDown: v.carrierDown, locale: v.locale });
       } catch (err) {
         // Another turn holds this conversation (a burst of messages): say so soon instead of holding a function.
         if (err instanceof TurnBusyError) return answer(429, { error: "busy" });
+        if (err instanceof TooFastError) return answer(429, { error: "slow_down" });
         console.error("[try] turn failed", err);
         return answer(503, { error: "agent_unavailable" });
+      } finally {
+        inFlight.delete(id);
       }
     }
     if (action === "reset") {
@@ -112,6 +118,8 @@ export function createDemo({ db, baseUrl, keepAlive = () => {}, cronSecret }: Op
       return answer(200, { messages: [], carrierDown: false, locale: locale ?? null });
     }
     if (action === "carrier") {
+      // A visitor who hasn't written yet gets their row here, but only with the cookie the chat's first load set.
+      if (id === cookie) await visitors.getOrCreate(id);
       await visitors.setCarrierDown(id, body.down === true);
       return answer(200, { carrierDown: body.down === true });
     }
@@ -127,15 +135,12 @@ export function createDemo({ db, baseUrl, keepAlive = () => {}, cronSecret }: Op
     if (!cronSecret || req.headers.get("authorization") !== `Bearer ${cronSecret}`) return new Response(null, { status: 401 });
     const { sessions } = await ui.forget({ expiredBefore: new Date(Date.now() - 3_600_000).toISOString() });
     const removed = await visitors.removeIdle(KEEP_HOURS);
+    // An action that was already running when its link was reset can append an event after the reset deleted the
+    // session: nothing else would ever delete it.
+    await db.query("DELETE FROM ui_events e WHERE NOT EXISTS (SELECT 1 FROM ui_sessions s WHERE s.id = e.session_id)");
     return Response.json({ visitors: removed, sessions });
   }
 
-  /** More than 20 messages in 5 minutes from one visitor: a script, not a person trying the demo. */
-  async function tooFast(id: string) {
-    const v = await visitors.get(id);
-    const since = Date.now() - 5 * 60_000;
-    return (v?.messages ?? []).filter((m) => m.role === "user" && Date.parse(m.at) > since).length >= 20;
-  }
 
   return { ui, visitors, agent, screens, chat, cleanup };
 }

@@ -15,6 +15,8 @@ export function scriptedAgent(ui: UiCalling, visitors: Visitors) {
     // A chat message waits a few seconds at most for a turn already running; a woken turn waits longer.
     return ui.turn(conversationId, async () => {
       const v = await visitors.getOrCreate(visitorId);
+      // Checked inside the turn, so messages sent at once (or to several instances) are counted one after another.
+      if (input.text && tooFast(v)) throw new TooFastError();
       if (input.locale) v.locale = input.locale;
       // Their words go in before anything can fail, so a reload still shows what they wrote.
       if (input.text) {
@@ -30,7 +32,10 @@ export function scriptedAgent(ui: UiCalling, visitors: Visitors) {
       const context = events.length ? formatEventsForAgent(events, { timeZone: ui.timeZone, woken }) : undefined;
       const answer = await reply(v, events, input.text);
       if (answer) v.messages.push({ ...message("agent", answer.text), ...(answer.link ? { link: answer.link } : {}), ...(context ? { context } : {}) });
-      if (all.length) v.lastEventId = all.at(-1)!.id;
+      if (all.length) {
+        v.lastEventId = all.at(-1)!.id;
+        v.lastEventAt = all.at(-1)!.at;
+      }
       await visitors.saveChat(v);
       return v;
     }, input.text ? { waitMs: 10_000 } : {});
@@ -42,8 +47,9 @@ export function scriptedAgent(ui: UiCalling, visitors: Visitors) {
     // newest one wins: that's what the user is waiting to hear about.
     const action = events.findLast((e) => (e.kind === "domain" && ACTIONS.includes(e.type)) || e.kind === "error");
     if (!text) {
-      if (!action) return undefined;
-      return { text: aboutAction(v, action) };
+      // A screen woke the agent: answer about what woke it, not a quiet error that came after.
+      const woke = events.findLast((e) => e.wake && ((e.kind === "domain" && ACTIONS.includes(e.type)) || e.kind === "error"));
+      return woke ? { text: aboutAction(v, woke) } : undefined;
     }
 
     if (ORDER.test(text)) {
@@ -80,10 +86,18 @@ export function scriptedAgent(ui: UiCalling, visitors: Visitors) {
     if (!v.lastEventId) return ui.events(conversationId);
     return ui.events(conversationId, { after: v.lastEventId }).catch(async (err) => {
       if (!(err instanceof UnknownEventError)) throw err;
-      const lastReply = v.messages.findLast((m) => m.role === "agent")?.at ?? "";
-      return (await ui.events(conversationId)).filter((e) => e.at > lastReply);
+      const cursorAt = v.lastEventAt ?? "";
+      return (await ui.events(conversationId)).filter((e) => e.at > cursorAt);
     });
   }
+}
+
+/** A visitor sent more than 20 messages in 5 minutes: a script, not a person trying the demo. */
+export class TooFastError extends Error {}
+
+function tooFast(v: Visitor) {
+  const since = Date.now() - 5 * 60_000;
+  return v.messages.filter((m) => m.role === "user" && Date.parse(m.at) > since).length >= 20;
 }
 
 export type ScriptedAgent = ReturnType<typeof scriptedAgent>;

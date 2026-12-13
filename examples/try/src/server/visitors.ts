@@ -22,6 +22,7 @@ export type Visitor = {
   locale: "en" | "es";
   messages: ChatMessage[];
   lastEventId: string | null; // the last ui-calling event a finished turn read
+  lastEventAt: string | null; // and its time, for when the cleanup deleted that event
   eta: Slot | null; // the delivery slot after a reschedule; null: the order's first one
   issue: { reason: string; ticket: string } | null;
   carrierDown: boolean;
@@ -57,6 +58,7 @@ export function visitors(db: Db) {
            locale text NOT NULL DEFAULT 'en',
            messages jsonb NOT NULL DEFAULT '[]',
            last_event_id text,
+           last_event_at text,
            eta jsonb,
            issue jsonb,
            carrier_down boolean NOT NULL DEFAULT false,
@@ -76,6 +78,7 @@ export function visitors(db: Db) {
     locale: r.locale === "es" ? "es" : "en",
     messages: typeof r.messages === "string" ? JSON.parse(r.messages) : r.messages,
     lastEventId: r.last_event_id,
+    lastEventAt: r.last_event_at,
     eta: typeof r.eta === "string" ? JSON.parse(r.eta) : r.eta,
     issue: typeof r.issue === "string" ? JSON.parse(r.issue) : r.issue,
     carrierDown: r.carrier_down,
@@ -91,12 +94,13 @@ export function visitors(db: Db) {
       return (await this.get(id))!;
     },
     /** The chat only. The order and the switch have their own writes: a screen action can land during a turn. */
-    async saveChat(v: Pick<Visitor, "id" | "locale" | "messages" | "lastEventId">) {
-      await q("UPDATE try_visitors SET locale = $2, messages = $3, last_event_id = $4, updated_at = now() WHERE id = $1", [
+    async saveChat(v: Pick<Visitor, "id" | "locale" | "messages" | "lastEventId" | "lastEventAt">) {
+      await q("UPDATE try_visitors SET locale = $2, messages = $3, last_event_id = $4, last_event_at = $5, updated_at = now() WHERE id = $1", [
         v.id,
         v.locale,
         JSON.stringify(v.messages.slice(-MAX_MESSAGES)),
         v.lastEventId,
+        v.lastEventAt,
       ]);
     },
     async setEta(id: string, eta: Slot) {
@@ -105,16 +109,14 @@ export function visitors(db: Db) {
     async setIssue(id: string, issue: NonNullable<Visitor["issue"]>) {
       await q("UPDATE try_visitors SET issue = $2, updated_at = now() WHERE id = $1", [id, JSON.stringify(issue)]);
     },
+    /** Only for a visitor who has a row: a request without a cookie makes none. */
     async setCarrierDown(id: string, down: boolean) {
-      await q(
-        "INSERT INTO try_visitors (id, carrier_down) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET carrier_down = excluded.carrier_down, updated_at = now()",
-        [id, down],
-      );
+      await q("UPDATE try_visitors SET carrier_down = $2, updated_at = now() WHERE id = $1", [id, down]);
     },
     /** Start over: an empty chat and the order as it was, in the same language. Makes no row. */
     async clear(id: string, locale?: Visitor["locale"]) {
       await q(
-        "UPDATE try_visitors SET messages = '[]', last_event_id = NULL, eta = NULL, issue = NULL, carrier_down = false, locale = COALESCE($2, locale), updated_at = now() WHERE id = $1",
+        "UPDATE try_visitors SET messages = '[]', last_event_id = NULL, last_event_at = NULL, eta = NULL, issue = NULL, carrier_down = false, locale = COALESCE($2, locale), updated_at = now() WHERE id = $1",
         [id, locale ?? null],
       );
     },

@@ -324,6 +324,40 @@ await check("cleanup sweeps expired links first, then idle visitors in one state
   assert.equal(await count("SELECT count(*)::int AS n FROM try_visitors WHERE id = $1", [id]), 0);
 });
 
+await check("a burst of parallel messages from one visitor can't get past the limit", async () => {
+  const v = visitor();
+  await v.chat();
+  const results = await Promise.all(Array.from({ length: 40 }, (_, i) => v.post("/api/chat", { text: `where is my order ${i}` })));
+  const ok = results.filter((r) => r.status === 200).length;
+  assert.ok(ok <= 20, `${ok} got through`);
+  const id = v.cookie!.split("=")[1];
+  assert.ok((await count("SELECT count(*)::int AS n FROM ui_sessions WHERE subject = $1", [`visitor:${id}`])) <= 20);
+});
+
+await check("the carrier switch without a cookie makes no row", async () => {
+  const before = await count("SELECT count(*)::int AS n FROM try_visitors");
+  await visitor().post("/api/chat/carrier", { down: false });
+  await visitor().post("/api/chat/carrier", { down: true });
+  assert.equal(await count("SELECT count(*)::int AS n FROM try_visitors"), before);
+});
+
+await check("a woken reply confirms the action even if a quiet error came after it", async () => {
+  const v = visitor();
+  const s = screen((await v.say("Where is my order?")).messages.at(-1)!.link!.url);
+  const order = (await (await s.api("")).json()).data;
+  await s.emit("opened");
+  // Report a client error first so the next one of the same kind is recorded quietly.
+  const err = () => s.api("/events", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "error", payload: { code: "render_glitch", message: "x" } }) });
+  await err();
+  await settle();
+  const pendingBefore = pending.length;
+  await s.emit("reschedule_delivery", order.rescheduleOptions[0]);
+  await err();
+  assert.ok(pending.length > pendingBefore);
+  await settle();
+  assert.match((await v.chat()).messages.at(-1)!.text, /your delivery is now on/);
+});
+
 await check("a poll with the last message the chat has gets a short answer", async () => {
   const v = visitor();
   const chat = await v.say("hello");
