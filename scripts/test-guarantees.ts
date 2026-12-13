@@ -2450,7 +2450,8 @@ async function turnScenarios(name: string, fresh: Fresh) {
         const second = a.turn("c-inf", () => "second", { waitMs: Infinity, timeoutMs: 2 ** 40 });
         const longLease = a.turn("c-inf-lease", () => new Promise<string>((r) => setTimeout(() => r("long lease"), 30)), { ttlMs: Infinity });
         const hugeLease = a.turn("c-huge-lease", () => new Promise<string>((r) => setTimeout(() => r("huge lease"), 30)), { ttlMs: 2 ** 32 });
-        await new Promise((r) => setTimeout(r, 30));
+        // The first turn starts once its lease is taken, which a slow runner can take more than 30 ms to do.
+        for (const by = Date.now() + 5000; !end; await new Promise((r) => setTimeout(r, 5))) assert.ok(Date.now() < by, "the first turn never started");
         end();
         assert.equal(await first, "first");
         assert.equal(await second, "second");
@@ -2529,14 +2530,15 @@ async function turnScenarios(name: string, fresh: Fresh) {
               if (++calls > 1) return new Promise<boolean>(() => {}); // renewals never answer
               sent = Date.now();
               const ok = await t.acquireTurn!(...args);
-              await new Promise((r) => setTimeout(r, 45)); // the store took the lease; its answer arrives 45 ms later
+              await new Promise((r) => setTimeout(r, 270)); // the store took the lease; its answer arrives 270 ms later
               return ok;
             }
           : Reflect.get(t, p, t),
     }) as UiStore;
-    await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 300, timeoutMs: 0 }), TurnAbortedError);
-    // 5/6 of ttlMs after the lease was taken, with room for timers: not on a grid shifted by the acquire's answer.
-    assert.ok(Date.now() - sent < 275, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 300`);
+    await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 1800, timeoutMs: 0 }), TurnAbortedError);
+    // 5/6 of ttlMs (1500 ms) after the lease was taken, with 150 ms for slow timers: not on a grid shifted by the
+    // acquire's answer, which would stop it at 1770 ms. 300 ms left a slow CI runner 25 ms (UIC-147).
+    assert.ok(Date.now() - sent < 1650, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
   });
 
   await check(`${name}: one renewal that fails or is slow doesn't stop a turn whose lease is still good`, async () => {
