@@ -1310,6 +1310,58 @@ await check("bindToDevice: the first browser to open a link keeps it; a forwarde
   assert.equal((await post({ cookie: device })).status, 200);
 });
 
+await check("link previews: a previewer that runs the page can't read, claim or open the link; the person after it can (UIC-144)", async () => {
+  const code = defineSurface({
+    name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true,
+    events: { seen: event(z.object({}), { describe: () => "Guard saw the code" }) },
+  });
+  let resolved = 0;
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    deviceClaimGraceMs: 0,
+    surfaces: [implement(code, { resolve: async () => { resolved++; return { code: "1958#" }; }, summarize: () => "Door code shown" })],
+  });
+  const http = uiCallingHandler(ui);
+  const t = token((await ui.call("show_door_code", {}, { conversationId: "c82", subject: "guard-1" })).url);
+  const url = `https://ui.example.com/api/ui/sessions/${t}`;
+  const before = resolved; // the call itself resolves once, for the agent's summary
+  // iMessage's preview renders the page (and runs its JavaScript) with this user agent; search renderers do too.
+  const previewers = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_1) AppleWebKit/601.2.4 (KHTML, like Gecko) Version/9.0.1 Safari/601.2.4 facebookexternalhit/1.1 Facebot Twitterbot/1.0",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+    "TelegramBot (like TwitterBot)",
+    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+    "LinkedInBot/1.0 (compatible; Mozilla/5.0; Apache-HttpClient +http://www.linkedin.com)",
+    "Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5 skype-url-preview@microsoft.com",
+  ];
+  for (const ua of previewers) {
+    const read = await http(new Request(url, { headers: { "user-agent": ua } }));
+    assert.equal(read.status, 403, ua);
+    assert.equal(read.headers.get("set-cookie"), null, `no device cookie for ${ua}`);
+    assert.doesNotMatch(await read.text(), /1958#/);
+    const opened = await http(new Request(`${url}/events`, { method: "POST", headers: { "content-type": "application/json", "user-agent": ua }, body: JSON.stringify({ type: "opened" }) }));
+    assert.equal(opened.status, 403, ua);
+  }
+  assert.equal(resolved, before, "resolve never ran for a previewer");
+  assert.deepEqual(await ui.events("c82"), [], "no opened, nothing for the agent");
+  // The person, on an ordinary phone browser (in-app browsers included), still gets the link: it wasn't claimed.
+  const safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+  const person = await http(new Request(url, { headers: { "user-agent": safari } }));
+  assert.equal(person.status, 200);
+  assert.match(person.headers.get("set-cookie") ?? "", /uic_device=/);
+  for (const ua of [
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/450.0]",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36 Instagram 350.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 LinkedInApp",
+  ]) {
+    // In-app browsers are people: they get past the preview check, and the link answers them as a second browser.
+    const res = await http(new Request(url, { headers: { "user-agent": ua } }));
+    assert.equal(((await res.json()) as { error?: string }).error, "other_device", ua);
+  }
+});
+
 await check("bindToDevice: a link created before deviceNonce still binds to its first browser; handlers never see the nonce", async () => {
   const code = defineSurface({ name: "door_code", description: "x", input: z.object({}), data: z.object({ code: z.string() }), bindToDevice: true, events: {} });
   const store = new MemoryStore();

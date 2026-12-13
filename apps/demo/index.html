@@ -6,6 +6,15 @@
     <!-- Surface URLs carry a token: never leak it through the Referer header. -->
     <meta name="referrer" content="no-referrer" />
     <title>ui-calling demo</title>
+    <!-- The link preview in WhatsApp, iMessage or SMS: the brand and what the page is, the same for every link.
+         Nothing about the person or their order: whoever sees the chat (or a forwarded copy) sees the preview too.
+         Real screens use absolute URLs for og:image and og:url (crawlers don't resolve relative ones). -->
+    <meta property="og:site_name" content="Acme Store" />
+    <meta property="og:title" content="Acme Store" />
+    <meta property="og:description" content="Your orders, returns and shifts, on Acme's secure page." />
+    <meta property="og:type" content="website" />
+    <!-- A link is private: never in search results. -->
+    <meta name="robots" content="noindex, nofollow" />
   </head>
   <body>
     <div id="root"></div>

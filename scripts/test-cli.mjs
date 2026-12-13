@@ -129,6 +129,12 @@ try {
   const screen = read("init-next-src", "src/ui-calling/surface-screen.tsx");
   assert.match(screen, /shift_picker: \(\) => <ShiftPicker \/>/);
   assert.match(read("init-next-src", "src/app/api/ui/[...path]/route.ts"), /from "\.\.\/\.\.\/\.\.\/\.\.\/ui-calling\/ui"/);
+  // The link preview (recipe trust-the-link): brand and title from UI_CALLING_PAGE_TITLE, the same for every link, and
+  // never in search. A Vite app's index.html is its own: the recipe says what to add there.
+  const nextPage = read("init-next-src", "src/app/s/[token]/page.tsx");
+  assert.match(nextPage, /const title = process\.env\.UI_CALLING_PAGE_TITLE;/);
+  assert.match(nextPage, /openGraph: \{ title, siteName: title \}/);
+  assert.match(nextPage, /robots: \{ index: false, follow: false \}/);
   assert.equal(read("init-next-src", "AGENTS.md").match(/<!-- ui-calling -->/g)?.length, 1);
   run(next, "init"); // re-running init doesn't clobber or duplicate
   assert.equal(read("init-next-src", "AGENTS.md").match(/<!-- ui-calling -->/g)?.length, 1);
@@ -365,6 +371,9 @@ try {
   assert.match(read("init-react-router", "app/routes.ts"), /import \{ type RouteConfig, index, route \}[\s\S]*route\("api\/ui\/\*", "routes\/api\.ui\.ts"\),\n  route\("s\/:token", "routes\/s\.\$token\.tsx"\),\n  index\("routes\/home\.tsx"\)\] satisfies/);
   assert.match(read("init-react-router", "app/routes/api.ui.ts"), /from "\.\.\/\.\.\/server\/ui"/);
   assert.match(read("init-react-router", "app/routes/s.$token.tsx"), /from "\.\.\/ui-calling\/surface-screen"/);
+  const rrPage = read("init-react-router", "app/routes/s.$token.tsx");
+  assert.match(rrPage, /\{ property: "og:title", content: loaderData\.title \}, \{ property: "og:site_name", content: loaderData\.title \}/);
+  assert.match(rrPage, /\{ name: "robots", content: "noindex, nofollow" \}/);
   assert.match(read("init-react-router", "server/ui.ts"), /http:\/\/localhost:5320/, "the port from the dev script");
   assert.match(read("init-react-router", "server/ui.ts"), /timeZone: "Europe\/Madrid"/);
   assert.match(read("init-react-router", "server/ui.ts"), /process\.loadEnvFile\(\)/);
@@ -675,7 +684,7 @@ try {
       }
     };
     walk("");
-    assert.equal(htmlPages.length, 18, "the site has its 18 pages");
+    assert.equal(htmlPages.length, 19, "the site has its 19 pages");
     const llms = readFileSync(join(site, "llms.txt"), "utf8");
     const llmsLinks = [...llms.matchAll(/^- \[[^\]]+\]\(([^)]+)\): \S/gm)].map((m) => m[1]);
     let mdLinks = 0;

@@ -1,9 +1,15 @@
 import { Suspense } from "react";
 import { SurfaceLoading, SurfaceScreen } from "__SCREEN_IMPORT__";
 
-// The token is in this page's URL: don't send it to sites the screen links to.
-// The tab title: set UI_CALLING_PAGE_TITLE (e.g. your shop's name), or your layout's title shows.
-export const metadata = { referrer: "no-referrer" as const, ...(process.env.UI_CALLING_PAGE_TITLE ? { title: process.env.UI_CALLING_PAGE_TITLE } : {}) };
+// The token is in this page's URL: don't send it to sites the screen links to. A link is private: never in search.
+// UI_CALLING_PAGE_TITLE (e.g. your shop's name): the tab title, and the link preview's title and site name in WhatsApp
+// or iMessage (Open Graph), the same for every link. Without it, your layout's title shows.
+const title = process.env.UI_CALLING_PAGE_TITLE;
+export const metadata = {
+  referrer: "no-referrer" as const,
+  robots: { index: false, follow: false },
+  ...(title ? { title, openGraph: { title, siteName: title } } : {}),
+};
 
 // Where surface links land: /s/<token>. The token is opaque; data is loaded server-side by the surface.
 // `params` is read inside <Suspense> so Next.js can still prerender the page shell (required from Next 16).
