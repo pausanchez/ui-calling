@@ -347,10 +347,23 @@ function finishTrace(trace: ToolTrace, run: ToolRun, sentToModel: boolean) {
   if (sentToModel) trace.toolResult = run.content;
 }
 
+/**
+ * The screens this conversation may open, for both agents: the run helper refuses the rest even when the model calls
+ * them by name. Until the user is linked, only the one that links them and the job application, which needs no
+ * account. And the team's feature flag for the return screen (`returnsOff`, the plan-for-failure recipe's rollout):
+ * switching it off refuses new links, while links already sent keep working until they expire.
+ */
+function offeredTo(c: Conversation) {
+  const linked = Boolean(customerFor(c.subject));
+  return (name: string) =>
+    (linked ? name !== "show_link_account" : name === "show_link_account" || name === "show_job_application") &&
+    !(name === "show_order_return" && failures.returnsOff);
+}
+
 /** Scripted agent: run a surface tool and get its link. Throws on failure, like any other bug in a script. */
 async function callSurface(c: Conversation, tool: string, input: unknown): Promise<SurfaceLink> {
   const trace = startTrace(c, tool, input);
-  const run = await ui.runTool(tool, input, whoIs(c));
+  const run = await ui.runTool(tool, input, whoIs(c), offeredTo(c));
   finishTrace(trace, run, false);
   if (!run.ok || run.silent) throw new Error(run.ok ? `${tool} isn't a surface` : `${run.error.code}: ${run.error.message}`);
   return run.link;
@@ -547,11 +560,9 @@ async function runClaude(c: Conversation, woken: boolean, signal: AbortSignal) {
   c.messages = anthropicDropOldImages(c.messages, { removed: await ui.removedImages(c.messages) });
 
   for (let step = 0; step < 5; step++) {
-    // Until the user is linked, the only screens that run are the one that links them and the job application,
-    // which needs no account. The list itself never changes, so preserved thinking stays valid: the filter
-    // only refuses calls, and is recomputed every step so the other screens work as soon as linking succeeds.
-    const linked = Boolean(customerFor(c.subject));
-    const offered = (name: string) => (linked ? name !== "show_link_account" : name === "show_link_account" || name === "show_job_application");
+    // The list itself never changes, so preserved thinking stays valid: the filter only refuses calls, and is
+    // recomputed every step so the other screens work as soon as linking succeeds.
+    const offered = offeredTo(c);
     const tools = anthropicTools(ui, undefined, { woken });
     const res = await client!.beta.messages.create({
       model: process.env.DEMO_MODEL || "claude-opus-5-5",
@@ -635,6 +646,7 @@ const SCRIPT = {
     returnFailed: "Sorry, the return couldn't be sent because the courier's system isn't responding. Everything you filled in is saved: try again in a few minutes from the same page.",
     returnSlotFull: "That pickup slot just filled up, sorry. Pick another one on the same page and you're done.",
     returnLoadFailed: "Sorry, the returns page isn't loading right now. Tell me what you'd like to return and I'll take note.",
+    returnsOff: "I can't start a return from this chat yet, sorry.",
     steps: { items: "items", reasons: "reasons", photos: "photos", pickup: "pickup", review: "review" } as Record<string, string>,
     applyStart: (title: string, where: string) => `Great! We're hiring for ${title} at ${where}. You can apply in a few minutes from here, no account needed 👇`,
     applySent: (ref: string, by: string) => `Got it ✅ Your application ${ref} is in. The hiring team will reply by ${by}.`,
@@ -674,6 +686,7 @@ const SCRIPT = {
     returnFailed: "Perdona, la devolución no se ha podido enviar porque el sistema de mensajería no responde. Lo que rellenaste está guardado: vuelve a intentarlo en unos minutos desde la misma página.",
     returnSlotFull: "Esa franja de recogida se acaba de completar, perdona. Elige otra en la misma página y listo.",
     returnLoadFailed: "Perdona, la página de devoluciones no carga ahora mismo. Dime qué quieres devolver y lo apunto.",
+    returnsOff: "Todavía no puedo iniciar devoluciones desde este chat, perdona.",
     steps: { items: "artículos", reasons: "motivos", photos: "fotos", pickup: "recogida", review: "revisión" } as Record<string, string>,
     applyStart: (title: string, where: string) => `¡Genial! Buscamos ${title} en ${where}. Puedes inscribirte en unos minutos desde aquí, sin crear cuenta 👇`,
     applySent: (ref: string, by: string) => `Recibido ✅ Tu candidatura ${ref} está enviada. El equipo de selección te responderá antes del ${by}.`,
@@ -736,7 +749,14 @@ async function scriptedReply(c: Conversation, text: string) {
   if (returnId && RETURN_TOPIC.test(text)) {
     const sku = RETURN_ITEM.find(([re]) => re.test(text))?.[1];
     const reason = RETURN_REASON.find(([re]) => re.test(text))?.[1];
-    const r = await callSurface(c, "show_order_return", { order_id: returnId, ...(sku ? { sku } : {}), ...(reason ? { reason } : {}), locale: c.locale });
+    const input = { order_id: returnId, ...(sku ? { sku } : {}), ...(reason ? { reason } : {}), locale: c.locale };
+    // With the return screen switched off, the runtime refuses the call (`unknown_surface`): say so, in the chat.
+    // Any other failure (or this one with the flag on) is a bug in the demo, and throws like one.
+    const r = await callSurface(c, "show_order_return", input).catch((err: Error) => {
+      if (failures.returnsOff && err.message.startsWith("unknown_surface")) return null;
+      throw err;
+    });
+    if (!r) return post(c, s.returnsOff);
     post(c, s.returnStart(returnId, Boolean(sku)), { label: r.label, url: r.url });
   } else if (workerId && SHIFT_TOPIC.test(text)) {
     const current = ASKS_WHAT_BOOKED.test(text) ? currentShiftText(c, workerId) : null;

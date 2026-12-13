@@ -117,6 +117,7 @@ const ICONS = {
   "verify-before-showing": '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   "third-party-failures": '<path d="M12 3L2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/>',
   "trace-an-interaction": '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+  "plan-for-failure": '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 3v2h6V3M9 11l1.5 1.5L13 10M9 16h6"/>',
   "follow-up-abandoned": '<path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4l2-2z"/><path d="M10 21h4"/>',
   "know-the-screen-is-open": '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 12l1.5 1.5L14 11"/>',
   "live-screen": '<circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
