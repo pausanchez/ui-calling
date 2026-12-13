@@ -1019,6 +1019,11 @@ function repoLinks(md, from = "packages/cli/recipes") {
 
 // `<command> --help` shows that command's usage instead of running it.
 switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
+  case "version":
+  case "--version":
+  case "-v":
+    console.log(JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")).version);
+    break;
   case "init":
     init();
     break;
@@ -1233,7 +1238,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
   guide             print the guide for building surfaces (for people and coding agents)
   guide toc         list its sections and the recipes; "guide <section>" prints one section
                     (a word is enough: guide vite, guide testing), "guide <recipe>" one recipe,
-                    "guide <recipe> toc" its sections, "guide <recipe> <section>" one of them`;
+                    "guide <recipe> toc" its sections, "guide <recipe> <section>" one of them
+  version           print the installed version (also --version, -v)`;
     // `init --help`: only that command's lines (a command starts at two spaces of indent; its options at more).
     const lines = help.split("\n");
     const start = cmd && cmd !== "help" ? lines.findIndex((l) => l.startsWith(`  ${cmd} `) || l === `  ${cmd}`) : -1;
