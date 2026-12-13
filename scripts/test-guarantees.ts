@@ -2265,6 +2265,43 @@ async function abandonScenarios(name: string, fresh: Fresh) {
   const abandonedOf = async (ui: ReturnType<typeof bootLive>["ui"], conversationId: string) =>
     (await ui.events(conversationId)).filter((e) => e.type === "abandoned").map((e) => ({ wake: e.wake, late: (e.payload as { late?: boolean }).late === true }));
 
+  // UIC-151: the agent must never hear "they left partway" about someone who finished, or was finishing.
+  await check(`${name}: a screen whose action is still running when the abandon time passes isn't abandoned`, async () => {
+    const s = bootLive((await fresh()).store, options({ ttlSeconds: 60 }));
+    const { token } = await s.link("abandon-acting");
+    await s.ui.emit(token, "opened", {});
+    await wait(20);
+    let release!: () => void;
+    s.behave.hang = new Promise<void>((r) => (release = r));
+    const confirming = s.ui.emit(token, "confirmed", {});
+    await wait(80); // idle since the open for longer than abandonAfterMs, but the user is acting
+    assert.equal((await s.ui.sweep()).abandoned, 0, "the action started before the abandon time");
+    release();
+    await confirming;
+    await wait(80);
+    assert.equal((await s.ui.sweep()).abandoned, 0, "they finished");
+    assert.deepEqual((await s.ui.events("abandon-acting")).map((e) => e.type), ["opened", "confirmed"]);
+  });
+
+  await check(`${name}: a finish and an abandon check at the same moment never leave "abandoned" after the finish, or a finished screen abandoned`, async () => {
+    for (const [how, store] of [["", (await fresh()).store], [" (no updateSessionIf)", without(slow((await fresh()).store), "updateSessionIf")]] as const) {
+      const s = bootLive(store, options({ ttlSeconds: 60 }));
+      for (let i = 0; i < 8; i++) {
+        for (const finish of ["confirmed", "completed"] as const) {
+          const id = `abandon-race-${finish}-${i}`;
+          const { token, sessionId } = await s.link(id);
+          await s.ui.emit(token, "opened", {});
+          await wait(45 + (i % 4) * 3); // the finish lands just before, at or just after the abandon time
+          await Promise.all([s.ui.sweep(), s.ui.emit(token, finish, {})]);
+          const types = (await s.ui.events(id)).map((e) => e.type);
+          const at = types.indexOf("abandoned");
+          if (at >= 0) assert.ok(at < types.indexOf(finish), `${how} ${id}: ${types.join(", ")}`);
+          if (finish === "completed") assert.equal((await store.getSession(sessionId))?.status, "completed", `${how} ${id}: ${types.join(", ")}`);
+        }
+      }
+    }
+  });
+
   await check(`${name}: an abandon is recorded and wakes the agent the same way from a timer and from sweep(), even after the link expired`, async () => {
     // One after the other: on PGlite, fresh() empties the one database.
     const timer = bootLive((await fresh()).store, options({ abandonTimers: true }));

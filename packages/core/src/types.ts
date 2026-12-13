@@ -39,6 +39,13 @@ export type UiSession = {
    * so `ui.sweep()` and a restart skip it instead of reading its events on every run. Its status stays `opened`.
    */
   abandonSettledAt?: string;
+  /**
+   * When the user last started an action on the screen (its handler may still be running). The abandon check counts it
+   * as activity: someone acting isn't idle, though the action's event is recorded only when its handler returns.
+   */
+  actingAt?: string;
+  /** When the last action the user started ended, recorded or failed. Later than `actingAt`: nothing is running. */
+  actedAt?: string;
   /** The W3C `traceparent` of the agent's turn when the link was created, from `traceContext`. */
   traceparent?: string;
   /**

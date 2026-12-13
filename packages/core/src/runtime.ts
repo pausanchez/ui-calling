@@ -612,7 +612,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     atSession,
     recordError,
   });
-  const { watchAbandon, restore, sweep } = createAbandon(ctx);
+  const { watchAbandon, abandonMs, restore, sweep } = createAbandon(ctx);
   const { turn } = createTurns(ctx);
   const { ctxOf, emitEvent } = createEmit(ctx, {
     hasClaims,
@@ -637,6 +637,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     withFileIds,
     eventFiles,
     watchAbandon,
+    abandonMs,
   });
   const { call, open } = createLinks(ctx, {
     byTool,

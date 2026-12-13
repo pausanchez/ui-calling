@@ -17,6 +17,9 @@ const RETRY_MAX_MS = 5 * 60_000;
  * `abandoned`: an opened screen left idle for `abandonAfterMs`. Checked by in-process timers, by `restore()` after a
  * restart, and by `ui.sweep()` from a cron where no process stays alive.
  */
+/** How long an action that never ended (its instance died) still counts as running. */
+const ACTING_STALE_MS = 60_000;
+
 export function createAbandon({ opts, store, impls, time, moveSession, record, trace }: RuntimeContext) {
   /** How long a screen of this surface may sit idle before `abandoned`: its own setting, else the runtime's. 0 = never. */
   function abandonMs(surface: string) {
@@ -60,12 +63,24 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
       ...(session.live ? [Date.parse(session.live.at)] : []),
       ...[last, seen].filter((e) => e !== undefined).map((e) => Date.parse(e.at)),
     );
-    const idle = Date.now() - lastActive;
+    // An action still running (its handler hasn't returned): the user isn't idle. Up to a minute, in case the
+    // instance running it died; after that the start counts as their last activity.
+    const actingAt = session.actingAt ? Date.parse(session.actingAt) : 0;
+    if (actingAt && !(session.actedAt && Date.parse(session.actedAt) >= actingAt) && Date.now() - actingAt < ACTING_STALE_MS) return Math.min(after, 1000);
+    const idle = Date.now() - Math.max(lastActive, actingAt, session.actedAt ? Date.parse(session.actedAt) : 0);
     if (idle < after) return after - idle;
     // Found long after it happened: still recorded, the link expired or not, but too late to be worth waking for.
     const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
+    // Read again after the move: an action that started, or a finish recorded, since the reads above means the user
+    // isn't gone. A finish that starts after this point began after the screen was abandoned, so the order is true.
+    const now = await store.getSession(sessionId);
+    const acting = now?.actingAt !== undefined && now.actingAt !== session.actingAt;
+    if (acting || (await find({ kind: "domain", type: finishing })) || (await find({ kind: "error", wake: true, payload: { source: "action" } })) || (await find({ type: "completed", kind: "lifecycle" }))) {
+      await moveSession(sessionId, "abandoned", { status: "opened" });
+      return acting ? after : undefined;
+    }
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
