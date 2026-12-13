@@ -185,6 +185,8 @@ export function createFiles({ store, impls }: RuntimeContext, { hasClaims, claim
       return files;
     };
     for (let wait = 0; ; ) {
+      // The link may have ended, or been forgotten, while waiting: a forgotten session's places are never free.
+      if (wait) usable(await store.getSession(session.id), "Unknown link");
       let files = await read();
       // Files without a place (stored by an older version) or on one past the last (a `maxFiles` lowered since) each
       // take one of the last places, which can leave another past the last.

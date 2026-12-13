@@ -140,7 +140,8 @@ export function createEmit(
         return { t: "opened", own: claim };
       }
       // Another load is recording it: wait for how that ends, so this one is `returned` after it, or the first open.
-      if (Date.now() >= until) return {};
+      // A forgotten link's claim is never free: nothing to record.
+      if (Date.now() >= until || !(await store.getSession(session.id))) return {};
       await new Promise((r) => setTimeout(r, 50));
     }
   }
@@ -224,7 +225,10 @@ export function createEmit(
       if (!t) return { event: undefined, data: undefined };
       if (t === "completed") await complete(session.id);
       try {
-        session = (await store.getSession(session.id))!;
+        const now = await store.getSession(session.id);
+        // Forgotten while this load waited for the first open's claim.
+        if (!now) throw new UiCallingError("not_found", "Unknown link");
+        session = now;
         // On first open, capture what the user is looking at: data may have changed since the link was sent.
         // A load failure was already recorded by open(); here it only means no snapshot.
         const state =
