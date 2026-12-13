@@ -17,7 +17,8 @@
     "hono",
     "agents",
     "ui",
-    "express"
+    "express",
+    "ai-agents"
   ],
   "type": "module",
   "exports": {

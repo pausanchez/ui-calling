@@ -1,0 +1,58 @@
+name: Bug report
+description: Something doesn't work as the docs or GUIDE.md say
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, don't use this form: see [SECURITY.md](https://github.com/pausanchez/ui-calling/security/policy).
+  - type: input
+    id: version
+    attributes:
+      label: ui-calling version
+      description: "Run `npx ui-calling --version` (available from the next preview). Until then: `npm ls ui-calling @ui-calling/core`."
+      placeholder: 0.1.0-preview.9
+    validations:
+      required: true
+  - type: dropdown
+    id: framework
+    attributes:
+      label: Framework
+      options: [Next.js, Vite, React Router, Express, Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: store
+    attributes:
+      label: Store
+      options: [sqlite, postgres, memory, custom]
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node version
+      description: Output of `node -v`.
+      placeholder: v22.13.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smaller the better. A failing check or a few lines of code is ideal.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happened instead, with the error or the events the agent got (leave out tokens, links and personal data).
+    validations:
+      required: true
