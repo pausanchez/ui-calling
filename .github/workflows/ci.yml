@@ -57,3 +57,25 @@ jobs:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       # Consumers install dist/, which npm test never builds.
       - run: npm run build
+
+  # The public demo (examples/try): not a workspace, it installs the published packages from its own lockfile. Its
+  # test runs the whole loop on PGlite; the build is what Vercel runs.
+  try-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: examples/try
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: examples/try/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build

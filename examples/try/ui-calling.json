@@ -1,0 +1,11 @@
+{
+  "framework": "next",
+  "runtime": "src/server/demo.ts",
+  "screen": "src/ui-calling/surface-screen.tsx",
+  "surfacesDir": "src/ui-calling",
+  "serverDir": "src/server",
+  "devUrl": "http://localhost:3000",
+  "deliver": "button",
+  "timeZone": "Europe/Madrid",
+  "store": "postgres"
+}
