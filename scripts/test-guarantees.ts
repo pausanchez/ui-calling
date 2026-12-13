@@ -2539,7 +2539,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: an abandon found long after it happened is recorded quietly, so a first sweep doesn't wake every old conversation`, async () => {
-    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100 }));
+    // Links last a minute: a slow runner opening them later than `ttlSeconds: 0.3` found them expired.
+    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100, ttlSeconds: 60 }));
     const woke: string[] = [];
     s.ui.onEvent((e) => void (e.wake && woke.push(e.type)));
     for (const c of ["old-1", "old-2"]) await s.ui.emit((await s.link(c)).token, "opened");
@@ -3260,18 +3261,21 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}: an upload slower than eventKeyStaleMs keeps its key and its place in the slot`, async () => {
     const store = await fresh();
-    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 300 }), bootUploads(store, { eventKeyStaleMs: 300 })];
+    // Keys go stale after 1 s and are renewed every 333 ms: a CI runner that stalls a few hundred ms between two
+    // renewals doesn't make the slot's place look free to the other instance (UIC-154). The upload still runs past it.
+    const [a, b] = [bootUploads(store, { eventKeyStaleMs: 1000 }), bootUploads(store, { eventKeyStaleMs: 1000 })];
     const t = await a.open();
     const g = gate();
     a.behave.hang = g.opened;
     const first = a.upload(t, "up-slow-0001");
-    await sleep(700);
+    await sleep(1500);
     assert.equal((await b.upload(t, "up-slow-0001")).status, 409, "the same upload, retried");
     const other = b.upload(t, "up-slow-0002");
     await sleep(100);
     g.open();
     assert.equal((await first).status, 200);
-    assert.equal((await other).json.reason, "too_many_files");
+    const second = await other;
+    assert.equal(second.json.reason, "too_many_files", `the other upload got ${second.status} ${JSON.stringify(second.json)}`);
     assert.equal(b.behave.puts, 0);
     assert.equal(await a.stored(), 1);
   });
