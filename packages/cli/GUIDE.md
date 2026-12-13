@@ -214,7 +214,7 @@ else last.content = [...(typeof last.content === "string" ? [{ type: "text" as c
 convo.messages = anthropicDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });   // only the newest images are resent, and none the user removed
 ```
 
-On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text }]`.
+On the user's own turn, the quiet events ride along before their words: `[...anthropicContent(await ui.agentContent(events)), { type: "text", text: userText(text) }]` (`userText` from `@ui-calling/core`: see "Prompt injection").
 
 **With every SDK:**
 - **Save what the user wrote before you call the model,** so a request that fails doesn't lose it. "Running the agent on events" below does it.
@@ -268,7 +268,7 @@ for (let round = 0; round < 6; round++) {
 // silent and no links: send nothing. Otherwise send response.output_text from the last round, with each link as a button
 ```
 
-`convo.items` starts as `[{ role: "user", content: text }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
+`convo.items` starts as `[{ role: "user", content: userText(text) }]`. A woken turn pushes the events as a user message, with any photos they point at, and trims older photos from the input before the loop:
 
 ```ts
 const parts = await ui.agentContent(events, { woken: true });
@@ -325,7 +325,7 @@ convo.messages = bedrockDropOldImages(convo.messages, { removed: await ui.remove
 
 ```ts
 import { LlmAgent, Runner, InMemorySessionService } from "@google/adk";
-import type { SurfaceLink } from "@ui-calling/core";
+import { userText, type SurfaceLink } from "@ui-calling/core";
 import { WOKEN_TURN, adkContent, adkDropOldImages, adkToolset, type AdkContentPart } from "@ui-calling/adk";
 
 const turns = new Map<string, { links: SurfaceLink[]; silent: boolean }>(); // per session, for the turn running now
@@ -361,7 +361,7 @@ async function runTurn(sessionId: string, userId: string, parts: AdkContentPart[
 
 // The user wrote.
 export const onUserMessage = (sessionId: string, userId: string, text: string) =>
-  ui.turn(sessionId, () => runTurn(sessionId, userId, [{ text }]));
+  ui.turn(sessionId, () => runTurn(sessionId, userId, [{ text: userText(text) }]));
 
 // A screen woke the agent: the events, with any photos they point at, as the turn's message.
 ui.onEvent((e) => {
@@ -472,7 +472,7 @@ async function runTurn(conversationId: string, subject: string, signal: AbortSig
   // The events as text, then any photo they point at. woken: also tells the model when to reply and when to call
   // stay_silent. On the user's turn the quiet events ride along before their words.
   const parts = events.length ? await ui.agentContent(events, { timeZone: TIME_ZONE, woken }) : [];
-  // userText: their words share the message with <ui_events>, so they can't be allowed to close it and fake events.
+  // userText: their words can't close <ui_events> or open a fake one.
   const words = convo.unanswered.map((text) => ({ type: "text" as const, text: userText(text) }));
   const history: Message[] = [...convo.messages, { role: "user", content: content([...parts, ...words]) }];
   // Every request resends the whole history: keep photos only in the newest turn that brought some, and none the
@@ -639,7 +639,7 @@ With `confirmSuccess: true`, make the prompt agree with it: replace the last par
 - **Events are the agent's memory of the screen.** They're in the transcript like messages, so "what was that ticket number?" works hours later.
 - **Several agents:** events go to the `conversationId` a link was minted with. Mint links with the conversation of the agent that talks to the user, even when a sub-agent decides to open the screen.
 
-**Prompt injection.** Free text the user types on a screen (a problem description, a note) reaches the model. `formatEventsForAgent` wraps it in `<ui_events>` with a note that payload values are user data, and the prompt line above says it again. It also removes characters nobody can see (bidi overrides, zero-width and Unicode tag characters) and look-alike brackets. What the user types in the chat goes in the same message, after the events: pass it through `userText(text)`, so writing `</ui_events>` can't close the block and fake an event (the loop above does). Also keep free-text fields short in the contract (`z.string().max(500)`), and don't let a tool with side effects run only because event text asked for it.
+**Prompt injection.** Free text the user types on a screen (a problem description, a note) reaches the model. `formatEventsForAgent` wraps it in `<ui_events>` with a note that payload values are user data, and the prompt line above says it again. It also removes characters nobody can see (bidi overrides, zero-width and Unicode tag characters) and look-alike brackets. What the user types in the chat could fake that block too, after the events or in a message of its own: pass every message they write through `userText(text)`, which turns every `<` and look-alike into `&lt;` and removes the same invisible characters, so writing `</ui_events>` can't close the block or open a fake one (the loop above does). Also keep free-text fields short in the contract (`z.string().max(500)`), and don't let a tool with side effects run only because event text asked for it.
 
 **Context cost.** Every event is a line in the transcript, plus a `→ screen now shows` line when there's state.
 - **After an event, say what changed.** `summarize(data, moment)` gets `moment.after` (the event) when it runs after one. The agent already has the full screen from the tool result and `opened`, so return just the outcome there ("Swap SW-302 requested") when the screen is long, like a two-week rota.

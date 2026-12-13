@@ -1362,7 +1362,7 @@ export type ScreenEvents = (() => void) & {
    * `unseen()` with the photos: `ui.agentContent(events, { channel: "voice" })`, or `[]` when nothing is new. Same
    * cursor: call one or the other per turn, never both. With an image it ends with the line a woken turn has (one or
    * two sentences on what matters in it, never read a document aloud): the caller's turn often takes a photo first. Put it before the caller's words in their user message, e.g.
-   * `[...anthropicContent(await screen.unseenContent()), { type: "text", text }]`. A photo that came with an event
+   * `[...anthropicContent(await screen.unseenContent()), { type: "text", text: userText(text) }]` (`userText` from `@ui-calling/core`). A photo that came with an event
    * that doesn't wake the agent (or a refused upload, which never does) reaches the agent here.
    */
   unseenContent: () => Promise<AgentPart[]>;
@@ -1388,7 +1388,7 @@ export type ScreenEvents = (() => void) & {
  * });
  * // The caller's turn, inside ui.turn(callSid):
  * const events = await screen.unseen();
- * history.push({ role: "user", content: events ? `${events}\n\n${prompt}` : prompt });
+ * history.push({ role: "user", content: events ? `${events}\n\n${userText(prompt)}` : userText(prompt) });
  * ws.on("close", () => (screen.stop(), relay.close()));
  * ```
  */

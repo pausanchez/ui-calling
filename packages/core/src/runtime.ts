@@ -981,26 +981,40 @@ type NotLive = { "This surface isn't live: list the fields the agent may set in 
 function asData(text: string) {
   return withoutHidden(text)
     .replace(/&/g, "&amp;")
-    .replace(/[<\uff1c\ufe64]/g, "&lt;")
-    .replace(/[>\uff1e\ufe65]/g, "&gt;")
+    .replace(LESS, "&lt;")
+    .replace(MORE, "&gt;")
     .replace(/\s*[\r\n\u000b\u000c\u0085\u2028\u2029]+\s*/g, " ");
 }
 
-/**
- * Characters a reader can't see that can still steer a model or hide text: controls (but tab and line breaks), bidi
- * overrides and isolates, zero-width spaces and joiners that aren't part of an emoji or a script, and Unicode tag
- * characters (invisible text). U+200C and U+200D stay: Persian and emoji sequences need them.
- */
-const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
-const withoutHidden = (text: string) => text.replace(HIDDEN, "");
+/** `<` and `>`, and what a model may read as them. */
+const LESS = /[<\uff1c\ufe64\u2039\u27e8\u3008\u2329\u02c2\u1438]/g;
+const MORE = /[>\uff1e\ufe65\u203a\u27e9\u3009\u232a\u02c3\u1433]/g;
 
 /**
- * What the user typed in the chat, safe to send in the same message as `<ui_events>`: it can't open or close that
- * block (`</ui_events>` and look-alikes lose their `<`), and characters nobody can see are removed. The rest is kept
- * as written, line breaks included: it's their message, and the model should read it as theirs.
+ * Characters a reader can't see that can still steer a model or carry hidden text: controls (but tab and line breaks),
+ * bidi overrides and isolates, zero-width spaces, blank fillers, Unicode tag characters, and variation selectors but
+ * the two emoji use. U+200C and U+200D stay, one at a time (Persian, Indic, emoji sequences); runs of them, or of the
+ * emoji selectors, could spell out a hidden message, so they collapse to one.
+ */
+const HIDDEN =
+  /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+function withoutHidden(text: string) {
+  // Lone surrogates first: removing what sits between two halves would join them into a hidden character.
+  return text
+    .toWellFormed()
+    .replace(HIDDEN, "")
+    .replace(/[\u200c\u200d]{2,}/g, (run) => run[0]!)
+    .replace(/[\ufe0e\ufe0f]{2,}/g, (run) => run[0]!);
+}
+
+/**
+ * What the user typed in the chat, safe to send to the model next to `<ui_events>` or in a message of its own: it
+ * can't open, close or fake that block, because every `<` (and look-alike) becomes `&lt;`, and characters nobody can
+ * see are removed. The rest is kept as written, line breaks included: it's their message, and the model reads it as
+ * theirs. Pass every message the user writes through it.
  */
 export function userText(text: string): string {
-  return withoutHidden(text).replace(/[<\uff1c\ufe64](?=\s*\/?\s*ui_events)/gi, "&lt;");
+  return withoutHidden(text).replace(LESS, "&lt;");
 }
 
 /**
