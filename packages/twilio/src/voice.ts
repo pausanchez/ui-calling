@@ -603,6 +603,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   /** The oldest message with audio still to play (Twilio plays it next), and since when it is. */
   let front: Msg | undefined;
   let frontSince = 0;
+  /** `agentSpeaking` went off while the caller spoke: an `interrupt` may be next (UIC-149). */
+  let offPending = false;
 
   const out = (msg: Record<string, unknown>) => {
     if (closed) return;
@@ -843,6 +845,19 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     pump();
   }
 
+  /** Twilio played all it had (`agentSpeaking` off). */
+  function playedAll() {
+    offPending = false;
+    for (const m of msgs) if (m.started) m.pos = m.text.length;
+    const left: Msg[] = [];
+    for (const m of msgs) {
+      if (!m.started || lines.includes(m.line)) left.push(m);
+      else playedOut = m;
+    }
+    msgs = left;
+    quiet();
+  }
+
   const sentences = (s: string) => {
     const [done, rest] = takeSentences(s + " ");
     return [...done, rest.trim()].filter(Boolean);
@@ -857,6 +872,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         return;
       }
       opts.onMessage?.(msg, "in");
+      // An `agentSpeaking` off while the caller spoke, with no `interrupt` after it: Twilio did play all it had. A
+      // late `tokensPlayed` in between doesn't tell (reports come up to 1.4 s after their audio).
+      const report = msg.type === "info" && msg.name === "tokensPlayed";
+      if (offPending && msg.type !== "interrupt" && !report) playedAll();
+      if (!report) offPending = false;
       switch (msg.type) {
         case "setup":
           setup = msg;
@@ -955,17 +975,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
               dropBusy();
               // Now we know when it started, which times the next.
               if (msgs[0]) begin(msgs[0], Date.now()), pump();
-            } else {
-              // Twilio played all it had.
-              for (const m of msgs) if (m.started) m.pos = m.text.length;
-              const left: Msg[] = [];
-              for (const m of msgs) {
-                if (!m.started || lines.includes(m.line)) left.push(m);
-                else playedOut = m;
-              }
-              msgs = left;
-              quiet();
-            }
+            } else if (callerSpeaking) {
+              // The caller cut in: on real calls Twilio stops the audio, says so, then sends `interrupt` 1-3 ms later.
+              // Taking it as played out would leave the interrupt nothing to cut. The next message decides.
+              offPending = true;
+            } else playedAll();
           } else if (msg.name === "tokensPlayed") {
             const v = msg.value as unknown;
             const t =

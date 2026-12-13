@@ -524,7 +524,7 @@ npx tsx server/voice.check.ts
 
 - `say(text)` sends `clientSpeaking` on and off and a `prompt`, and resolves with what the agent says back once it's quiet (`quietMs`).
 - The agent's text plays segment by segment, ending at a comma, colon or sentence end, each reported in `tokensPlayed` between `agentSpeaking` on and off (`msPerChar`, 5 ms by default: much faster than a voice).
-- `interrupt(text)` drops what hadn't played and sends `interrupt` with what had, then says `text`. `listen()` waits for the agent to speak unasked, like a comment on a screen event; `speaking()` for its audio to start.
+- `interrupt(text)` cuts in as Twilio does on real calls: `clientSpeaking` on, `agentSpeaking` off, then `interrupt` with what had played (what hadn't is dropped), then says `text`. `listen()` waits for the agent to speak unasked, like a comment on a screen event; `speaking()` for its audio to start.
 
 The SMS goes to `fakeTwilioApi()`, which `sendSms` reaches through its `{ fetch }` option: the server uses it whenever `TWILIO_ACCOUNT_SID` isn't set, and prints each text. Set its `fail` to make it refuse them, as the check does with Twilio's 21408. Change the event in the check (`confirmed`) to one of your surface's with `wake: true`. With `ANTHROPIC_API_KEY` set, the same check runs on the real model.
 

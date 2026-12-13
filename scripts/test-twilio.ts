@@ -26,7 +26,7 @@ import {
   type SpokenComment,
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
-import { fakeTwilioApi } from "@ui-calling/twilio/testing";
+import { fakeTwilioApi, simulateCall } from "@ui-calling/twilio/testing";
 import { uiCallingHandler } from "@ui-calling/server";
 
 async function check(name: string, fn: () => Promise<void> | void) {
@@ -301,6 +301,39 @@ await check("interrupt: the reply stops and keeps what the caller heard, re-spac
   assert.equal(c.sent.length, before, "writes after the interrupt are dropped");
   assert.equal(heardText(""), "");
   assert.equal(heardText("Vale, lo siento mucho.¿De qué compra o servicio es "), "Vale, lo siento mucho. ¿De qué compra o servicio es —");
+});
+
+await check("interrupt: Twilio's real order (agentSpeaking off just before interrupt) still finds the reply cut into (UIC-149)", () => {
+  // The first sentence reported before the caller spoke, not at all, or late: between the off and the interrupt.
+  for (const reported of ["no", "before", "late"]) {
+    const c = fakeCall();
+    const r = c.relay.reply();
+    r.write("Laura te atenderá en unos seis minutos. ¿De qué importe es el cobro duplicado?");
+    r.end();
+    c.speaking("agent", true);
+    if (reported === "before") c.played("Laura te atenderá en unos seis minutos.");
+    c.speaking("client", true);
+    c.speaking("agent", false);
+    if (reported === "late") c.played("Laura te atenderá en unos seis minutos.");
+    c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Laura te atenderá en unos seis minutos", durationUntilInterruptMs: 2500 });
+    assert.equal(c.interrupts.length, 1, `reported=${reported}`);
+    assert.equal(c.interrupts[0]!.reply, r, `reported=${reported}: onInterrupt gets the reply cut into`);
+    assert.equal(c.interrupts[0]!.heard, "Laura te atenderá en unos seis minutos —", `reported=${reported}`);
+    assert.equal(r.stopped, true);
+    assert.equal(r.heard, "Laura te atenderá en unos seis minutos —", `reported=${reported}: not the question`);
+  }
+  // A reply that played out while the caller spoke, with no interrupt: the next message still finds it played.
+  const d = fakeCall();
+  const s = d.relay.reply();
+  s.write("Vale. Lo miro.");
+  s.end();
+  d.speaking("agent", true);
+  d.played("Vale.");
+  d.speaking("client", true);
+  d.speaking("agent", false); // " Lo miro." played with no report
+  d.speaking("client", false);
+  d.twilio({ type: "interrupt", utteranceUntilInterrupt: "", durationUntilInterruptMs: 0 });
+  assert.equal(d.interrupts[0]?.reply, undefined, "a reply that played out isn't cut by a later interrupt");
 });
 
 await check("say: waits while the caller speaks, then goes out", async () => {
@@ -1761,6 +1794,56 @@ await check("a machine answers: no agent turn, the app is told machine, and with
     assert.equal(machine.connected, true);
   } finally {
     await blind.close();
+  }
+});
+
+await check("simulateCall's interrupt sends Twilio's order (clientSpeaking on, agentSpeaking off, interrupt), and the relay gets the reply cut (UIC-149)", async () => {
+  const cuts: { heard: string; reply?: string }[] = [];
+  let base = "";
+  const server = createServer((_req, res) => {
+    res.setHeader("content-type", "text/xml");
+    res.end(conversationRelayTwiml({ url: `${base.replace(/^http/, "ws")}/ws`, language: "es-ES" }));
+  });
+  const wss = new WebSocketServer({ server });
+  wss.on("connection", (ws) => {
+    const relay = conversationRelay({
+      send: (json) => ws.send(json),
+      onPrompt: () => {
+        const r = relay.reply();
+        r.write("Laura te atenderá en unos seis minutos. ¿De qué importe es el cobro duplicado?");
+        r.end();
+      },
+      onInterrupt: (heard, reply) => cuts.push({ heard, reply: reply?.text }),
+    });
+    ws.on("message", (data) => relay.receive(String(data)));
+    ws.on("close", () => relay.close());
+  });
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  base = `http://localhost:${(server.address() as import("node:net").AddressInfo).port}`;
+  const log: string[] = [];
+  try {
+    const call = await simulateCall({
+      webhook: `${base}/voice`,
+      msPerChar: 10,
+      quietMs: 50,
+      onMessage: (m, dir) => dir === "out" && m.type !== "text" && log.push(m.type === "info" ? `${m.name} ${m.value}` : String(m.type)),
+    });
+    void call.say("Tengo un cobro duplicado");
+    await call.speaking();
+    // The first sentence plays (39 letters at 10 ms), then the caller cuts in before the question ends.
+    while (!call.heard.some((s) => s.includes("minutos"))) await tick(5);
+    await call.interrupt("Treinta euros", { timeoutMs: 2000 });
+    const at = log.indexOf("interrupt");
+    assert.deepEqual(log.slice(at - 2, at + 1), ["clientSpeaking on", "agentSpeaking off", "interrupt"]);
+    assert.equal(cuts.length, 1);
+    assert.equal(cuts[0]!.reply, "Laura te atenderá en unos seis minutos. ¿De qué importe es el cobro duplicado?");
+    assert.ok(!cuts[0]!.heard.includes("importe"), cuts[0]!.heard);
+    assert.ok(cuts[0]!.heard.startsWith("Laura te atenderá en unos seis minutos."), cuts[0]!.heard);
+    await call.hangUp();
+  } finally {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    await new Promise((r) => server.close(r));
   }
 });
 
