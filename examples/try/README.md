@@ -8,7 +8,7 @@ The smallest app that shows the whole loop, for anyone to try from a URL: you as
 - **No dev routes.** The screens' API never mounts them (`dev: false`), on any host.
 - **Cleans up after itself.** A daily cron (`vercel.json`) deletes visitors idle for a day, with their screens and events, and every link that expired a day ago.
 
-It uses the published packages (`0.1.0-preview.9`), not the repo's source: it's what a developer installing ui-calling gets.
+It uses the published packages (`0.1.0-preview.11`), not the repo's source: it's what a developer installing ui-calling gets.
 
 ## Files
 
