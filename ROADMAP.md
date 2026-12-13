@@ -17,7 +17,7 @@ No dates: this is what we're working toward, in rough order. Things move as peop
 - Adapters that treat filters, errors and user turns the same way.
 - A send helper for the WhatsApp Cloud API, and live, model-backed tests for the adapters.
 - Automated accessibility checks on the screens and blocks.
-- More blocks (document signing, availability calendar) and more languages in them (English and Spanish today).
+- More blocks (payslip viewer, document signing, availability calendar) and more languages in them (English and Spanish today).
 
 ## Toward 0.1.0 (stable)
 
