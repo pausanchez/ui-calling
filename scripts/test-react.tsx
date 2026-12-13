@@ -65,6 +65,8 @@ let lives: Live[] = [];
 let calls: string[] = [];
 /** Answers for the first load before `session` (status, body): a server that can't serve the link yet. */
 let loadAnswers: [number, unknown][] = [];
+/** The bodies of "send me a code" requests. */
+let codeRequests: { firstLoad?: boolean }[] = [];
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 g.fetch = (input: string, init: RequestInit = {}) => {
   const url = new URL(input, "https://screens.example.com");
@@ -93,6 +95,10 @@ g.fetch = (input: string, init: RequestInit = {}) => {
       });
       lives.push(live);
     });
+  }
+  if (url.pathname.endsWith("/verify/send")) {
+    codeRequests.push(JSON.parse(String(init.body ?? "{}")));
+    return Promise.resolve(json(200, { hint: "SMS to •••• 42" }));
   }
   if (loadAnswers.length && !url.pathname.endsWith("/verify")) {
     const [status, early] = loadAnswers.shift()!;
@@ -458,6 +464,30 @@ function holdActions() {
   };
   return { sent, restore: () => void (g.fetch = send) };
 }
+
+await check("verify: the code step's first load asks with `firstLoad` (a reload doesn't spend a code); \"send a new code\" asks without it", async () => {
+  now = 1_000_000;
+  timers = [];
+  calls = [];
+  codeRequests = [];
+  session = { surface: "board", locale: "en", verify: { kind: "code", attemptsLeft: 5 } };
+  const host = win.document.createElement("div");
+  const root = createRoot(host as unknown as HTMLElement);
+  try {
+    await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Probe into={{ current: null }} /></SurfaceProvider>));
+    await settle();
+    assert.deepEqual(codeRequests, [{ firstLoad: true }], "one request on load, which may not send");
+    assert.match(host.textContent ?? "", /SMS to •••• 42/, "the step shows where the code went");
+    const again = [...host.querySelectorAll("button")].find((b) => b.textContent === "Send a new code");
+    assert.ok(again, "the button");
+    await act(async () => (again as unknown as HTMLElement).click());
+    await settle();
+    assert.deepEqual(codeRequests, [{ firstLoad: true }, { firstLoad: false }]);
+  } finally {
+    await act(async () => root.unmount());
+    await settle();
+  }
+});
 
 await check("actions: a double tap sends the action once, and both taps get its answer", async () => {
   const { screen, close } = await open();

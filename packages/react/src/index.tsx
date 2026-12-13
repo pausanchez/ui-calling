@@ -28,8 +28,12 @@ export type VerifyStepProps = {
   locale: string;
   /** Check what the user typed. Resolves when it's right (the screen then loads); rejects with a `SurfaceActionError`: `reason: "wrong_code"`, or `code: "verification_locked"`. */
   submit: (typed: string) => Promise<void>;
-  /** For `kind: "code"`: send a code (again). Resolves with the verifier's hint, e.g. "SMS to •••• 42". */
-  sendCode: () => Promise<{ hint?: string }>;
+  /**
+   * For `kind: "code"`: `sendCode()` sends a code ("send a new code"). On the step's first load, call
+   * `sendCode({ firstLoad: true })`: it sends none while one sent in the last few minutes isn't used yet, so a reload
+   * doesn't spend another. Resolves with the verifier's hint for the code, e.g. "SMS to •••• 42".
+   */
+  sendCode: (opts?: { firstLoad?: boolean }) => Promise<{ hint?: string }>;
 };
 
 type ContextValue = {
@@ -350,7 +354,11 @@ export function SurfaceProvider(props: {
     },
     [base, send, ready],
   );
-  const sendCode = useCallback(async () => (await send(`${base}/verify/send`, { method: "POST" })) as { hint?: string }, [base, send]);
+  const sendCode = useCallback(
+    async (opts?: { firstLoad?: boolean }) =>
+      (await send(`${base}/verify/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ firstLoad: opts?.firstLoad === true }) })) as { hint?: string },
+    [base, send],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -601,17 +609,18 @@ export function VerifyStep({ prompt, locale, submit, sendCode, note }: VerifySte
   const [hint, setHint] = useState<string>();
   const [locked, setLocked] = useState(prompt.attemptsLeft <= 0);
   const sent = useRef(false);
-  const requestCode = useCallback(() => {
-    sendCode().then(
+  const requestCode = useCallback((firstLoad: boolean) => {
+    sendCode({ firstLoad }).then(
       (r) => setHint(r.hint),
       (err: SurfaceActionError) => setMessage(err.code === "network" ? t.failed : t.noCode),
     );
   }, [sendCode, t]);
-  // A code is sent once, when the step first shows; a reload within the same link sends another (at most 3).
+  // A code is asked for when the step first shows. The server sends none if a recent one isn't used yet, so a reload
+  // doesn't spend another of the link's 3; "send a new code" does.
   useEffect(() => {
     if (prompt.kind === "code" && !sent.current && prompt.attemptsLeft > 0) {
       sent.current = true;
-      requestCode();
+      requestCode(true);
     }
   }, [prompt.kind, requestCode]);
 
@@ -668,7 +677,7 @@ export function VerifyStep({ prompt, locale, submit, sendCode, note }: VerifySte
           {t.submit}
         </button>
         {prompt.kind === "code" && !locked && (
-          <button type="button" onClick={requestCode} style={{ minHeight: 44, border: 0, background: "none", color: "var(--primary, #111)", fontSize: 15, textDecoration: "underline" }}>
+          <button type="button" onClick={() => requestCode(false)} style={{ minHeight: 44, border: 0, background: "none", color: "var(--primary, #111)", fontSize: 15, textDecoration: "underline" }}>
             {t.resend}
           </button>
         )}
