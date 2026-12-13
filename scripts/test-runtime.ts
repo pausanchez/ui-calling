@@ -56,6 +56,27 @@ async function check(name: string, fn: () => Promise<void>) {
   console.log(`ok  ${name}`);
 }
 
+await check("an event type that isn't a string is refused, by the route and by emit, and nothing is stored", async () => {
+  const t = token((await ui.call("show_ticket", { ticket_id: "T-150" }, { conversationId: "c150", subject: "user-150" })).url);
+  assert.equal((await http(`/sessions/${t}/events`, { type: "opened" })).status, 200);
+  // `Object.hasOwn(events, ["closed"])` reads the array as "closed": it was accepted and stored as an array (UIC-150).
+  for (const type of [["closed"], ["opened"], 7, "", null, undefined]) {
+    const res = await http(`/sessions/${t}/events`, { type, payload: {} });
+    assert.equal(res.status, 400, JSON.stringify(type));
+    assert.equal(((await res.json()) as { error: string }).error, "invalid_payload");
+  }
+  // Called directly too (an object only reaches emit this way: JSON sends it as {}).
+  for (const type of [["closed"], { toString: () => "closed" }, 7, ""]) {
+    await assert.rejects(ui.emit(t, type as unknown as string, {}), (e: { code?: string }) => e.code === "invalid_payload");
+  }
+  // A body of JSON null parses: it's a bad request, not a 500.
+  for (const path of [`/sessions/${t}/events`, `/sessions/${t}/verify`]) {
+    const res = await handler(new Request(`https://ui.example.com/api/ui${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "null" }));
+    assert.equal(res.status, 400, path);
+  }
+  assert.deepEqual((await ui.events("c150")).map((e) => e.type), ["opened"]);
+});
+
 await check("completed: the link stops working for reads, actions and lifecycle events", async () => {
   const t = token((await ui.call("show_ticket", { ticket_id: "T-1" }, who)).url);
   assert.equal((await http(`/sessions/${t}`)).status, 200);

@@ -152,7 +152,8 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   // Surfaces with `verify`: the PIN or code the user typed, and "send me a code". Tiny bodies, like events.
   const smallBody = bodyLimit({ maxSize: 4 * 1024, onError: (c) => c.json({ error: "payload_too_large", message: "Too large" }, 413) });
   app.post("/sessions/:token/verify", smallBody, async (c) => {
-    const body = await c.req.json<{ code?: unknown }>().catch(() => ({}) as { code?: unknown });
+    // `?? {}`: a body of JSON `null` parses, and reading a field of it would answer 500.
+    const body = ((await c.req.json<{ code?: unknown } | null>().catch(() => null)) ?? {}) as { code?: unknown };
     if (typeof body.code !== "string") return c.json({ error: "invalid_payload", message: "Missing code" }, 400);
     const token = c.req.param("token");
     if (typeof internal?.verifyBrowser !== "function") return c.json(await ui.verify(token, body.code));
@@ -170,9 +171,9 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     // Events are small: an ID and the user's choices. Anything bigger is a mistake or abuse.
     bodyLimit({ maxSize: 64 * 1024, onError: (c) => c.json({ error: "payload_too_large", message: "Event too large" }, 413) }),
     async (c) => {
-    type Body = { type?: string; payload?: unknown; key?: unknown };
-    const body = await c.req.json<Body>().catch(() => ({}) as Body);
-    if (!body.type) return c.json({ error: "invalid_payload", message: "Missing event type" }, 400);
+    type Body = { type?: unknown; payload?: unknown; key?: unknown };
+    const body = ((await c.req.json<Body | null>().catch(() => null)) ?? {}) as Body;
+    if (typeof body.type !== "string" || !body.type) return c.json({ error: "invalid_payload", message: "The event type must be a non-empty string" }, 400);
     if (body.key !== undefined && typeof body.key !== "string") return c.json({ error: "invalid_payload", message: "The event key must be a string" }, 400);
     const result = await ui.emit(c.req.param("token"), body.type, body.payload, { key: body.key });
     const { event, data, live } = result;
