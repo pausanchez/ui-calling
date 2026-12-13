@@ -19,7 +19,7 @@ type Files = ReturnType<typeof createFiles>;
 export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
-  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "complete"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "seen" | "complete"> &
   Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
     hasClaims: boolean;
     claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -44,6 +44,13 @@ const OPENED_KEY = "ui-calling:opened";
 const OPEN_WAIT_MS = 2_000;
 
 const CLIENT_LIFECYCLE = new Set<string>(["opened", "left", "completed"]);
+/**
+ * How many lifecycle events a link records before it stops storing `left` and `returned`: 100, or a fifth of
+ * `maxEventsPerSession` if that's fewer. Each tab switch, or a camera opening over the page, is one of each: without
+ * a cap of their own they'd use up the link's events, and the user's actions would be refused (UIC-109). Past it
+ * they're answered as if recorded, so the screen sees nothing wrong.
+ */
+const MAX_LIFECYCLE = 100;
 
 /**
  * What the screen sends: an action (its handler, its key, the event the agent reads), a lifecycle step (the first
@@ -54,7 +61,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, complete,
+    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, complete,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
@@ -139,6 +146,28 @@ export function createEmit(
     }
   }
 
+  /**
+   * For a `left`, or an `opened` that will be a `returned`: whether it goes unrecorded, because the link has all the
+   * comings and goings it keeps. Asked before the event takes one of the link's events, so these leave the user's
+   * actions the rest (requests arriving at the same moment can each get past it, as with any count read first).
+   * Past the cap, a `returned` right after a `left` (or the link's abandon) is still recorded, so the last step the
+   * agent reads never says they're gone while they're back; the other way round it can, for the rest of the link
+   * (or until `abandoned`). A return not recorded still counts as activity for the abandon check; one that can't
+   * (the check just called the screen abandoned) is recorded.
+   */
+  async function comingAndGoing(session: UiSession, type: string): Promise<{ step: "left" | "returned"; drop: boolean } | undefined> {
+    const step = type === "left" ? "left" : type === "opened" && (await hasOpened(session.id)) ? "returned" : undefined;
+    if (!step) return;
+    const cap = Math.min(MAX_LIFECYCLE, Math.floor(maxEvents / 5));
+    if ((await countEvents({ sessionId: session.id, kind: "lifecycle" })) < cap) return { step, drop: false };
+    if (step === "returned") {
+      const last = await eventFinder(store, session.id)({ kind: "lifecycle", last: true });
+      if (last?.type === "left" || last?.type === "abandoned") return { step, drop: false };
+      return { step, drop: await cameBack(session) };
+    }
+    return { step, drop: true };
+  }
+
   async function emitEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void) {
     const held: HeldEvent = {};
     try {
@@ -159,8 +188,20 @@ export function createEmit(
     const impl = impls.get(session.surface)!;
     // Whoever holds the link can post events: cap them so a loop or a script can't flood the agent.
     const tooMany = () => new UiCallingError("too_many_events", "This screen has sent too many events");
+    // Leaving and coming back are never refused: the screen sends them on its own, and has nothing to tell the user.
+    const step = await comingAndGoing(session, type);
+    const unrecorded = { event: undefined, data: undefined };
+    if (step?.drop) return unrecorded;
     const stored = await countEvents({ sessionId: session.id });
-    if (stored >= maxEvents) throw tooMany();
+    // A full link: the return isn't recorded, and still counts as activity.
+    const notRecorded = async () => {
+      if (step?.step === "returned") await cameBack(session);
+      return unrecorded;
+    };
+    if (stored >= maxEvents) {
+      if (step) return notRecorded();
+      throw tooMany();
+    }
 
     if (type === "error") {
       const parsed = CLIENT_ERROR.safeParse(rawPayload);
@@ -173,7 +214,10 @@ export function createEmit(
 
     if ((LIFECYCLE_EVENTS as readonly string[]).includes(type)) {
       if (!CLIENT_LIFECYCLE.has(type)) throw new UiCallingError("unknown_event", `${type} is server-only`);
-      if (!(await takeEvent(session, held, stored))) throw tooMany();
+      if (!(await takeEvent(session, held, stored))) {
+        if (step) return notRecorded();
+        throw tooMany();
+      }
       let t: LifecycleEvent | undefined = type as LifecycleEvent;
       const first = t === "opened" ? await firstOpen(session, held) : undefined;
       if (first) t = first.t;
