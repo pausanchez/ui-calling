@@ -53,7 +53,10 @@ export type SimulatedCall = {
    * has been quiet for `quietMs`, or `""` if it says nothing within `timeoutMs` (default 15 s).
    */
   say(text: string, opts?: { timeoutMs?: number }): Promise<string>;
-  /** The caller cuts the agent off: Twilio drops what it hadn't played, sends `interrupt` with what was, then `say(text)`. */
+  /**
+   * The caller cuts the agent off. In Twilio's order: `clientSpeaking` on, `agentSpeaking` off, `interrupt` with what
+   * was played (what wasn't is dropped), then `clientSpeaking` off and the `prompt`. Not playing: `say(text)`.
+   */
   interrupt(text: string, opts?: { timeoutMs?: number }): Promise<string>;
   /** Wait for the agent to speak without being spoken to (a comment on a screen event): what it said, or `""` after `timeoutMs`. */
   listen(opts?: { timeoutMs?: number }): Promise<string>;
@@ -88,7 +91,8 @@ const attr = (twiml: string, name: string) => {
  * - the WebSocket at its `url` gets `setup`, then for each turn `clientSpeaking` on/off and a `prompt`;
  * - the text you send plays segment by segment (they end at a comma, colon or sentence end), each reported in
  *   `tokensPlayed` once played, between `agentSpeaking` on and off, at `msPerChar`;
- * - `interrupt()` drops what's left and sends what was played as `utteranceUntilInterrupt`.
+ * - `interrupt()`, as Twilio does: `clientSpeaking` on, `agentSpeaking` off, then `interrupt` with what was played
+ *   as `utteranceUntilInterrupt` (what's left is dropped), then the caller's `prompt`.
  *
  * ```ts
  * const call = await simulateCall({ webhook: "http://localhost:3000/voice", authToken: "test" });
@@ -204,9 +208,9 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
       closed.then(done);
     });
 
-  const say = (text: string, o?: { timeoutMs?: number }) => {
+  const say = (text: string, o?: { timeoutMs?: number }, speaking = false) => {
     const answer = listen(o);
-    info("clientSpeaking", "on");
+    if (!speaking) info("clientSpeaking", "on");
     info("clientSpeaking", "off");
     send({ type: "prompt", voicePrompt: text, lang, last: true });
     return answer;
@@ -229,15 +233,17 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
     say,
     listen,
     interrupt(text, o) {
-      if (playing) {
-        clearTimeout(timer);
-        queue.length = 0;
-        buffer = "";
-        playing = false;
-        send({ type: "interrupt", utteranceUntilInterrupt: turnPlayed, durationUntilInterruptMs: turnPlayed.length * msPerChar });
-        changed();
-      }
-      return say(text, o);
+      if (!playing) return say(text, o);
+      // In Twilio's order, as on real calls: the caller starts speaking, the audio stops, then `interrupt` (1-3 ms).
+      info("clientSpeaking", "on");
+      clearTimeout(timer);
+      queue.length = 0;
+      buffer = "";
+      playing = false;
+      info("agentSpeaking", "off");
+      send({ type: "interrupt", utteranceUntilInterrupt: turnPlayed, durationUntilInterruptMs: turnPlayed.length * msPerChar });
+      changed();
+      return say(text, o, true);
     },
     speaking: () =>
       new Promise<void>((resolve) => {
