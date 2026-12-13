@@ -66,7 +66,7 @@ let calls: string[] = [];
 /** Answers for the first load before `session` (status, body): a server that can't serve the link yet. */
 let loadAnswers: [number, unknown][] = [];
 /** The bodies of "send me a code" requests. */
-let codeRequests: { resend?: boolean }[] = [];
+let codeRequests: { firstLoad?: boolean }[] = [];
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 g.fetch = (input: string, init: RequestInit = {}) => {
   const url = new URL(input, "https://screens.example.com");
@@ -465,7 +465,7 @@ function holdActions() {
   return { sent, restore: () => void (g.fetch = send) };
 }
 
-await check("verify: the code step's first load asks without `resend` (a reload doesn't spend a code); \"send a new code\" asks with it", async () => {
+await check("verify: the code step's first load asks with `firstLoad` (a reload doesn't spend a code); \"send a new code\" asks without it", async () => {
   now = 1_000_000;
   timers = [];
   calls = [];
@@ -476,13 +476,13 @@ await check("verify: the code step's first load asks without `resend` (a reload 
   try {
     await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Probe into={{ current: null }} /></SurfaceProvider>));
     await settle();
-    assert.deepEqual(codeRequests, [{ resend: false }], "one request on load, which may not send");
+    assert.deepEqual(codeRequests, [{ firstLoad: true }], "one request on load, which may not send");
     assert.match(host.textContent ?? "", /SMS to •••• 42/, "the step shows where the code went");
     const again = [...host.querySelectorAll("button")].find((b) => b.textContent === "Send a new code");
     assert.ok(again, "the button");
     await act(async () => (again as unknown as HTMLElement).click());
     await settle();
-    assert.deepEqual(codeRequests, [{ resend: false }, { resend: true }]);
+    assert.deepEqual(codeRequests, [{ firstLoad: true }, { firstLoad: false }]);
   } finally {
     await act(async () => root.unmount());
     await settle();

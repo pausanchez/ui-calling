@@ -335,12 +335,12 @@ await check("verify: nothing before the PIN, wrong ones are quiet, the link lock
   assert.doesNotMatch(read, /000000/, "what the user typed never reaches the agent");
   // Codes per link are limited, so a script can't spend your SMS budget.
   const v = token((await ui.call("show_payslip", {}, { conversationId: "c52", subject: "user-52" })).url);
-  for (let i = 0; i < 3; i++) await ui.sendCode(v, { resend: true });
-  await assert.rejects(ui.sendCode(v, { resend: true }), { reason: "too_many_codes" });
+  for (let i = 0; i < 3; i++) await ui.sendCode(v);
+  await assert.rejects(ui.sendCode(v), { reason: "too_many_codes" });
   // A reload doesn't send another while the last one is good (UIC-105).
   const w = token((await ui.call("show_payslip", {}, { conversationId: "c53", subject: "user-53" })).url);
   sent.length = 0;
-  for (let i = 0; i < 5; i++) await ui.sendCode(w);
+  for (let i = 0; i < 5; i++) await ui.sendCode(w, { firstLoad: true });
   assert.deepEqual(sent, ["user-53"]);
 });
 

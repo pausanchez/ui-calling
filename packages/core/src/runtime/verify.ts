@@ -181,27 +181,27 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
   }
 
   /**
-   * `ui.sendCode`. `again`: for a browser that hasn't verified a link another one has. Without `resend` (the step's
+   * `ui.sendCode`. `again`: for a browser that hasn't verified a link another one has. With `firstLoad` (the step's
    * first load), a code sent in the last few minutes and not used yet isn't sent again, and the step shows where it
    * went: otherwise each reload would spend one of the link's codes and an SMS (UIC-105).
    */
-  async function sendCode(token: string, again = false, resend = false): Promise<{ hint?: string }> {
+  async function sendCode(token: string, again = false, firstLoad = false): Promise<{ hint?: string }> {
     let session = await sessionFor(token);
     if (!(again || needsVerify(session)) || !opts.verifier?.send) return {};
     if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
-    if (!resend) {
+    if (firstLoad) {
       const last = await lastCode(session);
       if (!("send" in last)) return last;
       session = last.send;
     }
     const sends = session.verifySends ?? 0;
     const hint = session.verifyCode?.hint;
-    if (!resend && sends >= MAX_CODES_PER_LINK) return { hint };
+    if (firstLoad && sends >= MAX_CODES_PER_LINK) return { hint };
     // Counted before sending, so requests at once can't send more. One that fails stays counted: it may have gone out.
     // A first load may take only the next one: of loads at once, one sends and the others wait for its code.
-    const n = await count(session, "verifySends", 1, resend ? MAX_CODES_PER_LINK : sends + 1);
+    const n = await count(session, "verifySends", 1, firstLoad ? sends + 1 : MAX_CODES_PER_LINK);
     if (n === undefined) {
-      if (!resend) {
+      if (firstLoad) {
         const last = await lastCode((await store.getSession(session.id)) ?? session);
         // Another one is to go out (it failed, say): this request doesn't send it, the next load or tap does.
         return "send" in last ? { hint } : last;

@@ -553,9 +553,9 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     behave,
     type: (t: string, code: string, i = 0) => post(i, t, "verify", { code }),
     /** "Send a new code": sends one, up to the link's 3. */
-    send: (t: string, i = 0) => post(i, t, "verify/send", { resend: true }),
+    send: (t: string, i = 0) => post(i, t, "verify/send"),
     /** The verify step's first load: sends a code only if there's no recent unused one (UIC-105). */
-    load: (t: string, i = 0) => post(i, t, "verify/send"),
+    load: (t: string, i = 0) => post(i, t, "verify/send", { firstLoad: true }),
     link: async () => {
       const run = await ui.runTool("show_payslip", { locale: "en" }, who);
       assert.ok(run.ok && !run.silent);
@@ -571,6 +571,8 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     left: async (t: string) => (await ui.open(t)).verify?.attemptsLeft,
     handler: (i: number) => instances[i % instances.length]!.handler,
     /** A browser's request to instance `i`, with its cookies: the status, the JSON and the cookies it was given. */
+    /** A request as it is, to instance `i`. */
+    raw: (i: number, req: Request) => instances[i % instances.length]!.handler(req),
     browser: async (i: number, t: string, path: string, opts: { body?: unknown; cookie?: string } = {}) => {
       const res = await instances[i % instances.length]!.handler(
         new Request(`https://ui.example.com/api/ui/sessions/${t}${path}`, {
@@ -718,11 +720,28 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         assert.equal((await s.ui.open(t)).verify?.attemptsLeft, 5, "codes sent aren't wrong guesses");
       });
 
+      await check(`${name}: without firstLoad, a request for a code sends one right after another, as before UIC-105: an empty body, {} and ui.sendCode(token) (${how})`, async () => {
+        const s = bootVerify(await stores());
+        const t = await s.link();
+        // A screen bundle from before, or a product's own "send a new code" button: it POSTs no body at all.
+        const empty = (i: number) => s.raw(i, new Request(`https://ui.example.com/api/ui/sessions/${t}/verify/send`, { method: "POST" }));
+        assert.equal((await empty(0)).status, 200);
+        assert.equal(s.seen.sends, 1);
+        assert.equal((await empty(1)).status, 200);
+        assert.equal(s.seen.sends, 2, "an empty body sends again at once");
+        assert.equal((await s.browser(0, t, "/verify/send", { body: {} })).status, 200);
+        assert.equal(s.seen.sends, 3, "{} sends again at once");
+        const u = await s.link();
+        await s.ui.sendCode(u);
+        await s.ui.sendCode(u);
+        assert.equal(s.seen.sends, 5, "ui.sendCode(token) sends again at once");
+      });
+
       await check(`${name}: reloading the code step five times sends one code and shows where it went; "send a new code" still sends up to 3 (${how})`, async () => {
         const s = bootVerify(await stores());
         const t = await s.link();
         for (let i = 0; i < 5; i++) {
-          const r = await s.browser(i, t, "/verify/send", { body: {} });
+          const r = await s.browser(i, t, "/verify/send", { body: { firstLoad: true } });
           assert.equal(r.status, 200, `load ${i + 1}`);
           assert.equal(r.json.hint, "SMS 1 to •••• 42", `load ${i + 1} shows where the code went`);
         }
@@ -730,10 +749,10 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         assert.equal(await s.send(t), "ok");
         assert.equal(await s.send(t, 1), "ok");
         assert.equal(s.seen.sends, 3);
-        assert.equal((await s.browser(0, t, "/verify/send", { body: {} })).json.hint, "SMS 3 to •••• 42", "a reload shows the latest");
+        assert.equal((await s.browser(0, t, "/verify/send", { body: { firstLoad: true } })).json.hint, "SMS 3 to •••• 42", "a reload shows the latest");
         assert.equal(await s.send(t), "too_many_codes");
         const before = Date.now();
-        assert.equal((await s.browser(1, t, "/verify/send", { body: {} })).json.hint, "SMS 3 to •••• 42", "a reload past the limit still shows the step");
+        assert.equal((await s.browser(1, t, "/verify/send", { body: { firstLoad: true } })).json.hint, "SMS 3 to •••• 42", "a reload past the limit still shows the step");
         assert.ok(Date.now() - before < 1_000, "a refused one leaves nothing to wait for");
         assert.equal(s.seen.sends, 3);
       });
@@ -749,7 +768,7 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         assert.equal(s.seen.sends, 2, "the old one may have expired");
         assert.equal(await s.type(t, RIGHT), "ok");
         // Another browser, with no cookie: the code was used, so it gets its own, once.
-        for (let i = 0; i < 3; i++) assert.equal((await s.browser(i, t, "/verify/send", { body: {} })).json.hint, "SMS 3 to •••• 42");
+        for (let i = 0; i < 3; i++) assert.equal((await s.browser(i, t, "/verify/send", { body: { firstLoad: true } })).json.hint, "SMS 3 to •••• 42");
         assert.equal(s.seen.sends, 3);
       });
 
@@ -758,10 +777,10 @@ async function verifyScenarios(name: string, fresh: Fresh) {
         const t = await s.link();
         assert.equal(await s.load(t), "ok");
         assert.equal(await s.type(t, RIGHT), "ok");
-        const b = await s.browser(1, t, "/verify/send", { body: {} });
+        const b = await s.browser(1, t, "/verify/send", { body: { firstLoad: true } });
         assert.equal(b.json.hint, "SMS 2 to •••• 42");
         assert.equal((await s.browser(1, t, "/verify", { body: { code: RIGHT } })).status, 200);
-        assert.equal((await s.browser(0, t, "/verify/send", { body: {} })).json.hint, "SMS 3 to •••• 42");
+        assert.equal((await s.browser(0, t, "/verify/send", { body: { firstLoad: true } })).json.hint, "SMS 3 to •••• 42");
         assert.equal(s.seen.sends, 3);
       });
 
@@ -776,9 +795,9 @@ async function verifyScenarios(name: string, fresh: Fresh) {
             await out.opened;
             if (fails) throw new Error("SMS gateway timed out");
           };
-          const first = s.browser(0, t, "/verify/send", { body: {} });
+          const first = s.browser(0, t, "/verify/send", { body: { firstLoad: true } });
           for (const until = Date.now() + 5_000; s.seen.sends < 1; await sleep(1)) assert.ok(Date.now() < until);
-          const second = s.browser(1, t, "/verify/send", { body: {} });
+          const second = s.browser(1, t, "/verify/send", { body: { firstLoad: true } });
           await sleep(30);
           out.open();
           assert.equal((await first).status, fails ? 502 : 200);
