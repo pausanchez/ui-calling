@@ -2687,15 +2687,16 @@ async function turnScenarios(name: string, fresh: Fresh) {
               if (++calls > 1) return new Promise<boolean>(() => {}); // renewals never answer
               sent = Date.now();
               const ok = await t.acquireTurn!(...args);
-              await new Promise((r) => setTimeout(r, 270)); // the store took the lease; its answer arrives 270 ms later
+              await new Promise((r) => setTimeout(r, 400)); // the store took the lease; its answer arrives 400 ms later
               return ok;
             }
           : Reflect.get(t, p, t),
     }) as UiStore;
     await assert.rejects(boot(late).turn("c-slow-first", never, { ttlMs: 1800, timeoutMs: 0 }), TurnAbortedError);
-    // 5/6 of ttlMs (1500 ms) after the lease was taken, with 150 ms for slow timers: not on a grid shifted by the
-    // acquire's answer, which would stop it at 1770 ms. 300 ms left a slow CI runner 25 ms (UIC-147).
-    assert.ok(Date.now() - sent < 1650, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
+    // 5/6 of ttlMs (1500 ms) after the lease was taken, so it stops before the store's lease runs out (1800 ms): not
+    // counted from the acquire's answer, which would stop it at 1900 ms, past the lease. That leaves slow timers 300 ms;
+    // with the answer 270 ms late the two were 270 ms apart, too close for a slow CI runner (UIC-147, UIC-157).
+    assert.ok(Date.now() - sent < 1800, `stopped ${Date.now() - sent} ms after the lease was taken; it runs out at 1800`);
   });
 
   await check(`${name}: one renewal that fails or is slow doesn't stop a turn whose lease is still good`, async () => {
