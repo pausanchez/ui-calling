@@ -1,7 +1,8 @@
 /**
  * Twilio's side of a phone call, to check a ConversationRelay server with no phone, no Twilio account and no
  * network: `simulateCall()` calls your voice webhook, opens the WebSocket its TwiML names, speaks as the caller and
- * plays your agent's text back; `fakeTwilioApi()` takes the SMS `sendSms` sends. Node 22 or later (its WebSocket).
+ * plays your agent's text back; `fakeTwilioApi()` takes the SMS `sendSms` sends and the calls `startCall` places,
+ * and plays each call's outcome (a person, a voicemail, no answer). Node 22 or later (its WebSocket).
  */
 import type { RelaySetup } from "./voice.js";
 
@@ -17,10 +18,14 @@ export type SimulatedCallOptions = {
   webhook: string;
   /** Sign the webhook and the WebSocket handshake with this Auth Token, as Twilio does. Leave it out to send no signature. */
   authToken?: string;
-  /** The caller, E.164. Default "+34600000001". "anonymous" is a withheld number. */
+  /** The caller, E.164. Default "+34600000001". "anonymous" is a withheld number. On a call you placed, your number. */
   from?: string;
-  /** Your Twilio number. Default "+34900000000". */
+  /** Your Twilio number. Default "+34900000000". On a call you placed, the person's. */
   to?: string;
+  /** Default "inbound". "outbound-api" for a call `startCall` placed (`fakeTwilioApi().calls[i].answer()` sets it, with `from` and `to` swapped). */
+  direction?: string;
+  /** Twilio's `AnsweredBy` in the webhook's form, as with `startCall`'s `machineDetection`: "human", "machine_start", … Default none. */
+  answeredBy?: string;
   /** Default a new "CA…" each call. */
   callSid?: string;
   /** The `lang` of the caller's prompts. Default the TwiML's `language`, else "en-US". */
@@ -58,9 +63,23 @@ export type SimulatedCall = {
   hangUp(): Promise<void>;
 };
 
+const ACCOUNT = "AC00000000000000000000000000000000";
+
+/** POST Twilio's form to a webhook, signed when there's an Auth Token, and return what it answered. */
+async function postWebhook(url: string, form: Record<string, string>, authToken: string | undefined) {
+  const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" };
+  if (authToken) headers["x-twilio-signature"] = await twilioSignature(authToken, url, form);
+  const res = await fetch(url, { method: "POST", headers, body: new URLSearchParams(form) });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${url} answered ${res.status}: ${text.slice(0, 200)}`);
+  return text;
+}
+
+const unescape = (v: string) => v.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
 const attr = (twiml: string, name: string) => {
   const m = new RegExp(`<ConversationRelay\\b[^>]*\\s${name}="([^"]*)"`).exec(twiml)?.[1];
-  return m?.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  return m === undefined ? undefined : unescape(m);
 };
 
 /**
@@ -84,15 +103,17 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
   const msPerChar = opts.msPerChar ?? 5;
   const quietMs = opts.quietMs ?? 1000;
 
-  const form = { AccountSid: "AC00000000000000000000000000000000", CallSid: callSid, From: from, To: to, Direction: "inbound", CallStatus: "ringing" };
-  const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" };
-  if (opts.authToken) headers["x-twilio-signature"] = await twilioSignature(opts.authToken, opts.webhook, form);
-  const res = await fetch(opts.webhook, { method: "POST", headers, body: new URLSearchParams(form) });
-  const twiml = await res.text();
-  if (!res.ok) throw new Error(`The voice webhook answered ${res.status}: ${twiml.slice(0, 200)}`);
+  const direction = opts.direction ?? "inbound";
+  const form: Record<string, string> = { AccountSid: ACCOUNT, CallSid: callSid, From: from, To: to, Direction: direction, CallStatus: direction === "inbound" ? "ringing" : "in-progress" };
+  if (opts.answeredBy) form.AnsweredBy = opts.answeredBy;
+  const twiml = await postWebhook(opts.webhook, form, opts.authToken);
   const url = attr(twiml, "url");
   if (!url) throw new Error(`The voice webhook's TwiML has no <ConversationRelay url="…">: ${twiml.slice(0, 200)}`);
   const lang = opts.lang ?? attr(twiml, "language") ?? "en-US";
+  // The TwiML's <Parameter>s arrive in setup as customParameters (name before value, as conversationRelayTwiml writes them).
+  const customParameters = Object.fromEntries(
+    [...twiml.matchAll(/<Parameter\b[^>]*?\sname="([^"]*)"[^>]*?\svalue="([^"]*)"/g)].map((m) => [unescape(m[1]!), unescape(m[2]!)]),
+  );
 
   const wsHeaders: Record<string, string> = {};
   if (opts.authToken) wsHeaders["x-twilio-signature"] = await twilioSignature(opts.authToken, url);
@@ -191,7 +212,8 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
     return answer;
   };
 
-  send({ type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction: "inbound", callType: "PSTN", callStatus: "RINGING", customParameters: {} });
+  // Twilio documents the setup of a call to you only: on a placed call, its direction and callStatus are a guess.
+  send({ type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction, callType: "PSTN", callStatus: direction === "inbound" ? "RINGING" : "IN-PROGRESS", customParameters });
   // The welcome greeting plays from Twilio, before your server says anything: reported like any other text.
   const greeting = attr(twiml, "welcomeGreeting");
   if (greeting) {
@@ -202,7 +224,7 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
 
   return {
     twiml,
-    setup: { type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction: "inbound" },
+    setup: { type: "setup", sessionId: `VX${callSid.slice(2)}`, callSid, from, to, direction, customParameters },
     heard,
     say,
     listen,
@@ -231,22 +253,104 @@ export async function simulateCall(opts: SimulatedCallOptions): Promise<Simulate
   };
 }
 
+/** What your voice webhook did with a call a machine answered (`FakeTwilioCall.answerByMachine()`). */
+export type MachineAnswer = {
+  /** What the webhook answered. */
+  twiml: string;
+  /** The `AnsweredBy` Twilio sent: "machine_start" (`machineDetection: "hang-up"`), "machine_end_beep" ("leave-message"), or `undefined` without detection. */
+  answeredBy: string | undefined;
+  /** The TwiML puts the call on ConversationRelay: your agent would be talking to the voicemail. */
+  connected: boolean;
+  /** Each `<Say>` in it, the message left on the recording. */
+  said: string[];
+  /** It ends in `<Hangup>`. */
+  hungUp: boolean;
+};
+
+/** A call `startCall` placed through `fakeTwilioApi()`. Play what happens next with one of its methods. */
+export type FakeTwilioCall = {
+  sid: string;
+  to: string;
+  from: string;
+  url: string;
+  statusCallback: string | undefined;
+  /** Every parameter `startCall` sent, as Twilio names them: `Timeout`, `MachineDetection`, … */
+  params: Record<string, string>;
+  /**
+   * A person picks up: `simulateCall()` on the call's `url`, with `from` your number, `to` theirs, `direction`
+   * "outbound-api", and `AnsweredBy: "human"` when `MachineDetection` was asked for. Its `hangUp()` also posts
+   * "completed" to `statusCallback`.
+   */
+  answer(opts?: Omit<SimulatedCallOptions, "webhook" | "from" | "to" | "callSid" | "direction" | "answeredBy">): Promise<SimulatedCall>;
+  /**
+   * A voicemail picks up. With `MachineDetection`, the webhook gets `AnsweredBy` ("machine_start", or
+   * "machine_end_beep" for `DetectMessageEnd`; `answeredBy` to pick another); without it, Twilio can't tell and
+   * requests the webhook as for a person. Then "completed" goes to `statusCallback`.
+   */
+  answerByMachine(opts?: { authToken?: string; answeredBy?: string }): Promise<MachineAnswer>;
+  /** Nobody picks up within `Timeout`, or they reject it ("no-answer"), or "busy", "failed", "canceled": only `statusCallback` hears of it. */
+  unanswered(status?: "no-answer" | "busy" | "failed" | "canceled", opts?: { authToken?: string }): Promise<void>;
+};
+
 export type FakeTwilioApi = {
   /** Pass it to `sendSms(credentials, sms, { fetch })` (or `startCall`). */
   fetch: typeof fetch;
   /** Every SMS taken, oldest first. */
   messages: { to: string; from?: string | undefined; body: string }[];
+  /** Every call `startCall` placed, oldest first. */
+  calls: FakeTwilioCall[];
   /** Refuse SMS as Twilio does, e.g. `{ status: 400, code: 21408, message: "Permission to send an SMS has not been enabled" }`; `undefined` to accept them again. */
   fail?: { status: number; code: number; message: string } | undefined;
 };
 
 /**
- * Twilio's REST API, faked: it takes `sendSms`'s texts (and `startCall`'s calls) and keeps them, so you can read
- * the link a caller would get. `onMessage` sees each one as it comes.
+ * Twilio's REST API, faked: it takes `sendSms`'s texts and `startCall`'s calls and keeps them, so you can read the
+ * link a caller would get and play each call's outcome. `onMessage` sees each text as it comes; `authToken` signs
+ * what the calls post to your webhooks, as Twilio does (each method can take its own).
  */
-export function fakeTwilioApi(opts: { onMessage?: (sms: FakeTwilioApi["messages"][number]) => void } = {}): FakeTwilioApi {
+export function fakeTwilioApi(opts: { onMessage?: (sms: FakeTwilioApi["messages"][number]) => void; authToken?: string } = {}): FakeTwilioApi {
+  const placed = (sid: string, form: URLSearchParams): FakeTwilioCall => {
+    const params = Object.fromEntries(form);
+    const call = { sid, to: params.To ?? "", from: params.From ?? "", url: params.Url ?? "", statusCallback: params.StatusCallback };
+    const detection = params.MachineDetection;
+    const status = async (CallStatus: string, authToken = opts.authToken, extra: Record<string, string> = {}) => {
+      if (!call.statusCallback) return;
+      await postWebhook(call.statusCallback, { AccountSid: ACCOUNT, CallSid: sid, From: call.from, To: call.to, Direction: "outbound-api", CallStatus, ...extra }, authToken);
+    };
+    return {
+      ...call,
+      params,
+      async answer(o = {}) {
+        const authToken = o.authToken ?? opts.authToken;
+        const simulated = await simulateCall({ ...o, authToken, webhook: call.url, from: call.from, to: call.to, callSid: sid, direction: "outbound-api", ...(detection && { answeredBy: "human" }) });
+        const hangUp = simulated.hangUp;
+        simulated.hangUp = async () => {
+          await hangUp();
+          await status("completed", authToken, { CallDuration: "1" });
+        };
+        return simulated;
+      },
+      async answerByMachine(o = {}) {
+        const authToken = o.authToken ?? opts.authToken;
+        const by = detection ? (o.answeredBy ?? (detection === "DetectMessageEnd" ? "machine_end_beep" : "machine_start")) : undefined;
+        const form: Record<string, string> = { AccountSid: ACCOUNT, CallSid: sid, From: call.from, To: call.to, Direction: "outbound-api", CallStatus: "in-progress" };
+        if (by) form.AnsweredBy = by;
+        const twiml = await postWebhook(call.url, form, authToken);
+        await status("completed", authToken, { CallDuration: "1" });
+        return {
+          twiml,
+          answeredBy: by,
+          connected: /<ConversationRelay\b/.test(twiml),
+          said: [...twiml.matchAll(/<Say\b[^>]*>([^]*?)<\/Say>/g)].map((m) => unescape(m[1]!.trim())),
+          hungUp: /<Hangup\b[^>]*\/?>\s*<\/Response>\s*$/.test(twiml),
+        };
+      },
+      unanswered: (s = "no-answer", o = {}) => status(s, o.authToken ?? opts.authToken, { CallDuration: "0" }),
+    };
+  };
   const api: FakeTwilioApi = {
     messages: [],
+    calls: [],
     fetch: async (input, init) => {
       const path = new URL(String(input instanceof Request ? input.url : input)).pathname;
       const form = new URLSearchParams(String(init?.body ?? ""));
@@ -258,7 +362,10 @@ export function fakeTwilioApi(opts: { onMessage?: (sms: FakeTwilioApi["messages"
         opts.onMessage?.(sms);
         return Response.json({ sid: `SM${sid}`, status: "queued" }, { status: 201 });
       }
-      if (path.endsWith("/Calls.json")) return Response.json({ sid: `CA${sid}`, status: "queued" }, { status: 201 });
+      if (path.endsWith("/Calls.json")) {
+        api.calls.push(placed(`CA${sid}`, form));
+        return Response.json({ sid: `CA${sid}`, status: "queued" }, { status: 201 });
+      }
       return Response.json({ code: 20404, message: `Not faked: ${path}` }, { status: 404 });
     },
   };

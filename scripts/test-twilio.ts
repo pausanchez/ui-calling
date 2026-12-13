@@ -2,7 +2,9 @@
 // Run: npx tsx -C ui-calling-source scripts/test-twilio.ts
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
 import { mock } from "node:test";
+import { WebSocketServer } from "ws";
 import { z } from "zod";
 import { createUiCalling, defineSurface, event, formatEventsForAgent, implement, liveInput, type AgentPart, type SurfaceUpdate, type TraceStep, type UiCallingInternal, type UiEvent } from "@ui-calling/core";
 import { TwilioError, phoneSubject, validateTwilioSignature, type TwilioCredentials } from "@ui-calling/twilio";
@@ -10,7 +12,9 @@ import {
   callSubject,
   conversationRelay,
   conversationRelayTwiml,
+  answeredBy,
   heardText,
+  machineTwiml,
   speakScreenEvents,
   startCall,
   type OpenerInfo,
@@ -22,6 +26,7 @@ import {
   type SpokenComment,
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
+import { fakeTwilioApi } from "@ui-calling/twilio/testing";
 import { uiCallingHandler } from "@ui-calling/server";
 
 async function check(name: string, fn: () => Promise<void> | void) {
@@ -1591,6 +1596,172 @@ await check("Twilio's refusals become a TwilioError with its code; startCall pla
   assert.equal(twilio.calls[1]!.form.has("Record"), false);
   await startCall(creds, { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice", record: true }, { fetch: twilio.fetch });
   assert.equal(twilio.calls[2]!.form.get("RecordingChannels"), "dual");
+});
+
+await check("startCall rings 20 s unless told otherwise, and asks Twilio to tell a machine from a person", async () => {
+  const twilio = fakeTwilioApi();
+  const call = { to: "+34600000001", from: "+15550000000", url: "https://x.example.com/voice" };
+  await startCall(creds, call, { fetch: twilio.fetch });
+  assert.equal(twilio.calls[0]!.params.Timeout, "20", "short enough to hang up before the carrier's voicemail picks up");
+  assert.equal(twilio.calls[0]!.params.MachineDetection, undefined, "detection is opt-in: it costs extra and delays the person");
+  await startCall(creds, { ...call, ringSeconds: 25, machineDetection: "hang-up" }, { fetch: twilio.fetch });
+  assert.equal(twilio.calls[1]!.params.Timeout, "25");
+  assert.equal(twilio.calls[1]!.params.MachineDetection, "Enable");
+  assert.equal(twilio.calls[1]!.params.AsyncAmd, undefined, "synchronous: Twilio requests the webhook once it knows, so the agent never starts on a machine");
+  await startCall(creds, { ...call, machineDetection: "leave-message", params: { MachineDetectionTimeout: "10" } }, { fetch: twilio.fetch });
+  assert.equal(twilio.calls[2]!.params.MachineDetection, "DetectMessageEnd", "waits for the beep before the webhook says the message");
+  assert.equal(twilio.calls[2]!.params.MachineDetectionTimeout, "10", "any other Create a Call parameter goes through as Twilio names it");
+  await assert.rejects(startCall(creds, { ...call, ringSeconds: 3 }, { fetch: twilio.fetch }), /ringSeconds/);
+  await assert.rejects(startCall(creds, { ...call, ringSeconds: 601 }, { fetch: twilio.fetch }), /ringSeconds/);
+  assert.equal(twilio.calls[0]!.sid.startsWith("CA"), true);
+  assert.deepEqual(
+    { to: twilio.calls[0]!.to, from: twilio.calls[0]!.from, url: twilio.calls[0]!.url },
+    call,
+  );
+});
+
+await check("answeredBy reads Twilio's verdict; machineTwiml leaves the message and hangs up", () => {
+  assert.equal(answeredBy({ AnsweredBy: "human" }), "human");
+  for (const v of ["machine_start", "machine_end_beep", "machine_end_silence", "machine_end_other"]) assert.equal(answeredBy({ AnsweredBy: v }), "machine");
+  assert.equal(answeredBy(new URLSearchParams({ AnsweredBy: "fax" })), "fax");
+  assert.equal(answeredBy({ AnsweredBy: "unknown" }), "unknown");
+  assert.equal(answeredBy({ CallSid: "CA1" }), undefined, "no detection asked (an inbound call)");
+  assert.equal(machineTwiml(), `<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Hangup />\n</Response>`);
+  assert.match(machineTwiml({ message: "Te llamaba de Acme <demo>", language: "es-ES", voice: "Polly.Lucia" }), /<Say language="es-ES" voice="Polly.Lucia">Te llamaba de Acme &lt;demo&gt;<\/Say>\n  <Hangup \/>/);
+});
+
+await check("callSubject on a call we placed is the person called, not our number", () => {
+  // A webhook form without Direction (a hand-made request) loses the hint, not the call.
+  assert.doesNotMatch(conversationRelayTwiml({ url: "wss://x.example.com/ws", parameters: { direction: undefined, empty: "" } }), /<Parameter/);
+  assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", direction: "outbound-api" }), phoneSubject("+34600000001"));
+  assert.equal(callSubject({ from: "+34600000001", to: "+15550000000", callSid: "CA1", direction: "inbound" }), phoneSubject("+34600000001"));
+  // The webhook's Direction is documented for placed calls; the setup's isn't: the webhook passes it on, and it wins.
+  assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", customParameters: { direction: "outbound-api" } }), phoneSubject("+34600000001"));
+  assert.equal(callSubject({ from: "+15550000000", to: "+34600000001", callSid: "CA1", direction: "OUTBOUND", customParameters: {} }), phoneSubject("+34600000001"));
+  assert.equal(callSubject({ from: "+34600000001", to: "+15550000000", callSid: "CA1", direction: "outbound-api", customParameters: { direction: "inbound" } }), phoneSubject("+34600000001"));
+});
+
+/** A server that places calls: its voice webhook starts the agent for a person only, and its status callback records how each call ended. */
+async function outboundApp(machineDetection?: "hang-up" | "leave-message") {
+  const authToken = "outbound";
+  const twilio = fakeTwilioApi({ authToken });
+  const status = new Map<string, string>();
+  const prompts: string[] = [];
+  const read = (req: import("node:http").IncomingMessage) =>
+    new Promise<string>((resolve) => {
+      let body = "";
+      req.on("data", (c) => (body += c)).on("end", () => resolve(body));
+    });
+  let base = "";
+  const server = createServer(async (req, res) => {
+    const params = Object.fromEntries(new URLSearchParams(await read(req)));
+    if (!(await validateTwilioSignature(authToken, base + req.url, params, req.headers["x-twilio-signature"] as string))) return void res.writeHead(403).end();
+    if (req.url === "/status") {
+      // A machine's call completes too: keep what the webhook learned.
+      if (status.get(params.CallSid!) !== "machine") status.set(params.CallSid!, params.CallStatus!);
+      return void res.end();
+    }
+    res.setHeader("content-type", "text/xml");
+    const by = answeredBy(params);
+    if (by === "machine" || by === "fax") {
+      status.set(params.CallSid!, "machine");
+      return void res.end(machineTwiml(machineDetection === "leave-message" ? { message: "Hola, te llamaba de Acme. Vuelve a probar en la web.", language: "es-ES" } : {}));
+    }
+    status.set(params.CallSid!, "in-progress");
+    res.end(conversationRelayTwiml({ url: `${base.replace(/^http/, "ws")}/ws`, language: "es-ES", welcomeGreeting: "Hola, soy el agente de Acme.", parameters: { direction: params.Direction! } }));
+  });
+  const wss = new WebSocketServer({ server });
+  const subjects: string[] = [];
+  wss.on("connection", (ws) => {
+    const relay = conversationRelay({
+      send: (json) => ws.send(json),
+      // As if Twilio's setup carried no direction (it's documented for calls to you only): the parameter decides.
+      onSetup: (setup) => void subjects.push(callSubject({ ...setup, direction: undefined })),
+      onPrompt: (text) => {
+        prompts.push(text);
+        const reply = relay.reply();
+        reply.write("Te escucho.");
+        reply.end();
+      },
+    });
+    ws.on("message", (data) => relay.receive(String(data)));
+    ws.on("close", () => relay.close());
+  });
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  base = `http://localhost:${(server.address() as import("node:net").AddressInfo).port}`;
+  const place = async (to = "+34600000001") => {
+    await startCall(creds, { to, from: "+15550000000", url: `${base}/voice`, statusCallback: `${base}/status`, machineDetection }, { fetch: twilio.fetch });
+    return twilio.calls.at(-1)!;
+  };
+  return { twilio, status, prompts, subjects, place, close: () => (wss.close(), new Promise((r) => server.close(r))) };
+}
+
+await check("a call nobody answers within the ring limit: the app is told no-answer, and the agent never starts", async () => {
+  const app = await outboundApp("hang-up");
+  try {
+    const call = await app.place();
+    await call.unanswered();
+    assert.equal(app.status.get(call.sid), "no-answer");
+    const busy = await app.place();
+    await busy.unanswered("busy");
+    assert.equal(app.status.get(busy.sid), "busy");
+    assert.deepEqual(app.prompts, []);
+    assert.deepEqual(app.subjects, [], "no ConversationRelay session was opened");
+  } finally {
+    await app.close();
+  }
+});
+
+await check("a person answers: Twilio says human, the agent starts, and its subject is the person called", async () => {
+  const app = await outboundApp("hang-up");
+  try {
+    const placed = await app.place("+34600000002");
+    const call = await placed.answer({ quietMs: 50 });
+    assert.equal(call.heard[0], "Hola, soy el agente de Acme.");
+    assert.equal(await call.say("¿Sí?"), "Te escucho.");
+    assert.equal(call.setup.from, "+15550000000", "on a call we placed, Twilio's From is our number");
+    assert.deepEqual(app.subjects, [phoneSubject("+34600000002")]);
+    assert.equal(app.status.get(placed.sid), "in-progress");
+    await call.hangUp();
+    assert.equal(app.status.get(placed.sid), "completed", "hanging up sends the status callback");
+  } finally {
+    await app.close();
+  }
+});
+
+await check("a machine answers: no agent turn, the app is told machine, and with leave-message it says its message and hangs up", async () => {
+  const app = await outboundApp("hang-up");
+  try {
+    const placed = await app.place();
+    const machine = await placed.answerByMachine();
+    assert.equal(machine.connected, false, "the TwiML doesn't connect ConversationRelay");
+    assert.deepEqual(machine.said, []);
+    assert.equal(app.status.get(placed.sid), "machine");
+    assert.deepEqual(app.prompts, []);
+    assert.deepEqual(app.subjects, []);
+  } finally {
+    await app.close();
+  }
+  const leave = await outboundApp("leave-message");
+  try {
+    const placed = await leave.place();
+    const machine = await placed.answerByMachine();
+    assert.equal(machine.answeredBy, "machine_end_beep", "DetectMessageEnd answers once the greeting ends");
+    assert.deepEqual(machine.said, ["Hola, te llamaba de Acme. Vuelve a probar en la web."]);
+    assert.equal(machine.hungUp, true);
+    assert.equal(leave.status.get(placed.sid), "machine");
+  } finally {
+    await leave.close();
+  }
+  // Without detection Twilio can't tell: a voicemail gets the agent. That's the bug machineDetection fixes.
+  const blind = await outboundApp();
+  try {
+    const machine = await (await blind.place()).answerByMachine();
+    assert.equal(machine.answeredBy, undefined);
+    assert.equal(machine.connected, true);
+  } finally {
+    await blind.close();
+  }
 });
 
 await check("a voice agent fills in the case while the caller talks: the open screen shows each field as it's said", async () => {
