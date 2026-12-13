@@ -75,6 +75,9 @@ rmSync(tmp, { recursive: true, force: true });
 // npm 11 rewrites a bin path that starts with "./" on publish, with a warning that it "was invalid and removed".
 const cliPkg = JSON.parse(readFileSync(join(root, "packages/cli/package.json"), "utf8"));
 for (const [name, path] of Object.entries(cliPkg.bin)) assert.ok(!path.startsWith("./"), `bin ${name}: write "${path.slice(2)}", not "${path}"`);
+// A coding agent checks what it installed: `--version`, `-v` and `version` print the package's version, nothing else.
+for (const v of ["--version", "-v", "version"]) assert.equal(run(root, v).trim(), cliPkg.version, `ui-calling ${v}`);
+assert.match(run(root, "help"), /^  version /m);
 // init asks Vite apps for hono: a major @ui-calling/server doesn't accept installs a second copy, and the generated
 // API server stops typechecking (UIC-21). The CLI's list must follow the server's range.
 const serverHono = JSON.parse(readFileSync(join(root, "packages/server/package.json"), "utf8")).dependencies.hono;
