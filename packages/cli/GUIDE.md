@@ -506,7 +506,8 @@ async function runTurn(conversationId: string, subject: string, signal: AbortSig
 async function eventsSince(conversationId: string, after?: string) {
   if (!after) return ui.events(conversationId);
   return ui.events(conversationId, { after }).catch((err) => {
-    if (err instanceof UnknownEventError) return ui.events(conversationId);
+    // A store package may bring its own copy of core, where `instanceof` misses: `name` matches across copies.
+    if (err instanceof UnknownEventError || err?.name === "UnknownEventError") return ui.events(conversationId);
     throw err;
   });
 }
@@ -1233,6 +1234,7 @@ The contract a product builds on is frozen for the `0.1` previews. Until `1.0`, 
 | HTTP routes | The paths, bodies, status codes and `error` codes in this reference |
 | What the agent reads | Event types and `kind`s, `formatEventsForAgent`'s `<ui_events>` block, tool results (`link_ready`, `error`) |
 | `UiStore` | The interface a store implements |
+| Errors | The exported error classes, their fields, and their `name`, which is the class's (`err.name === "TurnAbortedError"`) |
 
 Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` templates, `init`'s generated files, the CLI's messages, the recipes and the demo. You own the copies in your project, so a newer block never changes yours.
 

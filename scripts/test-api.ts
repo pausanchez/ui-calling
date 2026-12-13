@@ -30,7 +30,21 @@ const ENTRIES = [
 ];
 
 const actual: Record<string, string[]> = {};
-for (const entry of ENTRIES) actual[entry] = Object.keys(await import(entry)).sort();
+const errors: string[] = [];
+for (const entry of ENTRIES) {
+  const mod = await import(entry);
+  actual[entry] = Object.keys(mod).sort();
+  // Every exported error says which it is: `err.name === "TurnAbortedError"`, and logs read `TurnAbortedError: …`,
+  // not `Error: …`; and `name` still matches where `instanceof` doesn't, with two copies of a package (UIC-148).
+  for (const [key, value] of Object.entries(mod)) {
+    if (typeof value !== "function" || !(value.prototype instanceof Error)) continue;
+    errors.push(`${entry}:${key}`);
+    const err = new (value as new (...args: unknown[]) => Error)("x", "timeout");
+    assert.equal(err.name, key, `${entry}: new ${key}(…).name`);
+    assert.ok(String(err).startsWith(`${key}: `), `${entry}: String(new ${key}(…)) is ${JSON.stringify(String(err))}`);
+  }
+}
+assert.ok(errors.length >= 7, `found the exported errors: ${errors.join(", ")}`);
 actual["createUiCalling()"] = Object.keys(createUiCalling({ baseUrl: "https://example.com", surfaces: [] })).sort();
 
 const file = join(import.meta.dirname, "api.json");
