@@ -831,11 +831,13 @@ export function createUiCalling(opts: UiCallingOptions) {
     },
 
     /**
-     * For `verify` surfaces with a "code" verifier: send the user a code (on the screen's first load, or "send it
-     * again"). At most 3 per link. Returns the verifier's hint, e.g. "SMS to •••• 42".
+     * For `verify` surfaces with a "code" verifier: send the user a code, at most 3 per link. Returns the verifier's
+     * hint, e.g. "SMS to •••• 42". On the screen's first load, leave `resend` out: a code sent in the last 10 minutes
+     * and not used isn't sent again (a reload would spend another), and the hint is the last one's. "Send a new code"
+     * passes `resend: true`.
      */
-    async sendCode(token: string): Promise<{ hint?: string }> {
-      return sendCode(token);
+    async sendCode(token: string, opts: { resend?: boolean } = {}): Promise<{ hint?: string }> {
+      return sendCode(token, false, opts.resend === true);
     },
 
     /**
@@ -941,7 +943,7 @@ export function createUiCalling(opts: UiCallingOptions) {
         const { issue } = await verify(token, typed, again);
         return { issue, screen: await api.open(token) };
       },
-      sendCodeAgain: (token: string) => sendCode(token, true),
+      sendCodeAgain: (token: string, resend = false) => sendCode(token, true, resend),
     } satisfies UiCallingInternal,
   });
   return api;
@@ -969,7 +971,7 @@ export type UiCallingInternal = {
   /** `ui.verify` for a browser (`again`: one that must verify a link another one has), and the cookie to give it. */
   verifyBrowser(token: string, typed: string, again: boolean): Promise<{ issue?: string; screen: Awaited<ReturnType<UiCalling["open"]>> }>;
   /** `ui.sendCode` for a browser that must verify a link another one has. */
-  sendCodeAgain(token: string): Promise<{ hint?: string }>;
+  sendCodeAgain(token: string, resend?: boolean): Promise<{ hint?: string }>;
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;

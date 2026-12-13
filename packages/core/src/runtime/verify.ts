@@ -6,6 +6,10 @@ import { deviceSecret, limit, randomId, sha256, verifiedSecret, withoutNonce } f
 
 /** Codes sent per link on `verify` surfaces: a script holding the link can't spend the SMS budget. */
 const MAX_CODES_PER_LINK = 3;
+/** How long a code sent is taken to be still good: a reload within it shows the step again without sending another. */
+const CODE_FRESH_MS = 10 * 60_000;
+/** How long a load waits for a code another request is sending, to show where it went (or send one if that failed). */
+const CODE_WAIT_MS = 8_000;
 
 /** What the verify module needs from the rest of the runtime, until those parts are modules of their own. */
 export type VerifyDeps = {
@@ -139,18 +143,82 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
 
   const verifyPrompt = (session: UiSession) => ({ kind: opts.verifier!.kind, attemptsLeft: Math.max(0, maxVerifyAttempts - (session.verifyFailures ?? 0)) });
 
-  /** `ui.sendCode`. `again`: for a browser that hasn't verified a link another one has. */
-  async function sendCode(token: string, again = false): Promise<{ hint?: string }> {
-    const session = await sessionFor(token);
+  /**
+   * For a first load: the hint of a code sent in the last few minutes and not used yet, waiting for one another request
+   * is sending. Otherwise a new one should go out (none yet, too old, used, or it failed): the session that says so, to
+   * count it against, so that of loads at once only one sends.
+   */
+  async function lastCode(session: UiSession): Promise<{ hint?: string } | { send: UiSession }> {
+    const started = Date.now();
+    for (let pause = 50; ; pause = Math.min(pause * 2, 1_000)) {
+      const sends = session.verifySends ?? 0;
+      const code = session.verifyCode;
+      if (code && code.n === sends) {
+        if (!(Date.now() - Date.parse(code.at) < CODE_FRESH_MS)) return { send: session };
+        if (code.state === "sent") return { hint: code.hint };
+        // Failed or used: send another. One whose instance died while sending never says how it went: after a
+        // check's limit it's taken as failed.
+        if (code.state !== "sending" || Date.now() - Date.parse(code.at) > lostAfterMs) return { send: session };
+      } else if (!(sends > (code?.n ?? 0))) {
+        return { send: session };
+      }
+      // Counted and not stamped yet, or still being sent. Still being sent after a while: don't send another, it may be
+      // on its way; "send a new code" is there. Still not stamped (a stamp is one write): its request died, or the link
+      // is from before `verifyCode`, so this load sends one, counted against what it saw.
+      const left = started + CODE_WAIT_MS - Date.now();
+      if (left <= 0) return code && code.n === sends ? { hint: code.hint } : { send: session };
+      await new Promise((r) => setTimeout(r, Math.min(pause, left + 1)));
+      const now = await store.getSession(session.id);
+      if (!now) throw new UiCallingError("not_found", "Unknown link");
+      session = now;
+    }
+  }
+
+  /** Record how a code went, unless a newer one has been sent since. */
+  async function settleCode(session: UiSession, code: NonNullable<UiSession["verifyCode"]>) {
+    const now = (await store.getSession(session.id))?.verifyCode;
+    if ((now?.n ?? 0) <= code.n) await updateSession(session.id, { verifyCode: code });
+  }
+
+  /**
+   * `ui.sendCode`. `again`: for a browser that hasn't verified a link another one has. Without `resend` (the step's
+   * first load), a code sent in the last few minutes and not used yet isn't sent again, and the step shows where it
+   * went: otherwise each reload would spend one of the link's codes and an SMS (UIC-105).
+   */
+  async function sendCode(token: string, again = false, resend = false): Promise<{ hint?: string }> {
+    let session = await sessionFor(token);
     if (!(again || needsVerify(session)) || !opts.verifier?.send) return {};
     if ((session.verifyFailures ?? 0) >= maxVerifyAttempts) throw tooManyAttempts(session);
+    if (!resend) {
+      const last = await lastCode(session);
+      if (!("send" in last)) return last;
+      session = last.send;
+    }
+    const sends = session.verifySends ?? 0;
+    const hint = session.verifyCode?.hint;
+    if (!resend && sends >= MAX_CODES_PER_LINK) return { hint };
     // Counted before sending, so requests at once can't send more. One that fails stays counted: it may have gone out.
-    if ((await count(session, "verifySends", 1, MAX_CODES_PER_LINK)) === undefined) {
+    // A first load may take only the next one: of loads at once, one sends and the others wait for its code.
+    const n = await count(session, "verifySends", 1, resend ? MAX_CODES_PER_LINK : sends + 1);
+    if (n === undefined) {
+      if (!resend) {
+        const last = await lastCode((await store.getSession(session.id)) ?? session);
+        // Another one is to go out (it failed, say): this request doesn't send it, the next load or tap does.
+        return "send" in last ? { hint } : last;
+      }
       throw atSession(new UiCallingError("refused", "No more codes for this link", 422, false, "too_many_codes"), session);
     }
+    const code = { n, at: new Date().toISOString(), state: "sending" as const, hint };
+    // Not stamped, a load waits a while for it, then sends another (within the link's codes): not worth failing for.
+    await settleCode(session, code).catch((e) => console.error("[ui-calling] couldn't store a code being sent", e));
     try {
-      return (await opts.verifier.send(withoutNonce(session) as UiSession, session.locale)) ?? {};
+      const sent = (await opts.verifier.send(withoutNonce(session) as UiSession, session.locale)) ?? {};
+      // It went out: not storing that only costs a reload a code, so the user isn't told it failed.
+      await settleCode(session, { ...code, state: "sent", hint: sent.hint }).catch((e) => console.error("[ui-calling] couldn't store a code sent", e));
+      return sent;
     } catch (err) {
+      // Not known to have gone out: the next load may send one (still counted, so within the link's codes).
+      await settleCode(session, { ...code, state: "failed" }).catch(() => {});
       const info = toErrorInfo(err);
       await recordError(session, info, "action", "verify", "send the user a verification code");
       throw atSession(
@@ -182,6 +250,13 @@ export function createVerify({ opts, store, impls }: RuntimeContext, { sessionFo
       throw err;
     }
     if (ok) {
+      // The latest code is used: the next browser to load the step gets its own.
+      if (session.verifyCode) {
+        await store
+          .getSession(session.id)
+          .then((now) => (now?.verifyCode && now.verifyCode.state !== "used" ? settleCode(session, { ...now.verifyCode, state: "used" }) : undefined))
+          .catch((e) => console.error("[ui-calling] couldn't mark a code used", e));
+      }
       // Only wrong ones count against the link: a right one gives its attempt back, or each browser the link is
       // verified in would use one up.
       await count(session, "verifyChecks", -1).catch((e) => console.error("[ui-calling] couldn't give back a PIN attempt", e));

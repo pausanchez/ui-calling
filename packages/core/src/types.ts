@@ -32,6 +32,12 @@ export type UiSession = {
   verifyTriedAt?: string;
   /** For `verify` surfaces: codes sent for this link, or being sent. */
   verifySends?: number;
+  /**
+   * For `verify` surfaces: the last code sent, so a reload doesn't send another while it's still good. `n` is its place
+   * among `verifySends`, `at` when it was sent, `hint` the verifier's ("SMS to •••• 42"), shown again on a reload;
+   * `used` once typed right.
+   */
+  verifyCode?: { n: number; at: string; state: "sending" | "sent" | "failed" | "used"; hint?: string };
   /** Events this link recorded or is recording, out of `maxEventsPerSession`. */
   eventsTaken?: number;
   /** Actions the user started on the screen whose handlers haven't returned yet: the abandon check waits for them. */

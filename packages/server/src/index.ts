@@ -161,9 +161,17 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
     if (issue) give(c, VERIFIED_COOKIE, token, issue);
     return c.json(screen);
   });
-  app.post("/sessions/:token/verify/send", async (c) => {
+  app.post("/sessions/:token/verify/send", smallBody, async (c) => {
     const token = c.req.param("token");
-    return c.json(await ((await verifyAgain(c, token)) ? internal!.sendCodeAgain(token) : ui.sendCode(token)));
+    // `{ resend: true }`: "send a new code". `{ resend: false }` (the step's first load): a recent code isn't sent again
+    // (UIC-105). No body at all is a screen from before that, whose loads and button both sent one: it still does.
+    const text = await c.req.text().catch(() => "");
+    let parsed: unknown;
+    try {
+      parsed = text ? JSON.parse(text) : { resend: true };
+    } catch {}
+    const resend = (parsed as { resend?: unknown } | null)?.resend === true;
+    return c.json(await ((await verifyAgain(c, token)) ? internal!.sendCodeAgain(token, resend) : ui.sendCode(token, { resend })));
   });
 
   app.post(
