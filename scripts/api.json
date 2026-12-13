@@ -25,7 +25,8 @@
     "matchesForget",
     "mergeLive",
     "payloadValues",
-    "pickLocalized"
+    "pickLocalized",
+    "userText"
   ],
   "@ui-calling/core/whatsapp": [
     "insideServiceWindow",

@@ -979,7 +979,28 @@ type NotLive = { "This surface isn't live: list the fields the agent may set in 
  * user can't close the block or fake a line the runtime wrote. describe() and summarize() often quote user input.
  */
 function asData(text: string) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
+  return withoutHidden(text)
+    .replace(/&/g, "&amp;")
+    .replace(/[<\uff1c\ufe64]/g, "&lt;")
+    .replace(/[>\uff1e\ufe65]/g, "&gt;")
+    .replace(/\s*[\r\n\u000b\u000c\u0085\u2028\u2029]+\s*/g, " ");
+}
+
+/**
+ * Characters a reader can't see that can still steer a model or hide text: controls (but tab and line breaks), bidi
+ * overrides and isolates, zero-width spaces and joiners that aren't part of an emoji or a script, and Unicode tag
+ * characters (invisible text). U+200C and U+200D stay: Persian and emoji sequences need them.
+ */
+const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
+const withoutHidden = (text: string) => text.replace(HIDDEN, "");
+
+/**
+ * What the user typed in the chat, safe to send in the same message as `<ui_events>`: it can't open or close that
+ * block (`</ui_events>` and look-alikes lose their `<`), and characters nobody can see are removed. The rest is kept
+ * as written, line breaks included: it's their message, and the model should read it as theirs.
+ */
+export function userText(text: string): string {
+  return withoutHidden(text).replace(/[<\uff1c\ufe64](?=\s*\/?\s*ui_events)/gi, "&lt;");
 }
 
 /**

@@ -149,7 +149,7 @@ convo.messages.push({ role: "user", content: aiSdkContent(woken) });
 
 // The user's own message: the quiet events since the last turn ride along, before their words.
 const quiet = events.length ? await ui.agentContent(events) : [];
-convo.messages.push({ role: "user", content: [...aiSdkContent(quiet), { type: "text", text: userText }] });
+convo.messages.push({ role: "user", content: [...aiSdkContent(quiet), { type: "text", text: userText(typed) }] }); // userText from @ui-calling/core
 
 // Before every model call (`removed`: photos the user took off the screen since, which stop being sent):
 convo.messages = aiSdkDropOldImages(convo.messages, { removed: await ui.removedImages(convo.messages) });
