@@ -987,8 +987,8 @@ function asData(text: string) {
 }
 
 /** `<` and `>`, and what a model may read as them. */
-const LESS = /[<\uff1c\ufe64\u2039\u27e8\u3008\u2329\u02c2\u1438]/g;
-const MORE = /[>\uff1e\ufe65\u203a\u27e9\u3009\u232a\u02c3\u1433]/g;
+const LESS = /[<\uff1c\ufe64\u2039\u27e8\u3008\u2329\u02c2\u1438\u140a\u276e\u2770\u29fc\u27ea\u2991\u29fc]/g;
+const MORE = /[>\uff1e\ufe65\u203a\u27e9\u3009\u232a\u02c3\u1433\u1405\u276f\u2771\u29fd\u27eb\u2992\u29fd]/g;
 
 /**
  * Characters a reader can't see that can still steer a model or carry hidden text: controls (but tab and line breaks),
@@ -997,14 +997,17 @@ const MORE = /[>\uff1e\ufe65\u203a\u27e9\u3009\u232a\u02c3\u1433]/g;
  * emoji selectors, could spell out a hidden message, so they collapse to one.
  */
 const HIDDEN =
-  /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+  /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff9-\ufffb\u{1d173}-\u{1d17a}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
 function withoutHidden(text: string) {
   // Lone surrogates first: removing what sits between two halves would join them into a hidden character.
   return text
     .toWellFormed()
     .replace(HIDDEN, "")
-    .replace(/[\u200c\u200d]{2,}/g, (run) => run[0]!)
-    .replace(/[\ufe0e\ufe0f]{2,}/g, (run) => run[0]!);
+    // The braille blank is braille's word space: a space, not nothing.
+    .replace(/\u2800/g, " ")
+    // Runs of the four that stay, in any mix (spaces between them too), could spell out a code: keep the first, or
+    // the one pair emoji use (U+FE0F then U+200D, as in 👁️‍🗨️).
+    .replace(/[\u200c\u200d\ufe0e\ufe0f](?:\s*[\u200c\u200d\ufe0e\ufe0f])+/g, (run) => (run.startsWith("\ufe0f\u200d") ? "\ufe0f\u200d" : run[0]!));
 }
 
 /**
