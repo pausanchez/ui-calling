@@ -13,6 +13,7 @@ Packages: `@ui-calling/core` (contracts, runtime), `@ui-calling/server` (Hono ro
 
 ## Examples
 
+- [Hosted demo](https://ui-calling-try.vercel.app): the whole loop on a phone, no install; its code is [examples/try](examples/try) (Next.js on Vercel, `postgresStore`, a scripted agent)
 - [order-status contract](packages/cli/registry/blocks/order-status/order-status.surface.ts): a complete surface contract
 - [order-status screen](packages/cli/registry/blocks/order-status/order-status.tsx): screen with en/es strings and error states
 - [Demo server](apps/demo/server/ui.ts): implementation with resolve, summarize, handlers and SurfaceError

@@ -4,11 +4,10 @@ No dates: this is what we're working toward, in rough order. Things move as peop
 
 ## Now: easy to find and to try
 
-- A demo you can open from a URL, without cloning or installing.
 - A five-minute path from nothing to one screen and one agent.
-- Recipes for what people ask next: making the person trust the link the agent sends, and defining a screen's evals, fallbacks and guardrails.
 - Telling the agent about events from any web page, without React.
-- Deciding which packages are core and which are experimental.
+
+Done here: [a demo you can open from a URL](https://ui-calling-try.vercel.app), recipes for [trusting the link](packages/cli/recipes/trust-the-link.md) and [planning for failure](packages/cli/recipes/plan-for-failure.md), and [which packages are core](README.md#core-and-experimental-packages).
 
 ## Next: dependable in production
 

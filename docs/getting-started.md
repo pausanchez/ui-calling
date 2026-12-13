@@ -132,7 +132,9 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 
 ## Running the demo
 
-From a clone of the repo, `npm install` and `npm run dev`, then open http://localhost:5173.
+To see the loop first without cloning, open [ui-calling-try.vercel.app](https://ui-calling-try.vercel.app) on your phone: a smaller demo (one order screen, a scripted agent) whose code is in [`examples/try`](../examples/try).
+
+The full demo runs from a clone of the repo: `npm install` and `npm run dev`, then open http://localhost:5173.
 
 - With `ANTHROPIC_API_KEY` set, the agent is Claude (`claude-opus-5-5`) using the generated tool schemas.
 - Without it, a scripted agent runs the same loop, so the demo works offline. Force either with `AGENT=claude|scripted`.
