@@ -65,6 +65,8 @@ export function visitors(db: Db) {
            updated_at timestamptz NOT NULL DEFAULT now()
          )`,
       );
+      // Added after the first version: a table made before it gets it here.
+      await db.query("ALTER TABLE try_visitors ADD COLUMN IF NOT EXISTS last_event_at text");
       // The daily cleanup finds idle visitors by it.
       await db.query("CREATE INDEX IF NOT EXISTS try_visitors_updated ON try_visitors (updated_at)");
     })().catch((err) => {
