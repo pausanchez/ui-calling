@@ -172,7 +172,7 @@ The contract is frozen for the `0.1` previews: `defineSurface` and `event`, `imp
 
 ## Roadmap
 
-Next up: a hosted demo you can try without cloning. The rest of the list is in [Getting started](docs/getting-started.md#roadmap).
+Next up: a hosted demo you can try without cloning. The rest, with no dates, is in [ROADMAP.md](ROADMAP.md).
 
 ## License
 

@@ -17,7 +17,8 @@
     "cli",
     "shadcn",
     "agents",
-    "ui"
+    "ui",
+    "ai-agents"
   ],
   "type": "module",
   "bin": {

@@ -16,7 +16,8 @@
     "ui-calling",
     "react",
     "agents",
-    "ui"
+    "ui",
+    "human-in-the-loop"
   ],
   "type": "module",
   "exports": {

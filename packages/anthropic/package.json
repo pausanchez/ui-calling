@@ -16,7 +16,10 @@
     "ui-calling",
     "anthropic",
     "claude",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {
