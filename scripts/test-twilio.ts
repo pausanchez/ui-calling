@@ -27,6 +27,7 @@ import {
 } from "@ui-calling/twilio/voice";
 import { sendSms } from "@ui-calling/twilio/sms";
 import { fakeTwilioApi } from "@ui-calling/twilio/testing";
+import { uiCallingHandler } from "@ui-calling/server";
 
 async function check(name: string, fn: () => Promise<void> | void) {
   await fn();
@@ -2125,6 +2126,40 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   };
   return { ui, token, c, turns, start, hold };
 }
+
+await check("speakScreenEvents wakeOnOpen: an SMS link's preview (iMessage renders the page) wakes no turn; the caller's open does (UIC-144)", async () => {
+  // Both ways of turning it on: speakScreenEvents' own option for this call, and createUiCalling's.
+  for (const [wakeOnOpen, coreWakeOnOpen] of [[true, false], [false, true]] as const) {
+    const id = `CA-preview-${wakeOnOpen}`;
+    const { ui, token, c, turns, start } = await openCall(id, "Ya veo que lo tienes abierto.", wakeOnOpen, coreWakeOnOpen);
+    // Said even on a call that hasn't spoken yet, so what's tested is whether the turn ran (as the checks below).
+    const stop = start({ dropOpenLineIfBusy: false });
+    const http = uiCallingHandler(ui);
+    const url = `https://ui.example.com/api/ui/sessions/${token}`;
+    const as = (ua: string, path = "", body?: unknown) =>
+      http(new Request(url + path, { method: body ? "POST" : "GET", headers: { "user-agent": ua, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined }));
+    // The SMS reached an iPhone: its preview loads the page, which asks for the session and posts `opened`.
+    const imessage = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_1) AppleWebKit/601.2.4 (KHTML, like Gecko) Version/9.0.1 Safari/601.2.4 facebookexternalhit/1.1 Facebot Twitterbot/1.0";
+    for (const res of [await as(imessage), await as(imessage, "/events", { type: "opened" })]) {
+      assert.equal(res.status, 403);
+      assert.equal(((await res.json()) as { error: string }).error, "link_preview", "refused as a preview, before the session");
+    }
+    await tick(20);
+    assert.equal(turns.length, 0, "the preview woke no turn");
+    assert.deepEqual(c.tokens(), [], "and nothing was said on the call");
+    assert.deepEqual(await ui.events(id), [], "nor recorded");
+    // The caller opens it in Safari: that's the first opened, and it wakes the call's turn.
+    const safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+    assert.equal((await as(safari)).status, 200);
+    assert.equal((await as(safari, "/events", { type: "opened" })).status, 200);
+    await tick(20);
+    assert.equal(turns.length, 1, `the caller's open wakes it (wakeOnOpen ${wakeOnOpen ? "on the call" : "in createUiCalling"})`);
+    assert.deepEqual(turns[0]!.events.map((e) => e.type), ["opened"]);
+    await tick();
+    assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
+    stop();
+  }
+});
 
 await check("speakScreenEvents wakeOnOpen, dropOpenLineIfBusy: false: the open's line waits for the end of the agent's reply, never preempts it", async () => {
   const { ui, token, c, turns, start } = await openCall("CA3");
