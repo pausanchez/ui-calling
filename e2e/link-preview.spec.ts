@@ -36,7 +36,8 @@ test("a link preview shows the brand, no personal data, and doesn't open the scr
     expect(((await refused.json()) as { error: string }).error).toBe("link_preview");
     await expect(p.getByText("A-1042")).toHaveCount(0);
     // Its card may be a snapshot of the page: the loading placeholder, not "couldn't load".
-    await p.waitForLoadState("networkidle"); // the refusal has rendered
+    await p.waitForLoadState("networkidle"); // the refusal has been handled
+    await expect(p.locator(".animate-pulse")).toBeVisible();
     await expect(p.getByRole("alert")).toHaveCount(0);
     await expect(p.getByRole("button", { name: "Try again" })).toHaveCount(0);
   } finally {

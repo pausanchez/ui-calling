@@ -263,6 +263,23 @@ await check("first load: a link this server can't serve yet (a deploy rolling ou
   loadAnswers = [];
 });
 
+await check("first load: a link previewer (403 link_preview) gets the loading placeholder, no error and no other request", async () => {
+  now = 1_000_000;
+  timers = [];
+  calls = [];
+  loadAnswers = [[403, { error: "link_preview", message: "Link previews don't open the screen", retryable: false }]];
+  const screen: RefObject<Screen | null> = { current: null };
+  const root = createRoot(win.document.createElement("div") as unknown as HTMLElement);
+  await act(async () => root.render(<SurfaceProvider token="tok-preview" endpoint="/api/ui"><Probe into={screen} /></SurfaceProvider>));
+  await settle();
+  // Its card may be a snapshot of the page: every screen's skeleton, not "couldn't load".
+  assert.equal(screen.current?.status, "loading");
+  await tick(60_000);
+  assert.deepEqual(calls, ["GET /api/ui/sessions/tok-preview"], "asked once: no retry, no opened");
+  await act(async () => root.unmount());
+  loadAnswers = [];
+});
+
 await check("backoff: 2 s, 4 s, 8 s after errors; `online` ends the pause and starts over", async () => {
   const { close } = await open();
   for (const pause of [2000, 4000, 8000]) {

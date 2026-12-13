@@ -19,7 +19,8 @@ import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
 // Link previewers and crawlers, by user agent. Most only read the HTML and never get here; the ones that render the
 // page do (iMessage's preview sends "... facebookexternalhit/1.1 Facebot Twitterbot/1.0", search renderers), and
 // fetchers that read the HTML can change. Only names a person's browser never carries: in-app browsers (Facebook's
-// FBAN/FBAV, Instagram's, LinkedInApp) are people. Fixed on purpose: a previewer is refused the same everywhere.
+// FBAN/FBAV, Instagram's, LinkedInApp) are people. No "WhatsApp": its fetcher reads only the HTML, and the name could
+// appear in a person's browser. Fixed on purpose: a previewer is refused the same everywhere.
 const LINK_PREVIEW = /facebookexternalhit|Facebot|Twitterbot|Slackbot|Slack-ImgProxy|TelegramBot|Discordbot|LinkedInBot|SkypeUriPreview|BingPreview|Snap URL Preview|Googlebot|Google-InspectionTool|Google-PageRenderer|bingbot|YandexBot|Applebot|redditbot|Embedly|Pinterestbot|Iframely|vkShare|Mastodon\//i;
 const DEVICE_COOKIE = "uic_device";
 /** `verify` surfaces: the browser that typed the right PIN or code. */

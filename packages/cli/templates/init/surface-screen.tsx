@@ -73,9 +73,8 @@ function Router() {
   // Once the surface is known, it renders its own states, including "your data source is down".
   const render = surface ? SURFACES[surface] : undefined;
   if (render) return render();
-  // Until the surface is known: a quiet placeholder, so the first load doesn't look like a blank page. A link
-  // previewer that runs the page (iMessage's) gets it too: its card may be a snapshot, and "couldn't load" is no ad.
-  if (status === "loading" || errorCode === "link_preview") return <SurfaceLoading />;
+  // Until the surface is known: a quiet placeholder, so the first load doesn't look like a blank page.
+  if (status === "loading") return <SurfaceLoading />;
   const t = TEXT[(locale ?? "en").startsWith("es") ? "es" : "en"];
   // "completed": the user already finished here and the link is closed.
   const done = status === "completed";
