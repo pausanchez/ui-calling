@@ -2539,7 +2539,8 @@ async function abandonScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: an abandon found long after it happened is recorded quietly, so a first sweep doesn't wake every old conversation`, async () => {
-    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100 }));
+    // Links last a minute: a slow runner opening them later than `ttlSeconds: 0.3` found them expired.
+    const s = bootLive((await fresh()).store, options({ abandonWakeWithinMs: 100, ttlSeconds: 60 }));
     const woke: string[] = [];
     s.ui.onEvent((e) => void (e.wake && woke.push(e.type)));
     for (const c of ["old-1", "old-2"]) await s.ui.emit((await s.link(c)).token, "opened");
