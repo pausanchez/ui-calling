@@ -20,6 +20,7 @@ Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide
 | [`third-party-failures`](third-party-failures.md) | A system behind the screen can fail, and both the user and the agent should know |
 | [`trace-an-interaction`](trace-an-interaction.md) | You need to follow one user's taps to what the agent read, or find where a screen fails |
 | [`follow-up-abandoned`](follow-up-abandoned.md) | It matters that the user finishes, and the agent should nudge once if they stop |
+| [`plan-for-failure`](plan-for-failure.md) | Before launch: the product owner fills in a one-page plan (success, failures, limits, cost, rollout), and each line maps to a setting or a test |
 | [`know-the-screen-is-open`](know-the-screen-is-open.md) | The agent should know the user has the screen open (stop asking them to open it) without writing to them |
 | [`live-screen`](live-screen.md) | The agent learns things while the user looks at the screen (a call), and the screen should show them as they come |
 | [`voice-agent`](voice-agent.md) | Your agent answers the phone and some things are easier on a screen: the link goes by SMS while it talks |

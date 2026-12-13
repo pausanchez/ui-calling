@@ -111,6 +111,8 @@ Write `summarize` as "everything the screen shows, in one line": it's the agent'
 
 ## Packages
 
+`openai`, `bedrock`, `adk`, `mcp` and `otel` are **experimental**: tested, but their API may change in any preview or minor release without a deprecation first. Every other package, and the CLI, is core. [What that means](../packages/cli/GUIDE.md#whats-stable).
+
 | Package | What it does |
 |---|---|
 | `@ui-calling/core` | `defineSurface`, `implement`, `createUiCalling` (tools, sessions, events), `formatEventsForAgent`, WhatsApp CTA adapter |
@@ -151,8 +153,4 @@ It opens a tunnel, starts the demo with `PUBLIC_URL` set to it, points the Meta 
 
 ## Roadmap
 
-- A hosted demo with the scripted agent, so you can try it without cloning
-- A send helper for the WhatsApp Cloud API (`whatsappCtaMessage` builds the payload; the demo sends it, see GUIDE.md)
-- Live, model-backed tests for the adapters (they're tested in-process; the Anthropic one also runs in the demo, and the AI SDK and OpenAI ones ran in pilots)
-- More blocks: payslip viewer, document signing, availability calendar (today: `order-status` and `link-account`; a shift picker with a PIN, a multistep return with photo upload and a job application exist in the demo)
-- More languages in the blocks (en and es today)
+See [ROADMAP.md](../ROADMAP.md).

@@ -21,7 +21,7 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 | `packages/sqlite` | `sqliteStore()`: the persistent `UiStore` on `node:sqlite`; contract and restart tests in `scripts/test-store.ts` |
 | `packages/postgres` | `postgresStore(client)`: the `UiStore` on Postgres, for several instances; no dependencies. Tested in `scripts/test-store.ts` on PGlite (Postgres in WebAssembly, a dev dependency), so `npm test` needs no server |
 | `scripts/test-guarantees.ts` | What the runtime promises when things fail (retried events, crashes mid-action, storage failing after a handler, stale links and drafts), on every store. A change to `emit`, the store interface or the event route keeps these passing. For limits and races, use `scripts/latency.ts`: `slow(store)` puts any store a few ms away, `burst(n, …)` sends requests at once and counts how they ended |
-| `scripts/test-api.ts` | The frozen contract (GUIDE.md, "What's stable"): each package's exports and the runtime's methods, pinned in `scripts/api.json`. Removing or renaming fails it; to add on purpose, run it with `--update` |
+| `scripts/test-api.ts` | The frozen contract (GUIDE.md, "What's stable"): each package's exports and the runtime's methods, pinned in `scripts/api.json`. Removing or renaming fails it; to add on purpose, run it with `--update`. It pins the experimental packages (`openai`, `bedrock`, `adk`, `mcp`, `otel`) too: they may change without a deprecation, but only on purpose, with `--update` |
 | `packages/cli` | `ui-calling` CLI, `registry/` (blocks, parts and tokens), `templates/` (`ui-calling new`, `--template steps`), `GUIDE.md`, `recipes/` (`ui-calling guide <recipe>`) |
 | `e2e`, `playwright.config.ts` | End-to-end tests: Playwright drives the demo's screens on WebKit (iPhone) and Chromium (`npm run test:e2e`) |
 | `apps/demo` | Simulated WhatsApp chat + order status, returns, shift picker (PIN) and job application surfaces + Claude or scripted agent |
@@ -119,7 +119,7 @@ Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /ap
 
 `UI_CALLING_TRACE=1 npm run dev` prints every step of every interaction (`onTrace`): which tap became which event, how long the handler took, and how a request failed. `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run dev` sends them instead as OpenTelemetry spans, with each agent turn, to a local collector or Jaeger (`server/otel.ts`).
 
-`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back.
+`POST /api/demo/failures` with `{"ordersApi":true}`, `{"carrierApi":true}` or `{"schedulingApi":true}` simulates outages. `{"serviceWindowClosed":true}` makes the simulated chat look a day old, so woken turns go through the template path. `{"uploadAnswerLost":true}` stores uploads but answers 500, as if the answer were lost on the way back. `{"returnsOff":true}` is a feature flag switched off: the agent is refused `show_order_return`, while return links already sent keep working (`plan-for-failure` recipe, checked by `server/plan-check.ts`).
 
 ### End to end, in a browser
 

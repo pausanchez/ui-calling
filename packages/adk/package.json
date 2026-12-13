@@ -14,10 +14,14 @@
   },
   "keywords": [
     "ui-calling",
+    "experimental",
     "adk",
     "google",
     "gemini",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {

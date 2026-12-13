@@ -17,7 +17,8 @@
     "twilio",
     "voice",
     "conversationrelay",
-    "sms"
+    "sms",
+    "ai-agents"
   ],
   "type": "module",
   "exports": {

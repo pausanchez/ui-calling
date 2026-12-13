@@ -14,10 +14,14 @@
   },
   "keywords": [
     "ui-calling",
+    "experimental",
     "bedrock",
     "aws",
     "converse",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {

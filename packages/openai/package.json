@@ -14,8 +14,12 @@
   },
   "keywords": [
     "ui-calling",
+    "experimental",
     "openai",
-    "tools"
+    "tools",
+    "ai-agents",
+    "tool-calling",
+    "llm"
   ],
   "type": "module",
   "exports": {

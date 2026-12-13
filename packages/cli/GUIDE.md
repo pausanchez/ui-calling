@@ -8,7 +8,7 @@ This guide is for people and coding agents adding surfaces to a product. Print i
 
 **Starting from a task?** The recipes give the whole answer for one job: a form with several steps, a photo upload, picking a slot that can fill up, linking a WhatsApp user, and more. List them with `npx ui-calling guide recipes` and print one with `npx ui-calling guide <recipe>`; a long one by parts with `guide <recipe> toc` and `guide <recipe> <section>` (`guide voice-agent set`). This guide holds the rules and the reference they build on.
 
-> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. [What ui-calling guarantees](../../docs/guarantees.md) lists each promise (restarts, retries, link security, several instances, uploads, mobile), the test that checks it and what isn't covered yet. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, `/openai`, `/bedrock`, `/adk` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono@^5 @hono/node-server tsx` for the API server).
+> **Preview.** `0.1.0-preview` on npm. The contract is frozen ([What's stable](#whats-stable)); blocks, templates and the CLI may still change. [What ui-calling guarantees](../../docs/guarantees.md) lists each promise (restarts, retries, link security, several instances, uploads, mobile), the test that checks it and what isn't covered yet. Install with `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite ui-calling zod`, plus the adapter for your agent SDK (`@ui-calling/anthropic`, `/ai-sdk`, or the [experimental](#core-and-experimental-packages) `/openai`, `/bedrock`, `/adk` or `/mcp`). `init` prints anything else your framework needs (on Vite: `hono@^5 @hono/node-server tsx` for the API server).
 
 ## Mental model: three files per surface
 
@@ -1214,7 +1214,18 @@ The contract a product builds on is frozen for the `0.1` previews. Until `1.0`, 
 
 Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` templates, `init`'s generated files, the CLI's messages, the recipes and the demo. You own the copies in your project, so a newer block never changes yours.
 
-`scripts/test-api.ts` in the repo fails when a package's exports change, so a change to the contract is always on purpose.
+`scripts/test-api.ts` in the repo fails when a package's exports change, so a change to core's contract is always on purpose. (It pins the experimental packages too; see below.)
+
+### Core and experimental packages
+
+**Core:** `@ui-calling/core`, `server`, `react`, `sqlite`, `postgres`, `twilio`, `anthropic`, `ai-sdk` and the CLI `ui-calling`. Everything frozen above applies to them: until `1.0`, changes only add, and a rename or removal comes with a deprecation first.
+
+**Experimental:** `@ui-calling/openai`, `bedrock`, `adk`, `mcp` and `otel`. In practice:
+
+- **They may change in any preview or minor release**, including renaming or removing an export or option, with no deprecation first. The GitHub release notes say what changed.
+- **They are still tested** (`npm test` and CI cover them, and `scripts/test-api.ts` still pins their exports so a change is deliberate), and bugs in them get fixed. What they lack is the promise that your code keeps compiling on the next release.
+- **What you can rely on:** they build only on `@ui-calling/core`'s public methods and types, never its internals, so your surfaces and contracts don't change when an experimental package does. If you depend on one, pin its version exactly. They leave experimental once they've held still for a few releases and someone besides the maintainer uses them.
+- The npm packages carry the `experimental` keyword, and each README says so at the top.
 
 ## API reference
 
