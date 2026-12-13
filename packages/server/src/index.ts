@@ -12,14 +12,15 @@ import { DEV_KEY_HEADER, hasDevKey } from "./dev-key";
  * with `new Hono({ strict: false })`. `uiCallingHandler` (Next.js, React Router, Node) accepts one already.
  *
  * Link previews: WhatsApp and most crawlers fetch the page HTML but don't run its JavaScript, so they never hit
- * these routes. Some previewers do render the page (iMessage's, search renderers): these routes refuse them (403
- * `link_preview`) before touching the session, so a preview never reads the data, claims a `bindToDevice` link or
- * counts as "opened". The page's HTML, with its Open Graph tags, is still theirs to read.
+ * these routes. Some previewers do render the page (iMessage's, search renderers): these routes refuse known
+ * previewer user agents (403 `link_preview`) before touching the session, so such a preview never reads the data,
+ * claims a `bindToDevice` link or counts as "opened". The page's HTML, with its Open Graph tags, is still theirs.
  */
-// Previewers and crawlers that run a page's JavaScript, by user agent. iMessage's preview sends
-// "... facebookexternalhit/1.1 Facebot Twitterbot/1.0". Only names a person's browser never carries: in-app browsers
-// (Facebook's FBAN/FBAV, Instagram's, LinkedInApp) are people, and WhatsApp's fetcher doesn't run JavaScript.
-const LINK_PREVIEW = /facebookexternalhit|Facebot|Twitterbot|Slackbot|Slack-ImgProxy|TelegramBot|Discordbot|LinkedInBot|SkypeUriPreview|Googlebot|Google-InspectionTool|bingbot|Applebot|redditbot|Embedly|Pinterestbot|Iframely|vkShare|Mastodon\//i;
+// Link previewers and crawlers, by user agent. Most only read the HTML and never get here; the ones that render the
+// page do (iMessage's preview sends "... facebookexternalhit/1.1 Facebot Twitterbot/1.0", search renderers), and
+// fetchers that read the HTML can change. Only names a person's browser never carries: in-app browsers (Facebook's
+// FBAN/FBAV, Instagram's, LinkedInApp) are people. Fixed on purpose: a previewer is refused the same everywhere.
+const LINK_PREVIEW = /facebookexternalhit|Facebot|Twitterbot|Slackbot|Slack-ImgProxy|TelegramBot|Discordbot|LinkedInBot|SkypeUriPreview|BingPreview|Snap URL Preview|Googlebot|Google-InspectionTool|Google-PageRenderer|bingbot|YandexBot|Applebot|redditbot|Embedly|Pinterestbot|Iframely|vkShare|Mastodon\//i;
 const DEVICE_COOKIE = "uic_device";
 /** `verify` surfaces: the browser that typed the right PIN or code. */
 const VERIFIED_COOKIE = "uic_verified";
@@ -64,7 +65,7 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
   const gate = async (c: Context, next: Next) => {
     // Before anything reads the session: a preview must not resolve the data, claim the link or record an event.
     if (LINK_PREVIEW.test(c.req.header("user-agent") ?? "")) {
-      return c.json({ error: "link_preview", message: "Link previews don't open the screen" }, 403);
+      return c.json({ error: "link_preview", message: "Link previews don't open the screen", retryable: false }, 403);
     }
     const token = c.req.param("token")!;
     const { issue } = await ui.device(token, getCookie(c, DEVICE_COOKIE));

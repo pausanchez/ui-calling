@@ -3,7 +3,8 @@ import { SurfaceLoading, SurfaceScreen } from "__SCREEN_IMPORT__";
 
 // The token is in this page's URL: don't send it to sites the screen links to. A link is private: never in search.
 // UI_CALLING_PAGE_TITLE (e.g. your shop's name): the tab title, and the link preview's title and site name in WhatsApp
-// or iMessage (Open Graph), the same for every link. Without it, your layout's title shows.
+// or iMessage (Open Graph), the same for every link. Without it, your layout's title shows. This `openGraph` replaces
+// your layout's: add its image and description here.
 const title = process.env.UI_CALLING_PAGE_TITLE;
 export const metadata = {
   referrer: "no-referrer" as const,

@@ -1336,6 +1336,8 @@ await check("link previews: a previewer that runs the page can't read, claim or 
     "LinkedInBot/1.0 (compatible; Mozilla/5.0; Apache-HttpClient +http://www.linkedin.com)",
     "Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5 skype-url-preview@microsoft.com",
   ];
+  const refusal = await http(new Request(url, { headers: { "user-agent": previewers[0]! } }));
+  assert.deepEqual(await refusal.json(), { error: "link_preview", message: "Link previews don't open the screen", retryable: false });
   for (const ua of previewers) {
     const read = await http(new Request(url, { headers: { "user-agent": ua } }));
     assert.equal(read.status, 403, ua);
@@ -1355,6 +1357,9 @@ await check("link previews: a previewer that runs the page can't read, claim or 
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/450.0]",
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36 Instagram 350.0",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 LinkedInApp",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/340.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36 EdgA/130.0",
   ]) {
     // In-app browsers are people: they get past the preview check, and the link answers them as a second browser.
     const res = await http(new Request(url, { headers: { "user-agent": ua } }));

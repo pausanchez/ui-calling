@@ -63,8 +63,9 @@ function Router() {
   const { status, surface, locale, errorCode, returnUrl } = useSurfaceSession();
   const render = surface ? SURFACES[surface] : undefined;
   if (render) return render();
-  // No surface known yet: a neutral skeleton while loading, a neutral message if the link is bad.
-  if (status === "loading") {
+  // No surface known yet: a neutral skeleton while loading (and for a link previewer that runs the page, whose card
+  // may be a snapshot of it), a neutral message if the link is bad.
+  if (status === "loading" || errorCode === "link_preview") {
     return (
       <main className="min-h-dvh bg-background">
         <div className="mx-auto max-w-md animate-pulse space-y-4 px-4 py-6">
