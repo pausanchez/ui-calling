@@ -1,5 +1,7 @@
 # @ui-calling/bedrock
 
+> **Experimental.** This package is tested in CI but may change in any preview or minor release, without the deprecation path the core packages get. Pin its version. [What that means](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/GUIDE.md#whats-stable).
+
 ui-calling surfaces as tools for the Amazon Bedrock Converse API. No SDK dependency.
 
 <!-- landing: the docs home page shows this block (scripts/build-docs.mjs) -->

@@ -170,6 +170,15 @@ The whole model, plus persistence, languages and WhatsApp identity: [GUIDE.md](p
 
 The contract is frozen for the `0.1` previews: `defineSurface` and `event`, `implement` (`resolve`, `summarize`, `on`, `ctx`), `useSurface`, `createUiCalling`'s options, the HTTP routes and the events the agent reads. Changes there are additive until `1.0`; anything else comes with a deprecation first. Blocks, parts, templates, the CLI's output and the demo keep growing. [GUIDE.md](packages/cli/GUIDE.md#whats-stable) has the list.
 
+### Core and experimental packages
+
+| Tier | Packages |
+|---|---|
+| **Core** (the frozen contract, deprecation before any removal) | `@ui-calling/core`, `server`, `react`, `sqlite`, `postgres`, `twilio`, `anthropic`, `ai-sdk`, and the CLI `ui-calling` |
+| **Experimental** (tested in CI, but may change in any preview or minor release, with no deprecation first) | `@ui-calling/openai`, `bedrock`, `adk`, `mcp`, `otel` |
+
+Experimental doesn't mean untested or unmaintained: it means the maintainer doesn't yet promise their API holds still. Each one's README says so at the top. [What exactly you can rely on](packages/cli/GUIDE.md#whats-stable).
+
 ## Roadmap
 
 Next up: a hosted demo you can try without cloning. The rest, with no dates, is in [ROADMAP.md](ROADMAP.md).
