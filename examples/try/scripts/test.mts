@@ -210,7 +210,9 @@ await check("cleanup: refused without the cron secret; deletes visitors idle for
   // Links that expired over a day ago go too, whoever they belonged to.
   await db.query("UPDATE ui_sessions SET expires_at = '2000-01-01T00:00:00.000Z'");
   await demo.cleanup(new Request(base + "/api/cron/cleanup", { headers: { authorization: "Bearer cron-secret-for-tests" } }));
-  assert.equal((await count("SELECT count(*)::int AS n FROM ui_sessions")), 0);
+  assert.equal((await count("SELECT count(*)::int AS n FROM ui_sessions WHERE status <> 'ui-calling:forgotten'")), 0);
+  // What forget keeps is the ID alone, for a day, so an action still running can't write after it (docs/guarantees.md).
+  assert.equal((await count("SELECT count(*)::int AS n FROM ui_sessions WHERE subject <> '' OR conversation_id <> '' OR data <> '{}'::jsonb")), 0);
 });
 
 // Review findings (UIC-119): each failed before its fix.
