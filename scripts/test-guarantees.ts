@@ -1506,7 +1506,8 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}: storage failing after the handler never confirms; after eventKeyStaleMs the retry runs with the same key`, async () => {
     const { store, state } = breakable(await fresh());
-    const s = boot(store, { eventKeyStaleMs: 80 });
+    // 600 ms: the failed try and the too-soon retry fit in it on a slow runner against a real Postgres (UIC-162).
+    const s = boot(store, { eventKeyStaleMs: 600 });
     const t = await s.open();
     state.broken = true;
     const log = console.error;
@@ -1516,7 +1517,7 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     state.broken = false;
     // Too soon: the first try may still be running somewhere.
     assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-lost-001" })).status, 409);
-    await sleep(120);
+    await sleep(750);
     const retried = await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-lost-001" });
     assert.equal(retried.status, 200);
     // The handler ran twice (at least once is the promise), with the same key both times: an API that takes it
