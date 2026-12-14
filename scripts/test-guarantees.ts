@@ -2904,10 +2904,12 @@ async function turnScenarios(name: string, fresh: Fresh) {
             ? async (...args: Parameters<NonNullable<UiStore["acquireTurn"]>>) => {
                 // The first renewal (the second call): a transient error, or an answer that takes longer than ttlMs/3.
                 // ttlMs 1800 renews every 600 ms and stops 1500 ms after the last renewal that landed was sent: after
-                // the one that fails, the next (at 1200 ms) has 300 ms to land, room for a slow runner (UIC-160).
+                // the one that fails, the next (at 1200 ms) has 300 ms, less the first acquire's own latency, to land:
+                // room for a slow runner (UIC-160). The slow one lands after the next two, so a late answer that took
+                // the deadline back to when it was sent would stop the turn before it ends.
                 if (++calls === 2) {
                   if (trouble === "fails") throw new Error("connection reset");
-                  await new Promise((r) => setTimeout(r, 780));
+                  await new Promise((r) => setTimeout(r, 1300));
                 }
                 return t.acquireTurn!(...args);
               }
@@ -2916,7 +2918,7 @@ async function turnScenarios(name: string, fresh: Fresh) {
       const err = mock.method(console, "error", () => {});
       try {
         const ui = boot(once);
-        assert.equal(await ui.turn(`c-once-${trouble}`, () => new Promise((r) => setTimeout(() => r("done"), 1800)), { ttlMs: 1800, timeoutMs: 0 }), "done", trouble);
+        assert.equal(await ui.turn(`c-once-${trouble}`, () => new Promise((r) => setTimeout(() => r("done"), 2400)), { ttlMs: 1800, timeoutMs: 0 }), "done", trouble);
       } finally {
         err.mock.restore();
       }
