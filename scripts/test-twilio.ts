@@ -2175,6 +2175,120 @@ await check("speakScreenEvents onInterrupt: the caller cuts into a comment; the 
   stop();
 });
 
+await check("say dropIfAnswered: a line not yet sent when the caller's answer starts is dropped, not said after it (UIC-158)", async () => {
+  const c = fakeCall();
+  const cut: string[] = [];
+  let played: number | undefined = -1;
+  c.speaking("client", true); // the caller speaks before the comment is ready: it waits for their answer
+  const p = c.relay.say("Veo la factura.", { dropIfAnswered: true, onInterrupt: (h) => cut.push(h), onPlay: (at) => (played = at) });
+  const kept = c.relay.say("Te llega un SMS.");
+  c.twilio({ type: "prompt", voicePrompt: "¿La ves?", last: true });
+  c.speaking("client", false);
+  const r = c.relay.reply();
+  assert.equal(await Promise.race([p, tick(50).then(() => "still waiting")]), false, "dropped when the answer started");
+  assert.deepEqual(cut, [""], "onInterrupt(\"\") takes it out of the history");
+  assert.equal(played, undefined);
+  r.write("Sí, la veo. ");
+  r.end();
+  c.playAll();
+  await tick();
+  assert.equal(await kept, true, "a line without it still goes after the answer");
+  assert.ok(!c.tokens().includes("Veo la factura."));
+  assert.deepEqual(c.tokens().filter((t) => t !== "|"), ["Sí, la veo.", "Te llega un SMS."]);
+
+  // Into silence, with nobody answering, it's said as any line.
+  const q = fakeCall();
+  assert.equal(await q.relay.say("Veo la factura.", { dropIfAnswered: true }), true);
+  assert.equal(q.tokens()[0], "Veo la factura.");
+});
+
+await check("speakScreenEvents: a comment the caller spoke before is dropped once they're answered, never said after the answers (UIC-158)", async () => {
+  const { ui, token, c, turns, start } = await openCall("CA-158", "Veo la cuota de cuarenta y nueve con noventa cobrada dos veces. ¿Qué te gustaría que hicieran?", false);
+  const cut: string[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = start({ onInterrupt: (h) => cut.push(h), onSpoken: (s) => spoken.push(s) });
+  await tick(20);
+  // The real call (CAd951e14d…): the photo wakes the agent, and the caller asks «¿La ves?» before the comment plays.
+  await ui.emit(token, "invoice_attached", {});
+  c.speaking("client", true);
+  await tick(20);
+  assert.equal(turns.length, 1, "the woken turn ran");
+  c.twilio({ type: "prompt", voicePrompt: "La ves, la ves.", last: true });
+  c.speaking("client", false);
+  const r1 = c.relay.reply();
+  r1.write("Sí, la veo. ¿Qué solución te gustaría, que te devuelvan el cargo repetido? ");
+  r1.end();
+  c.next(2); // on, "Sí, la veo."
+  // The caller cuts in, then the agent answers again.
+  c.speaking("client", true);
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Sí, la veo", durationUntilInterruptMs: 900 });
+  c.twilio({ type: "prompt", voicePrompt: "Sí, es la factura.", last: true });
+  c.speaking("client", false);
+  const r2 = c.relay.reply();
+  r2.write("Sí, es la factura, y Laura la tendrá. ");
+  r2.end();
+  c.playAll();
+  await tick(20);
+  assert.ok(!c.tokens().some((t) => t.startsWith("Veo la cuota")), `never sent behind an answer: ${JSON.stringify(c.tokens())}`);
+  assert.deepEqual(cut, [""], "the host takes it out of the history");
+  assert.equal(spoken.length, 0, "nothing reached the call");
+  stop();
+});
+
+await check("speakScreenEvents: a comment sent behind a reply, cut before it played and then answered, is dropped with no onSpoken (UIC-158)", async () => {
+  const { ui, token, c, start } = await openCall("CA-158b", "Veo la factura adjunta.", false);
+  const cut: string[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = start({ onInterrupt: (h) => cut.push(h), onSpoken: (s) => spoken.push(s) });
+  await tick(20);
+  const r0 = c.relay.reply();
+  r0.write("Primera frase larga de la respuesta. Segunda frase de la respuesta. Tercera frase. ");
+  r0.end();
+  c.next(2); // on, the first sentence played
+  await ui.emit(token, "invoice_attached", {});
+  await tick(30);
+  assert.ok(c.tokens().includes("Veo la factura adjunta."), "sent behind what Twilio has of the reply");
+  // The caller cuts into the reply before the comment's audio, and is answered.
+  c.speaking("client", true);
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Primera frase larga de la respuesta. Segunda", durationUntilInterruptMs: 2000 });
+  c.twilio({ type: "prompt", voicePrompt: "Espera.", last: true });
+  c.speaking("client", false);
+  const r1 = c.relay.reply();
+  r1.write("Dime. ");
+  r1.end();
+  c.playAll();
+  await tick(50);
+  assert.equal(c.tokens().filter((t) => t === "Veo la factura adjunta.").length, 1, "never sent again");
+  assert.deepEqual(cut, [""]);
+  assert.equal(spoken.length, 0, "never heard, so not reported as spoken");
+  stop();
+});
+
+await check("speakScreenEvents: a comment Twilio dropped when the caller cut in goes again if nobody answers them (UIC-158)", async () => {
+  const { ui, token, c, start } = await openCall("CA-158c", "Veo la factura adjunta.", false);
+  const cut: string[] = [];
+  const spoken: SpokenComment[] = [];
+  const stop = start({ onInterrupt: (h) => cut.push(h), onSpoken: (s) => spoken.push(s) });
+  await tick(20);
+  const r0 = c.relay.reply();
+  r0.write("Primera frase larga de la respuesta. Segunda frase de la respuesta. Tercera frase. ");
+  r0.end();
+  c.next(2);
+  await ui.emit(token, "invoice_attached", {});
+  await tick(30);
+  // A cough: Twilio cuts the audio, but no prompt and no answer follow.
+  c.speaking("client", true);
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Primera frase larga de la respuesta. Segunda", durationUntilInterruptMs: 2000 });
+  c.speaking("client", false);
+  await tick(20);
+  c.playAll();
+  await tick(50);
+  assert.equal(c.tokens().filter((t) => t === "Veo la factura adjunta.").length, 2, "said again");
+  assert.deepEqual(cut, []);
+  assert.equal(spoken.length, 1);
+  stop();
+});
+
 /** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
 async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true, coreWakeOnOpen = false) {
   const form = defineSurface({

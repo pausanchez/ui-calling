@@ -435,6 +435,16 @@ export type SayBaseOptions = {
    * `onPlay(undefined)`, and the `say()` resolves `false` if it hadn't resolved yet.
    */
   dropIfCut?: boolean;
+  /**
+   * For a comment the next answer to the caller already covers (a woken turn's, whose events your history holds when
+   * the caller's turn runs): if it hasn't been sent when a `reply()` starts, it's dropped instead of going after that
+   * reply, where it would repeat what the reply said, late. Then `onInterrupt("")` (take it out of your history),
+   * `onPlay(undefined)`, and the `say()` resolves `false` if it hadn't resolved yet. That holds for one Twilio dropped
+   * because the caller cut in, which would otherwise go again behind the answer. Text already at Twilio plays first, as
+   * always. Said into silence, with no answer due, it goes as any line. Call `reply()` before your model runs (as the
+   * recipe does), so the answer is written without it.
+   */
+  dropIfAnswered?: boolean;
 };
 
 export type ConversationRelay = {
@@ -464,7 +474,7 @@ export type ConversationRelay = {
    *   cutting a word, so none can cut in sooner.
    *
    * If the caller cuts in before it starts playing, Twilio drops it: it goes again once they're done (or not at all,
-   * with `dropIfCut`). With `dropIfBusy` it's never queued behind anyone: only said into silence.
+   * with `dropIfCut`, nor once they've been answered, with `dropIfAnswered`). With `dropIfBusy` it's never queued behind anyone: only said into silence.
    */
   say(text: string, opts?: SayOptions): Promise<boolean>;
   /** End the ConversationRelay session. `handoffData` reaches your `<Connect action>` URL (a handoff to a person). */
@@ -548,6 +558,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     onPlay?: (at: number | undefined) => void;
     onInterrupt?: (heard: string) => void;
     dropIfCut?: boolean;
+    dropIfAnswered?: boolean;
     /** `dropIfBusy`: how long both sides must have been quiet. Dropped instead of waiting for anyone. */
     quietMs?: number;
   };
@@ -932,6 +943,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
                 done: lines.includes(l) ? l.done : undefined,
                 onPlay: l.onPlay,
                 onInterrupt: l.onInterrupt,
+                dropIfAnswered: l.dropIfAnswered,
               });
             }
           }
@@ -1057,6 +1069,12 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       };
       line.owner = r;
       current = r;
+      // Comments not sent yet that this answer covers: after it they'd repeat it, late (UIC-158).
+      const answered = lines.filter((l) => l.dropIfAnswered && !l.msg);
+      if (answered.length) {
+        lines = lines.filter((l) => !answered.includes(l));
+        for (const l of answered) drop(l, true);
+      }
       // The answer to the caller goes before comments still waiting for their moment.
       const i = lines.findIndex((l) => l.said !== undefined && !l.msg && !l.urgent);
       lines.splice(i < 0 ? lines.length : i, 0, line);
@@ -1083,6 +1101,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           onInterrupt: sayOpts.onInterrupt,
           // Cut before it played, its pause is gone too.
           dropIfCut: sayOpts.dropIfCut || !!sayOpts.dropIfBusy,
+          dropIfAnswered: sayOpts.dropIfAnswered,
           quietMs: sayOpts.dropIfBusy ? ((typeof sayOpts.dropIfBusy === "object" ? sayOpts.dropIfBusy.quietMs : undefined) ?? BUSY_QUIET_MS) : undefined,
         };
         if (sayOpts.cutIn) {
@@ -1321,6 +1340,14 @@ export type SpeakScreenEventsOptions = {
    * before, the line queued behind the reply); `false` queues it behind the reply.
    */
   dropOpenLineIfBusy?: boolean | { quietMs?: number };
+  /**
+   * Default `true`: a comment that hasn't been sent when the agent starts answering the caller (they spoke first), or
+   * that Twilio dropped because they cut in, is dropped, with `onInterrupt("")` and no `onSpoken`: the
+   * answer knows the events it was about, so said after it the comment repeats it, late (`SayOptions.dropIfAnswered`).
+   * This assumes the caller's turns run inside `ui.turn` and call `relay.reply()` before the model, as the recipe's.
+   * `false` says it after the answer, as before UIC-158.
+   */
+  dropIfAnswered?: boolean;
   /** For the times in `prompt`. Default `ui.timeZone`. */
   timeZone?: string;
   /** For `content()` and `unseenContent()`: `false` describes every file as text, for a model that can't take images. */
@@ -1465,9 +1492,12 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     const sent = await relay.say(ran.text, {
       ...(ifBusy ? { dropIfBusy: ifBusy } : { preempt: !openOnly && (opts.preempt ?? true) }),
       dropIfCut: greeting,
+      // The caller's answer, if one starts before this is sent, was written knowing this turn: said after, it repeats.
+      dropIfAnswered: opts.dropIfAnswered ?? true,
       onPlay: (at) => heard(at),
       onInterrupt: (h) => {
-        if (greeting && !h) dropped = true;
+        // "" is never heard: an open's line dropped, or a comment the caller's answer made redundant (UIC-158).
+        if (!h) dropped = true;
         opts.onInterrupt?.(h, ran.turn);
       },
     });
