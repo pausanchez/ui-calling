@@ -6,7 +6,7 @@ import { ui } from "__UI_IMPORT__";
 /**
  * Your API server. In development Vite proxies /api here (vite.config), so the screens and the CLI reach it at
  * your Vite address. Add your agent's routes (chat, webhook) next to ui-calling's.
- * Run it with `npm run dev:api` next to `npm run dev`.
+ * `npm run dev` runs it with Vite (uiCallingApi in vite.config) and restarts it when you change it; `npm run dev:api` runs it alone.
  */
 // strict: false: a proxy or host that adds a trailing slash still reaches the routes.
 const app = new Hono({ strict: false });
