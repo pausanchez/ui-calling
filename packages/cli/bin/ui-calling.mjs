@@ -28,7 +28,7 @@ const raw = existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")
 const fromRoot = (p) => (p ? resolve(root, p) : undefined);
 const config = raw && { ...raw, runtime: fromRoot(raw.runtime), screen: fromRoot(raw.screen), surfacesDir: fromRoot(raw.surfacesDir), serverDir: fromRoot(raw.serverDir) };
 
-const VALUE_FLAGS = ["--identifier", "--store", "--dir", "--server-dir", "--framework", "--deliver", "--base-url", "--template", "--subject", "--locale", "--url", "--time-zone", "--conversation", "--port", "--webhook-path"];
+const VALUE_FLAGS = ["--identifier", "--store", "--dir", "--server-dir", "--framework", "--deliver", "--base-url", "--template", "--subject", "--locale", "--url", "--time-zone", "--conversation", "--port", "--webhook-path", "--state", "--fail"];
 const [cmd, ...all] = process.argv.slice(2);
 // Everything after a bare "--" is passed through (e.g. the dev command for `whatsapp dev`).
 const dashDash = all.indexOf("--");
@@ -1168,10 +1168,37 @@ async function devCommand(which) {
       return [k, asValue(v.join("="))];
     }),
   );
+  // --state and --fail (UIC-165): the screen's other states, forced by the runtime on this link only.
+  for (const name of ["--state", "--fail"]) {
+    const at = rest.indexOf(name);
+    if (at !== -1 && (rest[at + 1] === undefined || rest[at + 1].startsWith("--"))) {
+      console.error(`${name} needs a value: ${name === "--state" ? "--state expired or --state completed" : "--fail <reason> or --fail <event>:<reason>"}.`);
+      process.exit(1);
+    }
+  }
+  const state = flag("--state");
+  const failArg = flag("--fail");
+  if ((rest.includes("--retryable") || rest.includes("--refused")) && !failArg) {
+    console.error("--retryable and --refused go with --fail <reason> or --fail <event>:<reason>.");
+    process.exit(1);
+  }
+  if (rest.includes("--retryable") && rest.includes("--refused")) {
+    console.error("--retryable or --refused, not both: a refusal (slot taken, wrong code) doesn't work on a second try.");
+    process.exit(1);
+  }
+  const fail = failArg && (() => {
+    const at = failArg.lastIndexOf(":");
+    return {
+      ...(at > 0 ? { event: failArg.slice(0, at).replaceAll("-", "_") } : {}),
+      reason: at > 0 ? failArg.slice(at + 1) : failArg,
+      ...(rest.includes("--retryable") ? { retryable: true } : {}),
+      ...(rest.includes("--refused") ? { refused: true } : {}),
+    };
+  })();
   const res = await reach("/dev/links", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ surface: surface.replaceAll("-", "_"), input, subject, conversationId, locale: flag("--locale") }),
+    body: JSON.stringify({ surface: surface.replaceAll("-", "_"), input, subject, conversationId, locale: flag("--locale"), ...(state ? { state } : {}), ...(fail ? { fail } : {}) }),
   });
   const json = await res.json().catch(() => ({ message: `${base}/dev/links isn't there. The dev routes need uiCallingHandler(ui, { dev: true }) in development (init sets this up for Next.js, Vite and React Router).` }));
   if (!res.ok) {
@@ -1207,6 +1234,17 @@ async function devCommand(which) {
     } catch {}
   })();
   if (seen) console.log(`\nThe agent reads: ${seen}`);
+  if (state || fail) {
+    // A server from before UIC-165 makes a plain link and ignores the rest: say so rather than let it pass for one.
+    if (!json.forced) console.log(`\nYour dev server ignored ${state ? "--state" : "--fail"}: this link is a plain one. Update @ui-calling/server and @ui-calling/core.`);
+    else {
+      if (state) console.log(`\nForced: this link opens ${state === "expired" ? "past its expiry" : "as already done"} (--state ${state}).`);
+      if (fail) {
+        const how = [fail.retryable ? "retryable" : "", fail.refused ? "a refusal" : ""].filter(Boolean).join(", ");
+        console.log(`\nForced: on this link, ${fail.event ? `the ${fail.event} handler` : "resolve"} fails with ${fail.reason}${how ? ` (${how})` : ""}, without running your code. Development only.`);
+      }
+    }
+  }
   // The language the screen opened in (UIC-164): without --locale it's defaultLocale in ui.ts, which a Spanish project
   // may not have set. An older server doesn't say: print nothing then.
   if (typeof json.locale === "string") {
@@ -1456,7 +1494,12 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     e.g. link order-return order_id=A-0987; JSON values keep their type
                     (items='["A","B"]'). The test user's subject is dev-user unless you pass
                     --subject. --locale es, --url is your app (http://localhost:3100) or its API;
-                    --conversation puts the screen in your agent's conversation
+                    --conversation puts the screen in your agent's conversation.
+                    To try the screen's other states (development only, no code of yours):
+                    --state expired|completed opens it past its expiry or already done;
+                    --fail <reason> makes resolve fail with that SurfaceError code, and
+                    --fail <event>:<reason> that event's handler, with a reason its contract lists
+                    (--retryable: the screen offers to try again; --refused: a refusal, not an outage)
   events            print what the agent would read from that test user's screens
                     (--subject, --conversation, --url, --time-zone Europe/Madrid; --all keeps
                     the left/returned tab switches, hidden by default)

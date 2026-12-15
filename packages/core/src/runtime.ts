@@ -1,4 +1,5 @@
 import { sniffType } from "./sniff";
+import { devProblem, type DevFailure, type DevState } from "./runtime/dev";
 import { isZodObject, type AnySurface, type EventDef, type FileSlot, type LiveField, type SurfaceData, type SurfaceEventName, type SurfaceEventPayload, type SurfaceInput, type SurfaceUpdate } from "./surface";
 import { createAbandon } from "./runtime/abandon";
 import { createEmit } from "./runtime/emit";
@@ -945,6 +946,18 @@ export function createUiCalling(opts: UiCallingOptions) {
         return { issue, screen: await api.open(token) };
       },
       sendCodeAgain: (token: string, firstLoad = false) => sendCode(token, true, firstLoad),
+      devProblem(toolName: string, force: { state?: unknown; fail?: Partial<DevFailure> }) {
+        const impl = byTool.get(toolName);
+        return impl ? devProblem(impl.surface, force) : `No tool "${toolName}".`;
+      },
+      async devForce(sessionId: string, force: { state?: DevState; fail?: DevFailure }) {
+        const { state, fail } = force;
+        await store.updateSession(sessionId, {
+          ...(state === "expired" ? { expiresAt: new Date(Date.now() - 1000).toISOString() } : {}),
+          ...(state === "completed" ? { status: "completed" as const } : {}),
+          ...(fail ? { devFail: { reason: fail.reason, ...(fail.event ? { event: fail.event } : {}), ...(fail.retryable ? { retryable: true } : {}), ...(fail.refused ? { refused: true } : {}) } } : {}),
+        });
+      },
     } satisfies UiCallingInternal,
   });
   return api;
@@ -973,6 +986,10 @@ export type UiCallingInternal = {
   verifyBrowser(token: string, typed: string, again: boolean): Promise<{ issue?: string; screen: Awaited<ReturnType<UiCalling["open"]>> }>;
   /** `ui.sendCode` for a browser that must verify a link another one has. */
   sendCodeAgain(token: string, firstLoad?: boolean): Promise<{ hint?: string }>;
+  /** The dev route (`ui-calling link --state/--fail`, UIC-165): why a forced state or failure doesn't fit the surface. */
+  devProblem(toolName: string, force: { state?: unknown; fail?: Partial<NonNullable<UiSession["devFail"]>> }): string | undefined;
+  /** The dev route: puts a link it just made in that state, or stores the failure the runtime throws for it. */
+  devForce(sessionId: string, force: { state?: "expired" | "completed"; fail?: NonNullable<UiSession["devFail"]> }): Promise<void>;
 };
 
 export type UiCalling = ReturnType<typeof createUiCalling>;

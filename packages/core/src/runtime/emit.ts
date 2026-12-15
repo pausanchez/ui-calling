@@ -5,6 +5,7 @@ import type { SurfaceContext, TraceStep, Unchanged } from "../runtime";
 import type { createAbandon } from "./abandon";
 import { LIFECYCLE_TEXT, eventFinder, type Claim, type HeldEvent, type OwnClaim, type RuntimeContext } from "./context";
 import type { createEvents } from "./events";
+import { throwForced } from "./dev";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
@@ -329,6 +330,7 @@ export function createEmit(
     const finished = (outcome: TraceStep["outcome"]) =>
       handler && trace(session, { step: "handler.finished", type, ...(key ? { key } : {}), ms: Date.now() - started, outcome });
     try {
+      throwForced(session, type);
       data = handler ? await handler(payload, ctxOf(session, key)) : undefined;
     } catch (err) {
       finished("failed");

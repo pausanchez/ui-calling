@@ -56,6 +56,11 @@ export type UiSession = {
    * applied over `resolve`'s data wherever the screen gets data. `revision` counts the updates; `at` is the last one.
    */
   live?: LiveState;
+  /**
+   * Development only: the failure `ui-calling link --fail` forced on this link. `resolve` (no `event`), or that event's
+   * handler, fails with this `SurfaceError` without running. Ignored when NODE_ENV is production.
+   */
+  devFail?: { event?: string; reason: string; retryable?: boolean; refused?: boolean };
 };
 
 /** What `ui.update` has set on a session: see `UiSession.live`. */
