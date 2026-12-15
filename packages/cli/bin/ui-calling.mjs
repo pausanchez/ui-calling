@@ -468,6 +468,93 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
   }
 }
 
+/** The stylesheet src/main.tsx imports (create-vite's index.css, or one in a subfolder like src/styles/), if any. */
+function mainCss() {
+  const main = ["src/main.tsx", "src/main.jsx"].find((f) => existsSync(f));
+  const path = main && readFileSync(main, "utf8").match(/^import\s+["'](\.\.?\/[^"']+\.css)["'];?$/m)?.[1];
+  const file = path && join(dirname(main), path);
+  // Only inside the project: a monorepo's shared stylesheet is loaded by other apps too.
+  return file && !relative(".", file).startsWith("..") ? file : undefined;
+}
+
+/** The CSS files a project's global styles usually live in: the usual places first, then any directly in src/, app/ or styles/. */
+function globalCssFiles() {
+  const fromMain = mainCss();
+  const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
+  const nearby = ["src", "app", "styles"].flatMap((d) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".css")).map((f) => join(d, f)) : []));
+  return [...new Set([...(fromMain ? [fromMain] : []), ...known, ...nearby])].filter((f) => existsSync(f));
+}
+const IMPORTS_TAILWIND = /@import\s+["']tailwindcss["']/;
+
+/**
+ * Tailwind v4 for the screens, when the project has none (UIC-166): create-vite and `create-next-app --no-tailwind`
+ * don't. The import goes first in the global CSS (the tokens follow it), and the plugin in vite.config (Vite, React
+ * Router) or postcss.config.mjs (Next.js). Returns the packages to install. A project with Tailwind 3 is left alone:
+ * its setup is another (tailwind.config.js, @tailwind directives), and upgrading it is the project's call.
+ */
+function setUpTailwind({ framework, deps, pkg, done, todo }) {
+  if (framework === "other") return [];
+  const version = deps.tailwindcss;
+  if (version && /^\D*3(\.|$)/.test(version)) {
+    todo.push(`Tailwind CSS 3 is installed (${version}), but the screens need v4: npx @tailwindcss/upgrade, then run init again.`);
+    return [];
+  }
+  if (version) return [];
+  const vite = framework === "vite" || framework === "react-router";
+  const packages = ["tailwindcss", vite ? "@tailwindcss/vite" : "@tailwindcss/postcss"];
+  // Imported but not a dependency: an earlier init made the edits and printed the install, which hasn't run yet (or a
+  // workspace root provides it). Nothing to edit, and the packages stay on the install line.
+  if (globalCssFiles().some((f) => IMPORTS_TAILWIND.test(readFileSync(f, "utf8")))) return packages;
+
+  const changed = [];
+  // The CSS: the one main.tsx imports (create-vite's index.css), Next's globals.css, React Router's app.css.
+  const css = [mainCss(), ...(framework === "next" ? ["src/app/globals.css", "app/globals.css"] : framework === "react-router" ? ["app/app.css"] : ["src/index.css"])].find((f) => f && existsSync(f));
+  if (css) {
+    const before = readFileSync(css, "utf8");
+    writeFileSync(css, `@import "tailwindcss";\n${before}`);
+    console.log(`  update ${css}`);
+    changed.push(css);
+    // A stylesheet written without Tailwind has no layers, and unlayered rules beat Tailwind's utilities: create-next-app's
+    // `* { padding: 0; margin: 0 }` zeroes the screens' px-4 and py-6. Also `*, *::before, *::after { … }`.
+    if (/^\*[^{/]*\{[^}]*\b(padding|margin)\s*:/m.test(before)) {
+      todo.push(`${css} has styles outside Tailwind's layers (* { padding: 0 }...), and those beat the screens' classes: wrap them in @layer base { ... } or delete them.`);
+    }
+  } else todo.push(`Add @import "tailwindcss"; at the top of the global CSS your app loads: the screens are styled with Tailwind.`);
+
+  if (vite) {
+    const config = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"].find((f) => existsSync(f));
+    const c = config && readFileSync(config, "utf8");
+    // The config's own plugins: the first `plugins: [` in the file, on one line, with no array inside (React Compiler's
+    // `babel: { plugins: [...] }` is react()'s, further down when the top-level list spans lines).
+    const plugins = c?.match(/plugins:\s*\[([^[\]\n]*)\]/);
+    const own = plugins && plugins.index === c.search(/plugins:\s*\[/);
+    // The last import, when it's whole on its line: a new one never lands inside another's braces.
+    const lastImport = c && [...c.matchAll(/^import .*$/gm)].at(-1);
+    const whole = lastImport && /^import\s+(?:[^;]*\sfrom\s+)?["'][^"']+["'];?$/.test(lastImport[0]);
+    if (own && whole && !c.includes("tailwindcss")) {
+      const q = lastImport[0].includes("'") ? "'" : '"';
+      const inner = plugins[1].trim().replace(/,$/, "");
+      let next = c.replace(plugins[0], `plugins: [${inner ? `${inner}, ` : ""}tailwindcss()]`);
+      next = next.replace(lastImport[0], `${lastImport[0]}\nimport tailwindcss from ${q}@tailwindcss/vite${q}`);
+      writeFileSync(config, next);
+      console.log(`  update ${config}`);
+      changed.unshift(config);
+    } else if (!c?.includes("tailwindcss")) todo.push(`Add tailwindcss() from @tailwindcss/vite to the plugins in ${config ?? "vite.config"}.`);
+  } else {
+    // PostCSS reads package.json's "postcss" before any file: a config there is the project's too.
+    const files = ["postcss.config.mjs", "postcss.config.js", "postcss.config.cjs", "postcss.config.ts", "postcss.config.mts", "postcss.config.cts", "postcss.config.json", ".postcssrc", ".postcssrc.json", ".postcssrc.yaml", ".postcssrc.yml", ".postcssrc.js", ".postcssrc.cjs", ".postcssrc.mjs"];
+    const own = pkg?.postcss ? "package.json" : files.find((f) => existsSync(f));
+    const text = own === "package.json" ? JSON.stringify(pkg.postcss) : own && readFileSync(own, "utf8");
+    if (!own) {
+      writeFileSync("postcss.config.mjs", `// Tailwind CSS for ui-calling's screens (and the rest of your app).\nconst config = {\n  plugins: {\n    "@tailwindcss/postcss": {},\n  },\n};\n\nexport default config;\n`);
+      console.log("  write  postcss.config.mjs");
+      changed.unshift("postcss.config.mjs");
+    } else if (!text.includes("@tailwindcss/postcss")) todo.push(`Add "@tailwindcss/postcss" to the plugins in ${own === "package.json" ? 'package.json ("postcss")' : own}: the screens are styled with Tailwind.`);
+  }
+  if (changed.length) done.push(`Tailwind CSS v4 set up for the screens (${changed.join(", ")}); the install below adds it`);
+  return packages;
+}
+
 /**
  * React Router 7 (framework mode) has its own server: the API is a resource route with uiCallingHandler, and the
  * screen is a route of its own. routes.ts gets both when it has create-react-router's shape.
@@ -758,12 +845,12 @@ function init() {
     console.log("  update .gitignore");
   }
 
+  // The screens are styled with Tailwind v4: a project without it gets it set up here (UIC-166).
+  const tailwindDeps = setUpTailwind({ framework, deps, pkg, done, todo });
+
   // Without the tokens, the screens' classes (bg-primary, text-muted-foreground...) style nothing.
   const tokensFile = join(lib, "tokens.css");
-  // The usual places first, then any CSS file directly in src/, app/ or styles/ that imports Tailwind.
-  const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
-  const nearby = ["src", "app", "styles"].flatMap((d) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".css")).map((f) => join(d, f)) : []));
-  const css = [...known, ...nearby].find((f) => existsSync(f) && /@import\s+["']tailwindcss["']/.test(readFileSync(f, "utf8")));
+  const css = globalCssFiles().find((f) => IMPORTS_TAILWIND.test(readFileSync(f, "utf8")));
   let tokensStep = `Import the design tokens after Tailwind in your global CSS: @import "<the path from that CSS file to ${tokensFile}>";${framework === "other" ? ` That's the CSS file the screens' page loads; if your app has none yet, add it with that page (typechecking doesn't need it).` : ""}`;
   if (css) {
     let s = readFileSync(css, "utf8");
@@ -792,7 +879,7 @@ function init() {
   const pm = existsSync("pnpm-lock.yaml") ? "pnpm add" : existsSync("yarn.lock") ? "yarn add" : existsSync("bun.lockb") || existsSync("bun.lock") ? "bun add" : "npm install";
   // Only what's missing. zod must be a direct dependency: contracts import it.
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
-  const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : [];
+  const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : tailwindDeps;
   const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg", "@types/pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
   const missing = wanted.filter((d) => !deps[d]).map((d) => (d === "hono" ? HONO : d));
   const steps = [];
