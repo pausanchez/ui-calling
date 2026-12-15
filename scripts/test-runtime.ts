@@ -784,7 +784,7 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     writeFileSync(join(home, "ui.ts"), 'export const ui = createUiCalling({\n  defaultLocale: "en",\n});\n');
     assert.match((await cli("link", "claim")).out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);
     writeFileSync(join(home, "ui.ts"), "export const ui = createUiCalling({});\n");
-    assert.match((await cli("link", "claim")).out, /Opens in en \(ui\.ts sets no defaultLocale, so the runtime's English; npx ui-calling init --locale es sets it\)\./);
+    assert.match((await cli("link", "claim")).out, /Opens in en \(ui\.ts sets no defaultLocale, so the runtime's English; add defaultLocale: "es" to createUiCalling there\)\./);
     // Set through an expression: ui.ts sets it, whatever it reads.
     writeFileSync(join(home, "ui.ts"), 'export const ui = createUiCalling({\n  defaultLocale: process.env.APP_LOCALE ?? "en",\n});\n');
     assert.match((await cli("link", "claim")).out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);

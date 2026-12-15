@@ -1042,11 +1042,11 @@ async function devCommand(which) {
     const literal = file?.match(SETTINGS["--locale"][1])?.[3];
     const why =
       file === undefined ? "the runtime's defaultLocale"
-      : !/\bdefaultLocale\s*:/.test(file) ? (json.locale === "en" ? `${raw.runtime} sets no defaultLocale, so the runtime's English; npx ui-calling init --locale ${other} sets it` : "the server's defaultLocale")
+      : !/\bdefaultLocale\s*:/.test(file) ? (json.locale === "en" ? `${raw.runtime} sets no defaultLocale, so the runtime's English; add defaultLocale: "${other}" to createUiCalling there` : "the server's defaultLocale")
       : literal !== undefined && literal !== json.locale ? `the server's defaultLocale, though ${raw.runtime} says ${literal}: restart your dev server?`
       : `defaultLocale in ${raw.runtime}`;
     if (flag("--locale")) console.log(`\nOpens in ${json.locale} (--locale).`);
-    else console.log(`\nOpens in ${json.locale} (${why})${why.includes("init --locale") ? "." : `; --locale ${other} for another.`}`);
+    else console.log(`\nOpens in ${json.locale} (${why})${why.includes("add defaultLocale") ? "." : `; --locale ${other} for another.`}`);
   }
   if (moved) {
     console.log(`\nNote: your app's baseUrl is ${linkUrl.origin}, but the dev server answered at ${answered.origin}. Links your agent sends will point at ${linkUrl.origin}: set PUBLIC_URL=${answered.origin}, or devUrl in ${CONFIG_FILE} and baseUrl in ui.ts.`);
