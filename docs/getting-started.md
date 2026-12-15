@@ -35,7 +35,7 @@ npx ui-calling new shift-picker
 | React Router 7 and 8 | `app/routes/api.ui.ts`, a resource route | `app/routes/s.$token.tsx` |
 | Express, Fastify, Koa | You mount `uiCallingNodeHandler` before your body parser; `init` prints the lines | You route `/s/:token` to `<SurfaceScreen>` |
 
-- Screens use Tailwind v4.
+- Screens use Tailwind v4. `init` sets it up if your project doesn't have it.
 - `ui-calling.json` records where things live, so `new` and `add` register each surface by themselves.
 - `new` generates three files (contract, server, screen) that compile as-is, with TODOs where your product comes in.
 - **Postgres instead of SQLite:** install `@ui-calling/postgres` and `pg`, then `npx ui-calling init --store postgres`: `store.ts` is the Postgres store on `DATABASE_URL`. For several instances or serverless hosts. Running `init --store sqlite` or `--store postgres` later switches `store.ts` and keeps your surfaces.
