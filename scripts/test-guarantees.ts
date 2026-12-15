@@ -275,7 +275,7 @@ function bootLive(store: UiStore, more: Partial<UiCallingOptions> = {}, liveWait
   const link = async (conversationId = "c1") => {
     const run = await ui.runTool("show_case_file", { caseId: "K-1", locale: "en" }, { ...who, conversationId });
     assert.ok(run.ok && !run.silent);
-    return { token: run.link.url.split("/s/")[1], sessionId: run.link.sessionId };
+    return { token: run.link.url.split("/s/")[1], sessionId: run.link.sessionId, expiresAt: run.link.expiresAt };
   };
   return { ui, call, link, behave };
 }
@@ -2450,6 +2450,8 @@ async function deviceScenarios(name: string, fresh: Fresh) {
 /** One rule for abandon, whichever path finds it: a timer, a restart or `ui.sweep()`, link expired or not (UIC-107). */
 async function abandonScenarios(name: string, fresh: Fresh) {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** Until a link has expired: for checks that need it to, with a lifetime a stalled runner doesn't reach first (UIC-169). */
+  const untilExpired = (expiresAt: string) => wait(Math.max(0, Date.parse(expiresAt) - Date.now()) + 60);
   // The link lives 300 ms, so sweep() and the restart run on an expired one: a daily cron always would.
   const options = (more: Partial<UiCallingOptions> = {}): Partial<UiCallingOptions> => ({ abandonAfterMs: 50, ttlSeconds: 0.3, ...more });
   /** Until `ok`, for at most 3 s: a fresh connection pool can be slow on CI. */
@@ -2540,15 +2542,17 @@ async function abandonScenarios(name: string, fresh: Fresh) {
 
   await check(`${name}: an abandon is recorded and wakes the agent the same way from a timer and from sweep(), even after the link expired`, async () => {
     // One after the other: on PGlite, fresh() empties the one database.
-    const timer = bootLive((await fresh()).store, options({ abandonTimers: true }));
-    const { token: t1 } = await timer.link("abandon-timer");
+    // Links last 1.5 s, not 0.3: opened right after they're made, they must still be valid on a runner that stalls. The
+    // timer fires 50 ms after opening, before the link expires; sweep() is the path that finds it after expiry.
+    const timer = bootLive((await fresh()).store, options({ abandonTimers: true, ttlSeconds: 1.5 }));
+    const { token: t1, expiresAt: e1 } = await timer.link("abandon-timer");
     await timer.ui.emit(t1, "opened");
-    await wait(450);
+    await untilExpired(e1);
     const byTimer = await until(() => abandonedOf(timer.ui, "abandon-timer"), (a) => a.length > 0);
-    const swept = bootLive((await fresh()).store, options());
-    const { token: t2 } = await swept.link("abandon-sweep");
+    const swept = bootLive((await fresh()).store, options({ ttlSeconds: 1.5 }));
+    const { token: t2, expiresAt: e2 } = await swept.link("abandon-sweep");
     await swept.ui.emit(t2, "opened");
-    await wait(450);
+    await untilExpired(e2);
     assert.equal((await swept.ui.sweep()).abandoned, 1, "sweep() finds the expired screen");
     assert.deepEqual(await abandonedOf(swept.ui, "abandon-sweep"), [{ wake: true, late: false }]);
     assert.deepEqual(byTimer, await abandonedOf(swept.ui, "abandon-sweep"), "both paths agree");
@@ -2557,10 +2561,10 @@ async function abandonScenarios(name: string, fresh: Fresh) {
 
   await check(`${name}: a screen left open before a restart is abandoned after it, even if its link expired meanwhile`, async () => {
     const { store, another } = await fresh();
-    const before = bootLive(store, options());
-    const { token } = await before.link("abandon-restart");
+    const before = bootLive(store, options({ ttlSeconds: 1.5 })); // opened right after it's made, on a runner that may stall (UIC-169)
+    const { token, expiresAt } = await before.link("abandon-restart");
     await before.ui.emit(token, "opened");
-    await wait(450); // the process was down: the link expired and the abandon time passed
+    await untilExpired(expiresAt); // the process was down: the link expired and the abandon time passed
     const after = bootLive(another(), options({ abandonTimers: true }));
     await after.ui.ready;
     assert.deepEqual(await until(() => abandonedOf(after.ui, "abandon-restart"), (a) => a.length > 0), [{ wake: true, late: false }]);
@@ -2646,9 +2650,14 @@ async function abandonScenarios(name: string, fresh: Fresh) {
 
   await check(`${name}: after a restart, screens already past their abandon time are checked one at a time, not all at once`, async () => {
     const { store, another } = await fresh();
-    const before = bootLive(store, options());
-    for (let i = 0; i < 8; i++) await before.ui.emit((await before.link(`backlog-${i}`)).token, "opened");
-    await wait(450);
+    const before = bootLive(store, options({ ttlSeconds: 1.5 })); // each opened right after it's made (UIC-169)
+    let last = "";
+    for (let i = 0; i < 8; i++) {
+      const { token, expiresAt } = await before.link(`backlog-${i}`);
+      await before.ui.emit(token, "opened");
+      last = expiresAt;
+    }
+    await untilExpired(last);
     let running = 0;
     let most = 0;
     const counted = new Proxy(slow(another(), 10), {
@@ -2684,7 +2693,7 @@ async function abandonScenarios(name: string, fresh: Fresh) {
         return p === "listEvents" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
       },
     }) as UiStore;
-    const s = bootLive(plain, options());
+    const s = bootLive(plain, options({ ttlSeconds: 60 })); // needs no expiry: a stalled runner mustn't reach it (UIC-169)
     const { token } = await s.link("no-find");
     await s.ui.emit(token, "opened");
     await wait(100);
@@ -2705,13 +2714,16 @@ async function abandonScenarios(name: string, fresh: Fresh) {
         return p === "listEvents" || p === "findEvent" ? (...args: unknown[]) => (reads++, v.apply(t, args)) : v.bind(t);
       },
     }) as UiStore;
-    const s = bootLive(counted, options());
+    // Links last 1.5 s, not 0.3: each is opened and finished right after it's made, on a runner that may stall.
+    const s = bootLive(counted, options({ ttlSeconds: 1.5 }));
+    let last = "";
     for (let i = 0; i < 3; i++) {
-      const { token } = await s.link(`done-${i}`);
+      const { token, expiresAt } = await s.link(`done-${i}`);
       await s.ui.emit(token, "opened");
       await s.ui.emit(token, "confirmed", {}); // finished, never completed: it stays `opened`
+      last = expiresAt;
     }
-    await wait(450);
+    await untilExpired(last);
     assert.equal((await s.ui.sweep()).abandoned, 0);
     reads = 0;
     assert.equal((await s.ui.sweep()).abandoned, 0);
@@ -2720,11 +2732,11 @@ async function abandonScenarios(name: string, fresh: Fresh) {
 
   await check(`${name}: a screen whose surface a later deploy removed is never judged abandoned: its contract is unknown`, async () => {
     const { store, another } = await fresh();
-    const before = bootLive(store, options());
-    const { token } = await before.link("removed-surface");
+    const before = bootLive(store, options({ ttlSeconds: 1.5 })); // opened right after it's made (UIC-169)
+    const { token, expiresAt } = await before.link("removed-surface");
     await before.ui.emit(token, "opened");
     await before.ui.emit(token, "confirmed", {}); // finished, never completed
-    await wait(450);
+    await untilExpired(expiresAt);
     // Another surface keeps abandon on, so the restart path runs too.
     const note = defineSurface({ name: "note", description: "A note", input: z.object({}), data: z.object({}), events: {} });
     const after = createUiCalling({ baseUrl: "https://ui.example.com", store: another(), abandonAfterMs: 50, surfaces: [implement(note, { resolve: async () => ({}), summarize: () => "A note." })] });
