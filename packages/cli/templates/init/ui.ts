@@ -21,6 +21,8 @@ export const ui = createUiCalling({
   deliverLinks: "__DELIVER__",
   // The business's time zone: times the agent reads are written in it (see moment.time() in summarize).
   timeZone: "__TIME_ZONE__",
+  // The language screens open in when a tool call passes no `locale` (the agent passes the user's own when it knows it).
+  defaultLocale: "__LOCALE__",
   // Wake the agent if a user opens a screen and does nothing for 10 minutes.
   abandonAfterMs: 10 * 60_000,
   onEvent: async (event) => {

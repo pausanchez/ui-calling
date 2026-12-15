@@ -137,7 +137,8 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
         }
         return c.json({ error: code, message: run.error.message }, code === "unknown_surface" ? 400 : code === "unexpected" ? 500 : 422);
       }
-      return c.json({ url: run.silent ? undefined : run.link.url, conversationId, toolResult: run.content });
+      // locale: the one the screen opens in, so the CLI can say it (the runtime's defaultLocale when none was passed).
+      return c.json({ url: run.silent ? undefined : run.link.url, locale: run.silent ? undefined : run.link.locale, conversationId, toolResult: run.content });
     });
     app.get("/dev/events/:conversationId", async (c) => {
       // The runtime's zone unless asked for another: the same clock the agent reads.
