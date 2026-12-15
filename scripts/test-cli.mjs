@@ -392,8 +392,22 @@ try {
       "vite.config.js": "import {\n  defineConfig,\n} from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
       "src/index.css": "body {}\n",
     });
-    run(multi, "init");
-    assert.doesNotMatch(read("init-vite-multiline-import", "vite.config.js"), /\{\nimport tailwindcss/);
+    assert.match(run(multi, "init"), /Add tailwindcss\(\) from @tailwindcss\/vite to the plugins in vite\.config\.js/);
+    assert.doesNotMatch(read("init-vite-multiline-import", "vite.config.js"), /tailwindcss/);
+    // A stylesheet in a subfolder: Tailwind and the tokens once each, however many runs.
+    const nested = project("init-vite-nested-css", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src/styles"], {
+      "vite.config.ts": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+      "src/main.tsx": "import './styles/main.css'\n",
+      "src/styles/main.css": "body {}\n",
+    });
+    run(nested, "init");
+    run(nested, "init");
+    assert.match(read("init-vite-nested-css", "src/styles/main.css"), /^@import "tailwindcss";\n@import "\.\.\/ui-calling\/tokens\.css";\nbody \{\}\n$/);
+    // A comment line starting with * isn't a reset.
+    const comment = project("init-next-css-comment", { dependencies: { next: "16" } }, ["app"], {
+      "app/globals.css": "/*\n* Site styles\n*/\nh1 { margin: 0 }\n",
+    });
+    assert.doesNotMatch(run(comment, "init"), /outside Tailwind's layers/);
     // A selector list starting with * is a reset too.
     const listReset = project("init-next-list-reset", { dependencies: { next: "16" } }, ["app"], {
       "app/globals.css": "*,\n*::before,\n*::after {\n  margin: 0;\n}\n",

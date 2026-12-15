@@ -469,10 +469,18 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
 }
 
 /** The CSS files a project's global styles usually live in: the usual places first, then any directly in src/, app/ or styles/. */
+/** The stylesheet src/main.tsx imports (create-vite's index.css, or one in a subfolder like src/styles/), if any. */
+function mainCss() {
+  const main = ["src/main.tsx", "src/main.jsx"].find((f) => existsSync(f));
+  const path = main && readFileSync(main, "utf8").match(/^import\s+["'](\.\.?\/[^"']+\.css)["'];?$/m)?.[1];
+  return path && join(dirname(main), path);
+}
+
 function globalCssFiles() {
+  const fromMain = mainCss();
   const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
   const nearby = ["src", "app", "styles"].flatMap((d) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".css")).map((f) => join(d, f)) : []));
-  return [...new Set([...known, ...nearby])].filter((f) => existsSync(f));
+  return [...new Set([...(fromMain ? [fromMain] : []), ...known, ...nearby])].filter((f) => existsSync(f));
 }
 const IMPORTS_TAILWIND = /@import\s+["']tailwindcss["']/;
 
@@ -498,9 +506,7 @@ function setUpTailwind({ framework, deps, pkg, done, todo }) {
 
   const changed = [];
   // The CSS: the one main.tsx imports (create-vite's index.css), Next's globals.css, React Router's app.css.
-  const main = ["src/main.tsx", "src/main.jsx"].find((f) => existsSync(f));
-  const fromMain = main && readFileSync(main, "utf8").match(/^import\s+["'](\.\/[^"']+\.css)["'];?$/m)?.[1];
-  const css = [fromMain && join(dirname(main), fromMain), ...(framework === "next" ? ["src/app/globals.css", "app/globals.css"] : framework === "react-router" ? ["app/app.css"] : ["src/index.css"])].find((f) => f && existsSync(f));
+  const css = [mainCss(), ...(framework === "next" ? ["src/app/globals.css", "app/globals.css"] : framework === "react-router" ? ["app/app.css"] : ["src/index.css"])].find((f) => f && existsSync(f));
   if (css) {
     const before = readFileSync(css, "utf8");
     writeFileSync(css, `@import "tailwindcss";\n${before}`);
@@ -508,7 +514,7 @@ function setUpTailwind({ framework, deps, pkg, done, todo }) {
     changed.push(css);
     // A stylesheet written without Tailwind has no layers, and unlayered rules beat Tailwind's utilities: create-next-app's
     // `* { padding: 0; margin: 0 }` zeroes the screens' px-4 and py-6. Also `*, *::before, *::after { … }`.
-    if (/^\*[^{]*\{[^}]*\b(padding|margin)\s*:/m.test(before)) {
+    if (/^\*[^{/]*\{[^}]*\b(padding|margin)\s*:/m.test(before)) {
       todo.push(`${css} has styles outside Tailwind's layers (* { padding: 0 }...), and those beat the screens' classes: wrap them in @layer base { ... } or delete them.`);
     }
   } else todo.push(`Add @import "tailwindcss"; at the top of the global CSS your app loads: the screens are styled with Tailwind.`);
