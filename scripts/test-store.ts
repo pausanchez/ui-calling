@@ -539,11 +539,14 @@ await check("identity: PIN and code verifiers check the linked customer and shar
   identity.setPin("C-9", "4821");
   assert.equal(identity.hasPin("C-9"), true);
   // Stored hashed: no column holds the PIN, and the hash is scrypt of the PIN with the row's own salt. (Searching the
-  // row for "4821" failed now and then: the random hex salt and hash contain it by chance, ~0.2% of runs, UIC-168.)
+  // row for "4821" failed now and then: the random hex salt and hash contain it by chance, ~0.14% of runs, UIC-168.)
   const pinRows = store.db.prepare("SELECT * FROM ui_pins").all() as { salt: string; hash: string }[];
   assert.equal(pinRows.length, 1);
   assert.ok(Object.values(pinRows[0]).every((v) => v !== "4821"), "stored hashed: no column is the PIN");
   assert.equal(pinRows[0].hash, scryptSync("4821", pinRows[0].salt, 32).toString("hex"), "stored hashed: scrypt with the row's salt");
+  identity.setPin("C-10", "4821");
+  const salts = (store.db.prepare("SELECT salt FROM ui_pins").all() as { salt: string }[]).map((r) => r.salt);
+  assert.equal(new Set(salts).size, 2, "each customer gets its own salt");
   assert.equal(await pin.check(who, "4821"), true);
   assert.equal(await pin.check({ ...who, subject: "wa:other" }, "4821"), false, "another chat isn't that customer");
   const delivered: string[] = [];
