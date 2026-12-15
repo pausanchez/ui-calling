@@ -338,7 +338,7 @@ try {
     assert.match(c, /^import \{ defineConfig, type Plugin \} from 'vite'$/m);
     assert.match(c, /plugins: \[react\(\), uiCallingApi\(\)\],/);
     // tsx straight from Node, its own process restarted on each change; stdin stays Vite's; nothing under Vitest.
-    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)[\s\S]*spawn\(process\.execPath, \[tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['ignore', 'inherit', 'inherit'\] \}\)[\s\S]*api\.on\('error'[\s\S]*taskkill[\s\S]*http\.once\('close'/);
+    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*let tsx: string\n\s*try \{\n\s*tsx = createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)\n\s*\} catch \{[\s\S]*npm install -D tsx[\s\S]*return\n\s*\}[\s\S]*spawn\(process\.execPath, \[tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['ignore', 'inherit', 'inherit'\] \}\)[\s\S]*api\.on\('error'[\s\S]*taskkill[\s\S]*for \(const sig of \['SIGINT', 'SIGHUP'\] as const\) process\.once\(sig, onSignal\)[\s\S]*http\.once\('close'[\s\S]*process\.off\(sig, onSignal\)/);
     assert.match(c, /\n\/\/ https:\/\/vite\.dev\/config\/\nexport default defineConfig/, "create-vite's comment stays on defineConfig");
     assert.doesNotMatch(c, /\n\n\n/, "no double blank lines");
   }

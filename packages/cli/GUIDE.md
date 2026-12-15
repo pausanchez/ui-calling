@@ -81,6 +81,7 @@ Vite has no server, so `init` adds a small Hono one and wires it in:
   - Each change to the server code restarts that process, so your runtime and your agent's `ui.onEvent` subscriptions start fresh, as under `dev:api`.
   - Vite keeps the keyboard (its shortcuts work), and under Vitest nothing starts.
   - The plugin needs create-vite's config: `import { defineConfig } from 'vite'` on one line, `export default defineConfig({`, and a one-line `plugins: [...]` at its top level. Otherwise `init` says to run `npm run dev:api` next to `npm run dev`.
+  - Before `tsx` is installed, Vite still serves the screens and warns that the API needs it.
   - If Vite is killed outright (`kill -9`), the API is left running on 8787: stop it before the next `npm run dev`.
 
 When a file isn't in create-vite's shape, `init` leaves it alone and lists the step under "Next". For production, serve Vite's `dist/` from the same Hono app, with every path that isn't `/api` falling back to `index.html`.
