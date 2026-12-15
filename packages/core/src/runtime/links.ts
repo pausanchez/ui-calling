@@ -3,6 +3,7 @@ import { UiCallingError, type UiSession } from "../types";
 import type { SurfaceImpl, Who } from "../runtime";
 import type { createAbandon } from "./abandon";
 import { eventFinder, type RuntimeContext } from "./context";
+import { throwForced } from "./dev";
 import type { createEmit } from "./emit";
 import type { createEvents } from "./events";
 import type { createLive } from "./live";
@@ -96,6 +97,7 @@ export function createLinks(
     const impl = impls.get(session.surface)!;
     let data;
     try {
+      throwForced(session);
       data = await impl.resolve(session.input as never, ctxOf(session));
     } catch (err) {
       const info = toErrorInfo(err);

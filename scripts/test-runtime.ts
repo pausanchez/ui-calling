@@ -714,6 +714,102 @@ await check("dev routes: open a screen for a test user and read what the agent w
   delete process.env.UI_CALLING_DEV_KEY;
 });
 
+await check("dev routes: a link in a forced state (expired, done) or with a forced failure (resolve, one event's handler), no user code (UIC-165)", async () => {
+  process.env.UI_CALLING_DEV_KEY = "test-dev-key-0123456789";
+  const headers = { "X-UI-Calling-Dev-Key": process.env.UI_CALLING_DEV_KEY };
+  const calls = { resolve: 0, book: 0, note: 0 };
+  const slot = defineSurface({
+    name: "slot",
+    description: "Books a slot.",
+    input: z.object({}),
+    data: z.object({ free: z.number() }),
+    events: {
+      book: event(z.object({ at: z.string() }), { describe: (p) => `Booked ${p.at}`, reasons: ["slot_taken", "calendar_down"] }),
+      note: event(z.object({ text: z.string() }), { describe: (p) => `Wrote ${p.text}` }),
+    },
+  });
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    surfaces: [
+      implement(slot, {
+        resolve: async () => (calls.resolve++, { free: 3 }),
+        summarize: (d) => `${d.free} free.`,
+        on: { book: async () => (calls.book++, { free: 2 }), note: async () => (calls.note++, undefined) },
+      }),
+    ],
+  });
+  const dev = uiCallingHandler(ui, { dev: true });
+  const http = uiCallingHandler(ui);
+  const ask = (body: Record<string, unknown>) => dev(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "slot", ...body }) }));
+  const linkWith = async (body: Record<string, unknown>) => {
+    const res = await ask(body);
+    assert.equal(res.status, 200, JSON.stringify(await res.clone().json()));
+    return token(((await res.json()) as { url: string }).url);
+  };
+  const load = (t: string) => http(new Request(`https://ui.example.com/api/ui/sessions/${t}`));
+  try {
+    // States the runtime controls.
+    const expired = await load(await linkWith({ state: "expired" }));
+    assert.equal(expired.status, 410);
+    assert.equal(((await expired.json()) as { error: string }).error, "expired");
+    const done = await load(await linkWith({ state: "completed" }));
+    assert.equal(((await done.json()) as { error: string }).error, "completed");
+
+    // resolve failing: the screen gets the SurfaceError resolve would throw, and the user's resolve doesn't run.
+    console.error = () => {};
+    const t = await linkWith({ fail: { reason: "calendar_down", retryable: true } });
+    const before = calls.resolve;
+    const down = await load(t);
+    console.error = quiet;
+    assert.equal(down.status, 502);
+    assert.deepEqual(await down.json(), { error: "upstream_error", message: "This screen couldn't load right now", retryable: true, reason: "calendar_down", surface: "slot", locale: "en" });
+    assert.equal(calls.resolve, before, "resolve didn't run");
+    // The agent reads it as it would a real one, and is told it was forced.
+    assert.match(formatEventsForAgent(await ui.events("dev:dev-user")), /calendar_down[^\n]*ui-calling link --fail/);
+
+    // One event's handler failing: the screen loads, that event is refused with its reason, the others work.
+    const e = await linkWith({ fail: { event: "book", reason: "slot_taken", refused: true } });
+    assert.equal((await load(e)).status, 200);
+    await assert.rejects(ui.emit(e, "book", { at: "9:00" }), { code: "refused", reason: "slot_taken" });
+    assert.equal(calls.book, 0, "the book handler didn't run");
+    await ui.emit(e, "note", { text: "hi" });
+    assert.equal(calls.note, 1);
+    // Not retryable unless asked: an outage that tells the screen to offer "try again".
+    const r = await linkWith({ fail: { event: "book", reason: "calendar_down", retryable: true } });
+    await assert.rejects(ui.emit(r, "book", { at: "9:00" }), (err: { reason?: string; retryable?: boolean; code?: string }) => err.reason === "calendar_down" && err.retryable === true && err.code === "upstream_error");
+
+    // Only what the contract has: an event it lacks, a reason that event doesn't list, a state that isn't one.
+    const bad = async (body: Record<string, unknown>, says: RegExp) => {
+      const res = await ask(body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.match(((await res.json()) as { message: string }).message, says);
+    };
+    await bad({ fail: { event: "cancel", reason: "x" } }, /No event "cancel" on slot\. Events: book, note/);
+    await bad({ fail: { event: "book", reason: "too_late" } }, /book fails with slot_taken or calendar_down, not too_late/);
+    await bad({ fail: { event: "note", reason: "x" } }, /note lists no reasons/);
+    await bad({ state: "lost" }, /"expired" or "completed"/);
+    await bad({ fail: { reason: "" } }, /a reason/);
+
+    // A plain link is untouched.
+    const plain = await linkWith({});
+    assert.equal((await load(plain)).status, 200);
+    await ui.emit(plain, "book", { at: "10:00" });
+    assert.equal(calls.book, 1);
+
+    // In production the runtime ignores a forced failure, even one stored on a session.
+    const f = await linkWith({ fail: { reason: "calendar_down" } });
+    process.env.NODE_ENV = "production";
+    try {
+      assert.equal((await load(f)).status, 200);
+    } finally {
+      delete process.env.NODE_ENV;
+    }
+  } finally {
+    console.error = quiet;
+    delete process.env.UI_CALLING_DEV_KEY;
+  }
+});
+
 await check("dev routes: Host: localhost isn't enough, only the key on this machine opens them (UIC-87)", async () => {
   // What a proxy that rewrites Host (Vite's short form), or anyone on the network typing the header, sends.
   const dev = uiCallingHandler(withFiles, { dev: true });
@@ -799,6 +895,21 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     assert.equal((await cli("events", "--url", url)).code, 0);
     assert.equal(readFileSync(file, "utf8").trim(), key, "the second run uses the same key");
     assert.deepEqual(sent, [key, key, key, key, key, key, key]);
+    // The screen's other states (UIC-165): forced on the link, said back, and checked against the contract.
+    const expired = await cli("link", "claim", "--url", url, "--state", "expired");
+    assert.equal(expired.code, 0, expired.out);
+    assert.match(expired.out, /Forced: this link opens past its expiry \(--state expired\)\./);
+    const down = await cli("link", "claim", "--url", url, "--fail", "photos_down", "--retryable");
+    assert.match(down.out, /Forced: on this link, resolve fails with photos_down \(retryable\), without running your code\. Development only\./);
+    const t = token(down.out.match(/http\S+\/s\/\S+/)![0]);
+    await assert.rejects(withFiles.open(t), (err: { reason?: string }) => err.reason === "photos_down");
+    const noReasons = await cli("link", "claim", "--url", url, "--fail", "photos-added:too_big");
+    assert.equal(noReasons.code, 1);
+    assert.match(noReasons.out, /photos_added lists no reasons in its contract/);
+    const alone = await cli("link", "claim", "--url", url, "--refused");
+    assert.equal(alone.code, 1);
+    assert.match(alone.out, /--retryable and --refused go with --fail/);
+    assert.match((await cli("link", "claim", "--url", url, "--state", "gone")).out, /"expired" or "completed", not "gone"/);
     // A redirect inside the dev server is followed with the key; one to another site never takes it along.
     let elsewhere = 0;
     const otherSite = createServer((_req, res) => (elsewhere++, void res.end()));

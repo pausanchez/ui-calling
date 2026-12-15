@@ -93,12 +93,30 @@ Events of type "error" mean something failed on the screen, usually a system beh
 
 An outage (the API is down, a timeout) is `upstream_error` (502), and can be `retryable`. A refusal (the slot filled up, the code was wrong) isn't an outage: throw it with `{ refused: true }` and the screen gets 422 `refused`, so your monitoring only alerts on real failures. The screen handles both the same way: by `reason`, with "try again" only when `retryable`.
 
+## Try each state
+
+With your dev server running, `link` opens the screen in each state with no code of yours. It works in development only, on that link only:
+
+```bash
+npx ui-calling link order-status order_id=A-1 --fail orders_api_unavailable --retryable   # resolve fails: the screen can't load
+npx ui-calling link shift-picker id=W-1 --fail book:slot_taken --refused                  # the book handler refuses
+npx ui-calling link shift-picker id=W-1 --state expired                                   # past its expiry
+npx ui-calling link shift-picker id=W-1 --state completed                                 # already done
+```
+
+- `--fail <reason>`: `resolve` throws `SurfaceError(reason)` instead of running.
+- `--fail <event>:<reason>`: that event's handler throws it, and other events run as usual. The reason must be one the event's `reasons` lists, since those are the ones the screen has messages for.
+- `--retryable`: the screen offers "try again", which fails again on this link.
+- `--refused`: 422 `refused` rather than 502 `upstream_error`.
+
+The agent reads the failure as it would a real one, with a note that `link --fail` forced it: `npx ui-calling events` shows what it would say. For a state that depends on your data (every slot taken, an order already returned), pass the input that produces it, or keep an outage switch in development as the demo does.
+
 ## Watch out
 
 - **The message goes to the agent as written.** No secrets, tokens or stack traces in it.
 - **`retryable` only when it can work:** a timeout or a 503 yes; "slot full" or "not returnable" no.
 - **Keep the user's work.** A failed submit in a [multistep form](multistep-form.md) keeps the saved draft; say "your return is saved, try again in a minute".
-- **Test it.** Give each third party an outage switch in development, as the demo does, and check that the agent's reply never claims success.
+- **Test it.** Open the screen with `link --fail` for each reason (above), and check that the agent's reply never claims success. For your own end-to-end tests, an outage switch per third party, as the demo has, covers the same states.
 
 ## In the ui-calling repo
 

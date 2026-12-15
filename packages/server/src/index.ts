@@ -115,9 +115,16 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
       await next();
     });
     app.post("/dev/links", async (c) => {
-      const body = await c.req.json<{ surface?: string; input?: Record<string, unknown>; subject?: string; conversationId?: string; locale?: string }>();
+      type Fail = { event?: string; reason: string; retryable?: boolean; refused?: boolean };
+      const body = await c.req.json<{ surface?: string; input?: Record<string, unknown>; subject?: string; conversationId?: string; locale?: string; state?: "expired" | "completed"; fail?: Fail }>();
       const spec = ui.tools().find((t) => t.name === body.surface || t.name.endsWith(`_${body.surface}`));
       if (!spec) return c.json({ error: "unknown_surface", message: `No surface "${body.surface}". Surfaces: ${ui.tools().map((t) => t.name).join(", ")}` }, 404);
+      // `link --state` and `--fail` (UIC-165): checked against the contract before a link is made.
+      const forced = body.state !== undefined || body.fail !== undefined;
+      if (forced) {
+        const problem = internal?.devProblem(spec.name, { state: body.state, fail: body.fail });
+        if (problem) return c.json({ error: "invalid_force", message: problem }, 400);
+      }
       const subject = body.subject ?? "dev-user";
       const conversationId = body.conversationId ?? `dev:${subject}`;
       // The CLI reads id=1 as a number: where the contract wants a string, give it one.
@@ -137,8 +144,9 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
         }
         return c.json({ error: code, message: run.error.message }, code === "unknown_surface" ? 400 : code === "unexpected" ? 500 : 422);
       }
+      if (forced && !run.silent) await internal!.devForce(run.link.sessionId, { state: body.state, fail: body.fail });
       // locale: the one the screen opens in, so the CLI can say it (the runtime's defaultLocale when none was passed).
-      return c.json({ url: run.silent ? undefined : run.link.url, locale: run.silent ? undefined : run.link.locale, conversationId, toolResult: run.content });
+      return c.json({ url: run.silent ? undefined : run.link.url, locale: run.silent ? undefined : run.link.locale, conversationId, toolResult: run.content, ...(forced && !run.silent ? { forced: true } : {}) });
     });
     app.get("/dev/events/:conversationId", async (c) => {
       // The runtime's zone unless asked for another: the same clock the agent reads.

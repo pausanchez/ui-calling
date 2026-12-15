@@ -1197,7 +1197,12 @@ const open = await handler(new Request(`http://localhost/api/ui/sessions/${token
 
 **Give tests their own database.** `store.ts` from `init` opens your dev database unless `UI_CALLING_DB` is set: set it to `":memory:"` (or a temp file) before your test imports `ui.ts`, so test runs never touch the dev server's links, drafts and linked accounts.
 
-To click through a screen by hand instead, use `npx ui-calling link <surface> key=value...` against your dev server; it uses the dev routes above.
+To click through a screen by hand instead, use `npx ui-calling link <surface> key=value...` against your dev server; it uses the dev routes above. To see its other states, without code of your own:
+- `--state expired` or `--state completed` opens the link past its expiry, or already done.
+- `--fail <reason>` makes `resolve` fail with that `SurfaceError`.
+- `--fail <event>:<reason>` makes that event's handler fail with it, and only accepts the reasons the event lists. Add `--retryable` or `--refused` as the real failure would.
+
+Each one applies to that link only, and in development only: the runtime ignores it when `NODE_ENV` is production. See `npx ui-calling guide third-party-failures`, "Try each state".
 
 Check three things: the outcome shows up in a `→ screen now shows` line, failures come back with the right `reason`, and `resolve` refuses data the `subject` doesn't own (call with someone else's ID and expect a `SurfaceError`). The error's `code` is a property, not part of the message: `await assert.rejects(ui.call(...), (e) => e.code === "shift_not_found")`. The link itself is a bearer token: anyone holding it can open it, so what protects the data is that scoping in `resolve`. The test checks a link closes too: `complete()` is `POST /sessions/:token/events` with `{ "type": "completed" }`, after which every request gets 410 `completed`.
 
@@ -1210,7 +1215,7 @@ Check three things: the outcome shows up in a `→ screen now shows` line, failu
 - [ ] The screen handles `loading`, `expired`, `completed`, `error` with `errorCode === "upstream_error"`, and a failed `emit` (by `reason`).
 - [ ] `complete()` is called when the user is done.
 - [ ] The screen does one job, works at 375px with one thumb, and shows the outcome before sending the user back to the chat.
-- [ ] You clicked through it with `npx ui-calling link`, and `npx ui-calling events` shows what you expect the agent to read.
+- [ ] You clicked through it with `npx ui-calling link`, and `npx ui-calling events` shows what you expect the agent to read, also for each reason it can fail with (`link --fail`).
 - [ ] An in-process test covers the outcome, a failure and a foreign `subject`.
 - [ ] Every user-facing string is in the messages object, in en and es.
 - [ ] The implementation is registered, the component is routed, and the typecheck passes.
