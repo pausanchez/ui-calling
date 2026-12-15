@@ -652,6 +652,29 @@ try {
     console.log(`checked    README: ${targets.length} links, the loop diagram's alt`);
   }
 
+  // npm READMEs (UIC-163): the two pages people land on from npm show the loop, the demo, the quickstart and the
+  // repo. npm resolves no relative path, so every link and image there is absolute, and each points at a real file.
+  {
+    const repo = "https://github.com/pausanchez/ui-calling";
+    const raw = "https://raw.githubusercontent.com/pausanchez/ui-calling/main/";
+    for (const dir of ["cli", "core"]) {
+      const md = readFileSync(join(root, "packages", dir, "README.md"), "utf8");
+      const prose = md.replace(/^```[\s\S]*?^```/gm, "");
+      const targets = [
+        ...[...prose.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]),
+        ...[...prose.matchAll(/\b(?:href|src|srcset)="([^"]+)"/g)].map((m) => m[1]),
+      ];
+      for (const target of targets) {
+        assert.match(target, /^https:\/\//, `packages/${dir}/README.md links to ${target}: npm needs absolute URLs`);
+        const local = target.startsWith(raw) ? target.slice(raw.length) : target.startsWith(`${repo}/blob/main/`) ? target.slice(`${repo}/blob/main/`.length) : null;
+        if (local) assert.ok(existsSync(join(root, local.split("#")[0])), `packages/${dir}/README.md links to ${local}, which doesn't exist`);
+      }
+      for (const [what, url] of [["the demo GIF", `${raw}docs/demo.gif`], ["the public demo", "https://ui-calling-try.vercel.app"], ["the quickstart", `${repo}/blob/main/docs/quickstart.md`], ["the repo", repo]])
+        assert.ok(targets.includes(url), `packages/${dir}/README.md shows ${what} (${url})`);
+    }
+    console.log("checked    npm READMEs: cli and core, absolute links to the GIF, demo, quickstart and repo");
+  }
+
   // Docs landing (UIC-77): the site builds, the home page has the landing and its script, and the SDK tabs (each
   // adapter README's snippet) import only names the package exports, as pinned in scripts/api.json.
   {
