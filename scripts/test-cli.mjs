@@ -668,6 +668,12 @@ try {
         assert.match(target, /^https:\/\//, `packages/${dir}/README.md links to ${target}: npm needs absolute URLs`);
         const local = target.startsWith(raw) ? target.slice(raw.length) : target.startsWith(`${repo}/blob/main/`) ? target.slice(`${repo}/blob/main/`.length) : null;
         if (local) assert.ok(existsSync(join(root, local.split("#")[0])), `packages/${dir}/README.md links to ${local}, which doesn't exist`);
+        // A link to the repo's front page with a #section points at a heading of README.md (GitHub's slugs).
+        if (target.startsWith(`${repo}#`)) {
+          const slug = (t) => t.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?\w+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
+          const headings = [...readFileSync(join(root, "README.md"), "utf8").replace(/^```[\s\S]*?^```/gm, "").matchAll(/^#{1,6} (.+)$/gm)].map(([, h]) => slug(h));
+          assert.ok(headings.includes(target.slice(repo.length + 1)), `packages/${dir}/README.md links to ${target}, which no heading of README.md has`);
+        }
       }
       for (const [what, url] of [["the demo GIF", `${raw}docs/demo.gif`], ["the public demo", "https://ui-calling-try.vercel.app"], ["the quickstart", `${repo}/blob/main/docs/quickstart.md`], ["the repo", repo]])
         assert.ok(targets.includes(url), `packages/${dir}/README.md shows ${what} (${url})`);
