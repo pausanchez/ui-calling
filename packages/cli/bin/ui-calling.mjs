@@ -630,13 +630,17 @@ function init() {
     console.error(`--time-zone is an IANA time zone like Europe/Madrid, not "${timeZone}"${flag("--time-zone") ? "" : ` (from ${runtime})`}.`);
     process.exit(1);
   }
-  // The language screens open in when the agent passes none: --locale, else this machine's (usually the product's).
-  // Only the language: the machine's region (es-ES) says where the developer is, not where the users are.
+  // The language screens open in when the agent passes none: --locale, else what ui.ts (or ui-calling.json) says, else
+  // this machine's (usually the product's). Only the language: the region (es-ES) says where the developer is, not
+  // where the users are. And only one the screens init and new write have texts for: on a German machine, "de" would
+  // mix English labels (their fallback) with German dates and <html lang="de">. Intl says "und" for an empty LANG.
   const machineLanguage = (Intl.DateTimeFormat().resolvedOptions().locale || "en").split("-")[0].toLowerCase();
-  const defaultLocale = flag("--locale", chosen("--locale") ?? raw?.defaultLocale ?? (/^[a-z]{2,3}$/.test(machineLanguage) ? machineLanguage : "en"));
+  const screenLanguages = ["en", "es"];
+  const localeSource = flag("--locale") ? "--locale" : chosen("--locale") ? runtime : raw?.defaultLocale ? CONFIG_FILE : null;
+  const defaultLocale = flag("--locale", chosen("--locale") ?? raw?.defaultLocale ?? (screenLanguages.includes(machineLanguage) ? machineLanguage : "en"));
   // The runtime's own rule for a tool call's locale: a typo would only fail when a screen opens; a quote would break ui.ts.
-  if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(defaultLocale)) {
-    console.error(`--locale is a language tag like es or pt-BR, not "${defaultLocale}"${flag("--locale") ? "" : ` (from ${runtime})`}.`);
+  if (typeof defaultLocale !== "string" || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(defaultLocale)) {
+    console.error(`--locale is a language tag like es or pt-BR, not "${defaultLocale}"${localeSource && localeSource !== "--locale" ? ` (from ${localeSource})` : ""}.`);
     process.exit(1);
   }
   // Every flag is checked before anything is written. Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
@@ -703,6 +707,9 @@ function init() {
   // A ui.ts from before init wrote defaultLocale: the runtime's default (English) applies until it has the line.
   const writtenLocale = readFileSync(runtime, "utf8").match(SETTINGS["--locale"][1])?.[3];
   if (writtenLocale) done.push(`screens in ${writtenLocale} when the agent passes no locale (defaultLocale in ${runtime}; --locale to change)`);
+  if (!localeSource && !screenLanguages.includes(machineLanguage) && machineLanguage !== "und" && /^[a-z]{2,3}$/.test(machineLanguage)) {
+    todo.push(`This machine's language is ${machineLanguage}, but the screens init and new write have texts in ${screenLanguages.join(" and ")} only: defaultLocale is ${defaultLocale}. Add ${machineLanguage} messages to your screens, then run init --locale ${machineLanguage}.`);
+  }
   else if (!flag("--locale")) todo.push(`Add defaultLocale: "${defaultLocale}" to createUiCalling in ${runtime}: without it, screens open in English when the agent passes no locale.`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
@@ -725,7 +732,7 @@ function init() {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> (it changes only that address), or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
 
-  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, deliver, timeZone, defaultLocale, store: storeFlag }, null, 2) + "\n");
+  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, deliver, timeZone, ...(writtenLocale ? { defaultLocale: writtenLocale } : {}), store: storeFlag }, null, 2) + "\n");
   console.log(`  write  ${CONFIG_FILE}`);
 
   // Point coding agents at the guide, in the instructions files they already read.
@@ -1024,7 +1031,12 @@ async function devCommand(which) {
   // may not have set. An older server doesn't say: print nothing then.
   if (typeof json.locale === "string") {
     const other = json.locale.split("-")[0] === "en" ? "es" : "en";
-    console.log(flag("--locale") ? `\nOpens in ${json.locale} (--locale).` : `\nOpens in ${json.locale} (defaultLocale in ui.ts); --locale ${other} for another.`);
+    // Where it comes from: ui.ts when it sets defaultLocale; a ui.ts from before init wrote it falls back to English.
+    const source = config?.runtime && existsSync(config.runtime) ? readFileSync(config.runtime, "utf8").match(SETTINGS["--locale"][1])?.[3] : undefined;
+    if (flag("--locale")) console.log(`\nOpens in ${json.locale} (--locale).`);
+    else if (config?.runtime && existsSync(config.runtime) && source === undefined) {
+      console.log(`\nOpens in ${json.locale} (${raw.runtime} sets no defaultLocale, so the runtime's English; npx ui-calling init --locale ${other} sets it).`);
+    } else console.log(`\nOpens in ${json.locale} (${source ? `defaultLocale in ${raw.runtime}` : "the runtime's defaultLocale"}); --locale ${other} for another.`);
   }
   if (moved) {
     console.log(`\nNote: your app's baseUrl is ${linkUrl.origin}, but the dev server answered at ${answered.origin}. Links your agent sends will point at ${linkUrl.origin}: set PUBLIC_URL=${answered.origin}, or devUrl in ${CONFIG_FILE} and baseUrl in ui.ts.`);
@@ -1236,7 +1248,7 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     (default: the same for Next.js, server/ otherwise), --deliver button|message|sms,
                     --framework next|vite|react-router|other, --base-url (your dev address, e.g.
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
-                    --locale (screens' language when the agent passes none; default: this machine's, e.g. es),
+                    --locale (screens' language when the agent passes none; default: this machine's if en or es, else en),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)
                     Again later: --base-url, --time-zone, --locale or --deliver change only their own line of ui.ts
                     (and ui-calling.json); existing files are skipped. --force writes them again: files you changed are copied to

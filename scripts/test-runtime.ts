@@ -775,16 +775,24 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     const link = await cli("link", "claim", "--url", url);
     assert.equal(link.code, 0, link.out);
     assert.match(link.out, /\/s\//);
-    // It says which language the screen opens in, and how to change it (UIC-164): no --locale is the runtime's default.
-    assert.match(link.out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);
+    // It says which language the screen opens in, where that comes from, and how to change it (UIC-164).
+    assert.match(link.out, /Opens in en \(the runtime's defaultLocale\); --locale es for another\./, "no project here: no file to name");
     const es = await cli("link", "claim", "--url", url, "--locale", "es");
     assert.match(es.out, /Opens in es \(--locale\)\./);
+    // In a project, it names ui.ts when ui.ts sets it, and says so when it doesn't (a ui.ts from before init wrote it).
+    writeFileSync(join(home, "ui-calling.json"), JSON.stringify({ runtime: "ui.ts", devUrl: url }));
+    writeFileSync(join(home, "ui.ts"), 'export const ui = createUiCalling({\n  defaultLocale: "en",\n});\n');
+    assert.match((await cli("link", "claim")).out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);
+    writeFileSync(join(home, "ui.ts"), "export const ui = createUiCalling({});\n");
+    assert.match((await cli("link", "claim")).out, /Opens in en \(ui\.ts sets no defaultLocale, so the runtime's English; npx ui-calling init --locale es sets it\)\./);
+    rmSync(join(home, "ui-calling.json"));
+    rmSync(join(home, "ui.ts"));
     const key = readFileSync(file, "utf8").trim();
     assert.ok(key.length >= 32);
     if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600, "only this user reads it");
     assert.equal((await cli("events", "--url", url)).code, 0);
     assert.equal(readFileSync(file, "utf8").trim(), key, "the second run uses the same key");
-    assert.deepEqual(sent, [key, key, key]);
+    assert.deepEqual(sent, [key, key, key, key, key]);
     // A redirect inside the dev server is followed with the key; one to another site never takes it along.
     let elsewhere = 0;
     const otherSite = createServer((_req, res) => (elsewhere++, void res.end()));

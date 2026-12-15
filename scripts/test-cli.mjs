@@ -270,11 +270,34 @@ try {
     assert.match(fails(lang, "init", "--locale", "spanish!"), /--locale is a language tag like es or pt-BR/);
     assert.match(fails(lang, "init", "--locale", 'es"x'), /--locale/);
     assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "pt-BR",/, "a refused --locale changes nothing");
-    // A machine with no language set (the C locale of a CI runner or a container) gets English.
-    const plain = project("locale-plain", { dependencies: { next: "15" } }, ["app"]);
-    execFileSync("node", [cli, "init"], { cwd: plain, stdio: "pipe", env: machine("C") });
-    assert.match(read("locale-plain", "ui-calling/ui.ts"), /defaultLocale: "en",/);
-    console.log("generated  locale-init, locale-plain (defaultLocale from --locale or the machine)");
+    // A machine with no language set (the C locale of a CI runner or a container, or LANG set empty, which Intl
+    // reads as "und") gets English.
+    for (const [name, env] of [["locale-plain", machine("C")], ["locale-empty", { PATH: process.env.PATH, LANG: "" }]]) {
+      const dir = project(name, { dependencies: { next: "15" } }, ["app"]);
+      execFileSync("node", [cli, "init"], { cwd: dir, stdio: "pipe", env });
+      assert.match(read(name, "ui-calling/ui.ts"), /defaultLocale: "en",/, name);
+    }
+    // A machine language the generated screens have no texts for (they ship en and es) would mix English labels with
+    // German dates: English, and init says so. --locale takes it anyway, for when you add those messages.
+    const german = project("locale-german", { dependencies: { next: "15" } }, ["app"]);
+    const de = execFileSync("node", [cli, "init"], { cwd: german, stdio: "pipe", env: machine("de_DE.UTF-8") }).toString();
+    assert.match(read("locale-german", "ui-calling/ui.ts"), /defaultLocale: "en",/);
+    assert.match(de, /This machine's language is de, but the screens init and new write have texts in en and es only: defaultLocale is en\. Add de messages to your screens, then run init --locale de\./);
+    run(german, "init", "--locale", "de");
+    assert.match(read("locale-german", "ui-calling/ui.ts"), /defaultLocale: "de",/);
+    // A ui.ts from before init wrote defaultLocale: a to-do, and ui-calling.json doesn't claim a language ui.ts hasn't.
+    const older = project("locale-older", { dependencies: { next: "15" } }, ["app"]);
+    run(older, "init");
+    const strip = (file, re) => writeFileSync(join(older, file), readFileSync(join(older, file), "utf8").replace(re, ""));
+    strip("ui-calling/ui.ts", /\n  \/\/ The language screens open in[^\n]*\n  defaultLocale: "[^"]*",/);
+    strip("ui-calling.json", /\n  "defaultLocale": "[^"]*",/);
+    const again = execFileSync("node", [cli, "init"], { cwd: older, stdio: "pipe", env: machine("es_ES.UTF-8") }).toString();
+    assert.match(again, /Add defaultLocale: "es" to createUiCalling in ui-calling\/ui\.ts/);
+    assert.equal(JSON.parse(read("locale-older", "ui-calling.json")).defaultLocale, undefined, "ui-calling.json says what ui.ts says");
+    // A bad value names the file it came from.
+    writeFileSync(join(older, "ui-calling.json"), read("locale-older", "ui-calling.json").replace('"timeZone"', '"defaultLocale": "es-", "timeZone"'));
+    assert.match(fails(older, "init"), /not "es-" \(from ui-calling\.json\)/);
+    console.log("generated  locale-init, locale-plain, locale-empty, locale-german, locale-older (defaultLocale from --locale or the machine)");
   }
   // A port no address can have is refused too.
   assert.match(fails(kept, "init", "--base-url", "http://localhost:99999"), /--base-url/);
