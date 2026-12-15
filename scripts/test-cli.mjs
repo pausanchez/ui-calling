@@ -351,8 +351,8 @@ try {
     assert.match(out, /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
     assert.match(out, /Tailwind CSS v4 set up for the screens \(vite\.config\.ts, src\/index\.css\)/);
     assert.doesNotMatch(out, /Import the design tokens after Tailwind/, "no manual step left");
-    // Again: nothing twice.
-    run(bare, "init");
+    // Again, before installing: nothing twice, and the install line still has Tailwind (the CSS imports it already).
+    assert.match(run(bare, "init"), /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
     assert.equal(read("init-vite-no-tailwind", "vite.config.ts").match(/tailwindcss\(\)/g).length, 1);
     assert.equal(read("init-vite-no-tailwind", "src/index.css").match(/@import "tailwindcss"/g).length, 1);
 
@@ -372,8 +372,33 @@ try {
       "postcss.config.js": "module.exports = { plugins: { autoprefixer: {} } };\n",
     });
     const ownOut = run(ownPostcss, "init");
+    // PostCSS settings in package.json win over a config file, so init doesn't write one.
+    const pkgPostcss = project("init-next-pkg-postcss", { dependencies: { next: "16" }, postcss: { plugins: { autoprefixer: {} } } }, ["app"], { "app/globals.css": "body {}\n" });
+    assert.match(run(pkgPostcss, "init"), /Add "@tailwindcss\/postcss" to the plugins in package\.json \("postcss"\)/);
+    assert.ok(!existsSync(join(pkgPostcss, "postcss.config.mjs")));
     assert.equal(read("init-next-own-postcss", "postcss.config.js"), "module.exports = { plugins: { autoprefixer: {} } };\n");
     assert.match(ownOut, /Add "@tailwindcss\/postcss" to the plugins in postcss\.config\.js/);
+
+    // React Compiler's shape: the top-level list spans lines, and react()'s babel has a plugins list of its own. The
+    // plugin isn't put in babel's: a to-do instead.
+    const compiler = project("init-vite-compiler-tailwind", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.js": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nexport default defineConfig({\n  plugins: [\n    react({\n      babel: { plugins: [['babel-plugin-react-compiler']] },\n    }),\n  ],\n})\n",
+      "src/index.css": "body {}\n",
+    });
+    assert.match(run(compiler, "init"), /Add tailwindcss\(\) from @tailwindcss\/vite to the plugins in vite\.config\.js/);
+    assert.doesNotMatch(read("init-vite-compiler-tailwind", "vite.config.js"), /tailwindcss\(\)/);
+    // An import over several lines: the new one doesn't land inside its braces.
+    const multi = project("init-vite-multiline-import", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.js": "import {\n  defineConfig,\n} from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+      "src/index.css": "body {}\n",
+    });
+    run(multi, "init");
+    assert.doesNotMatch(read("init-vite-multiline-import", "vite.config.js"), /\{\nimport tailwindcss/);
+    // A selector list starting with * is a reset too.
+    const listReset = project("init-next-list-reset", { dependencies: { next: "16" } }, ["app"], {
+      "app/globals.css": "*,\n*::before,\n*::after {\n  margin: 0;\n}\n",
+    });
+    assert.match(run(listReset, "init"), /outside Tailwind's layers/);
 
     // Tailwind v3 has another setup (tailwind.config.js, @tailwind directives): left alone, with what to do.
     const v3 = project("init-next-tailwind-3", { dependencies: { next: "15" }, devDependencies: { tailwindcss: "^3.4.1" } }, ["app"], {
@@ -381,6 +406,8 @@ try {
     });
     const v3Out = run(v3, "init");
     assert.match(v3Out, /Tailwind CSS 3[^\n]*the screens need v4/);
+    const v3Major = project("init-next-tailwind-3-major", { dependencies: { next: "15" }, devDependencies: { tailwindcss: "^3" } }, ["app"], { "app/globals.css": "body {}\n" });
+    assert.match(run(v3Major, "init"), /Tailwind CSS 3 is installed \(\^3\)/);
     assert.doesNotMatch(read("init-next-tailwind-3", "app/globals.css"), /@import "tailwindcss"/);
     assert.ok(!existsSync(join(v3, "postcss.config.mjs")));
 
