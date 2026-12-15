@@ -120,9 +120,15 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
       const spec = ui.tools().find((t) => t.name === body.surface || t.name.endsWith(`_${body.surface}`));
       if (!spec) return c.json({ error: "unknown_surface", message: `No surface "${body.surface}". Surfaces: ${ui.tools().map((t) => t.name).join(", ")}` }, 404);
       // `link --state` and `--fail` (UIC-165): checked against the contract before a link is made.
-      const forced = body.state !== undefined || body.fail !== undefined;
+      // A null from a raw call is no force at all.
+      const force = { state: body.state ?? undefined, fail: body.fail ?? undefined };
+      const forced = force.state !== undefined || force.fail !== undefined;
       if (forced) {
-        const problem = internal?.devProblem(spec.name, { state: body.state, fail: body.fail });
+        // A core from before UIC-165 under this server: say so before a link is made.
+        if (typeof internal?.devProblem !== "function" || typeof internal.devForce !== "function") {
+          return c.json({ error: "not_supported", message: "This @ui-calling/core can't force a state or a failure. Update @ui-calling/core to the version of @ui-calling/server." }, 501);
+        }
+        const problem = internal.devProblem(spec.name, force);
         if (problem) return c.json({ error: "invalid_force", message: problem }, 400);
       }
       const subject = body.subject ?? "dev-user";
@@ -144,7 +150,7 @@ export function uiCallingRoutes(ui: UiCalling, opts: RouteOptions = {}) {
         }
         return c.json({ error: code, message: run.error.message }, code === "unknown_surface" ? 400 : code === "unexpected" ? 500 : 422);
       }
-      if (forced && !run.silent) await internal!.devForce(run.link.sessionId, { state: body.state, fail: body.fail });
+      if (forced && !run.silent) await internal!.devForce(run.link.sessionId, force);
       // locale: the one the screen opens in, so the CLI can say it (the runtime's defaultLocale when none was passed).
       return c.json({ url: run.silent ? undefined : run.link.url, locale: run.silent ? undefined : run.link.locale, conversationId, toolResult: run.content, ...(forced && !run.silent ? { forced: true } : {}) });
     });

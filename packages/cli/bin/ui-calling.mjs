@@ -993,10 +993,21 @@ async function devCommand(which) {
     }),
   );
   // --state and --fail (UIC-165): the screen's other states, forced by the runtime on this link only.
+  for (const name of ["--state", "--fail"]) {
+    const at = rest.indexOf(name);
+    if (at !== -1 && (rest[at + 1] === undefined || rest[at + 1].startsWith("--"))) {
+      console.error(`${name} needs a value: ${name === "--state" ? "--state expired or --state completed" : "--fail <reason> or --fail <event>:<reason>"}.`);
+      process.exit(1);
+    }
+  }
   const state = flag("--state");
   const failArg = flag("--fail");
   if ((rest.includes("--retryable") || rest.includes("--refused")) && !failArg) {
     console.error("--retryable and --refused go with --fail <reason> or --fail <event>:<reason>.");
+    process.exit(1);
+  }
+  if (rest.includes("--retryable") && rest.includes("--refused")) {
+    console.error("--retryable or --refused, not both: a refusal (slot taken, wrong code) doesn't work on a second try.");
     process.exit(1);
   }
   const fail = failArg && (() => {

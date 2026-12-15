@@ -790,6 +790,19 @@ await check("dev routes: a link in a forced state (expired, done) or with a forc
     await bad({ state: "lost" }, /"expired" or "completed"/);
     await bad({ fail: { reason: "" } }, /a reason/);
 
+    // A null from a raw call is no force at all, and isn't answered as one.
+    const nul = await ask({ fail: null, state: null });
+    assert.equal(nul.status, 200);
+    assert.equal(((await nul.json()) as { forced?: boolean }).forced, undefined);
+    // A core from before UIC-165 under this server: said, before any link is made, rather than a 500.
+    const sessions = (await ui.events("dev:dev-user")).length;
+    const INTERNAL = Symbol.for("ui-calling.internal");
+    const old = Object.create(ui, { [INTERNAL]: { value: { ...(ui as never as Record<symbol, object>)[INTERNAL], devProblem: undefined, devForce: undefined } } }) as typeof ui;
+    const skew = await uiCallingHandler(old, { dev: true })(new Request("http://localhost:3000/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "slot", state: "expired" }) }));
+    assert.equal(skew.status, 501);
+    assert.match(((await skew.json()) as { message: string }).message, /Update @ui-calling\/core/);
+    assert.equal((await ui.events("dev:dev-user")).length, sessions, "no link was made");
+
     // A plain link is untouched.
     const plain = await linkWith({});
     assert.equal((await load(plain)).status, 200);
@@ -910,6 +923,12 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     assert.equal(alone.code, 1);
     assert.match(alone.out, /--retryable and --refused go with --fail/);
     assert.match((await cli("link", "claim", "--url", url, "--state", "gone")).out, /"expired" or "completed", not "gone"/);
+    // A flag where a value goes, and a refusal that offers "try again": said, not sent.
+    for (const args of [["--fail", "--retryable"], ["--state"], ["--fail", "x", "--retryable", "--refused"]]) {
+      const r = await cli("link", "claim", "--url", url, ...args);
+      assert.equal(r.code, 1, args.join(" "));
+      assert.match(r.out, /needs a value|not both/, args.join(" "));
+    }
     // A redirect inside the dev server is followed with the key; one to another site never takes it along.
     let elsewhere = 0;
     const otherSite = createServer((_req, res) => (elsewhere++, void res.end()));
