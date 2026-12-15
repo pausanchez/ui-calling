@@ -1,6 +1,7 @@
 // The UiStore contract, run against every store, plus what persistence is for: surviving a restart.
 // Run: npx tsx scripts/test-store.ts
 import assert from "node:assert/strict";
+import { scryptSync } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -537,7 +538,12 @@ await check("identity: PIN and code verifiers check the linked customer and shar
   assert.throws(() => identity.setPin("C-9", "12"), /4 to 8 digits/);
   identity.setPin("C-9", "4821");
   assert.equal(identity.hasPin("C-9"), true);
-  assert.notEqual(JSON.stringify(store.db.prepare("SELECT * FROM ui_pins").all()).includes("4821"), true, "stored hashed");
+  // Stored hashed: no column holds the PIN, and the hash is scrypt of the PIN with the row's own salt. (Searching the
+  // row for "4821" failed now and then: the random hex salt and hash contain it by chance, ~0.2% of runs, UIC-168.)
+  const pinRows = store.db.prepare("SELECT * FROM ui_pins").all() as { salt: string; hash: string }[];
+  assert.equal(pinRows.length, 1);
+  assert.ok(Object.values(pinRows[0]).every((v) => v !== "4821"), "stored hashed: no column is the PIN");
+  assert.equal(pinRows[0].hash, scryptSync("4821", pinRows[0].salt, 32).toString("hex"), "stored hashed: scrypt with the row's salt");
   assert.equal(await pin.check(who, "4821"), true);
   assert.equal(await pin.check({ ...who, subject: "wa:other" }, "4821"), false, "another chat isn't that customer");
   const delivered: string[] = [];
