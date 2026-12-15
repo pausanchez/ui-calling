@@ -95,7 +95,7 @@ An outage (the API is down, a timeout) is `upstream_error` (502), and can be `re
 
 ## Try each state
 
-With your dev server running, `link` opens the screen in each state with no code of yours. It works in development only, on that link only:
+In your app, with its dev server running, `link` opens a screen in each state with no code of yours. It works in development only, on that link only. The commands below use the demo's surfaces to show the shape (a real input, an event and one of its `reasons`); the demo itself doesn't serve the dev routes `link` needs, so run them against your own surfaces, with a test user your `resolve` accepts (`--subject`, GUIDE.md "Click through it"):
 
 ```bash
 npx ui-calling link order-status order_id=A-1042 --fail orders_api_unavailable --retryable   # the screen can't load
