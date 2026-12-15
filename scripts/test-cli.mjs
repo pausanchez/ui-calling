@@ -335,6 +335,65 @@ try {
   assert.doesNotMatch(viteOut, /(?<!VITE_)UI_CALLING_PAGE_TITLE/);
   assert.match(viteOut, /npm install [^\n]*hono@\^5 /, "a hono major @ui-calling/server accepts, not latest");
   assert.doesNotMatch(viteOut, /isn't one @ui-calling\/server accepts/);
+  // Tailwind (UIC-166): the screens are styled with it, so a project without it gets it set up, not a step to find
+  // out about. Vite: the plugin in vite.config and the import in the CSS main.tsx loads; Next.js: PostCSS's plugin.
+  {
+    const bare = project("init-vite-no-tailwind", { scripts: { dev: "vite" }, devDependencies: { vite: "7", "@vitejs/plugin-react": "5" } }, ["src"], {
+      "vite.config.ts": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\n// https://vite.dev/config/\nexport default defineConfig({\n  plugins: [react()],\n})\n",
+      "src/main.tsx": "import { StrictMode } from 'react'\nimport { createRoot } from 'react-dom/client'\nimport './index.css'\nimport App from './App'\n\ncreateRoot(document.getElementById('root')!).render(\n  <StrictMode>\n    <App />\n  </StrictMode>,\n)\n",
+      "src/index.css": ":root {\n  font-family: system-ui;\n}\n",
+      "src/App.tsx": "export default function App() {\n  return <p>app</p>;\n}\n",
+    });
+    const out = run(bare, "init");
+    assert.match(read("init-vite-no-tailwind", "vite.config.ts"), /^import tailwindcss from '@tailwindcss\/vite'$/m);
+    assert.match(read("init-vite-no-tailwind", "vite.config.ts"), /plugins: \[react\(\), tailwindcss\(\)\],/);
+    assert.match(read("init-vite-no-tailwind", "src/index.css"), /^@import "tailwindcss";\n@import "\.\/ui-calling\/tokens\.css";\n/, "Tailwind first, then the tokens");
+    assert.match(out, /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
+    assert.match(out, /Tailwind CSS v4 set up for the screens \(vite\.config\.ts, src\/index\.css\)/);
+    assert.doesNotMatch(out, /Import the design tokens after Tailwind/, "no manual step left");
+    // Again: nothing twice.
+    run(bare, "init");
+    assert.equal(read("init-vite-no-tailwind", "vite.config.ts").match(/tailwindcss\(\)/g).length, 1);
+    assert.equal(read("init-vite-no-tailwind", "src/index.css").match(/@import "tailwindcss"/g).length, 1);
+
+    // create-next-app --no-tailwind: globals.css and no PostCSS config.
+    const plainNext = project("init-next-no-tailwind", { dependencies: { next: "16", react: "19" } }, ["app"], {
+      "app/globals.css": ":root {\n  --background: #ffffff;\n}\n\n* {\n  box-sizing: border-box;\n  padding: 0;\n  margin: 0;\n}\n",
+    });
+    const nextOut = run(plainNext, "init");
+    // create-next-app's reset sits outside Tailwind's layers, so it beats the screens' px-4, py-6…
+    assert.match(nextOut, /app\/globals\.css has styles outside Tailwind's layers \(\* \{ padding: 0 \}\.\.\.\)[^\n]*@layer base/);
+    assert.match(read("init-next-no-tailwind", "postcss.config.mjs"), /"@tailwindcss\/postcss": \{\}/);
+    assert.match(read("init-next-no-tailwind", "app/globals.css"), /^@import "tailwindcss";\n@import "\.\.\/ui-calling\/tokens\.css";\n/);
+    assert.match(nextOut, /npm install [^\n]*\btailwindcss @tailwindcss\/postcss\b/);
+    // A PostCSS config of its own is the project's: init says what to add instead of writing over it.
+    const ownPostcss = project("init-next-own-postcss", { dependencies: { next: "16" } }, ["app"], {
+      "app/globals.css": "body {}\n",
+      "postcss.config.js": "module.exports = { plugins: { autoprefixer: {} } };\n",
+    });
+    const ownOut = run(ownPostcss, "init");
+    assert.equal(read("init-next-own-postcss", "postcss.config.js"), "module.exports = { plugins: { autoprefixer: {} } };\n");
+    assert.match(ownOut, /Add "@tailwindcss\/postcss" to the plugins in postcss\.config\.js/);
+
+    // Tailwind v3 has another setup (tailwind.config.js, @tailwind directives): left alone, with what to do.
+    const v3 = project("init-next-tailwind-3", { dependencies: { next: "15" }, devDependencies: { tailwindcss: "^3.4.1" } }, ["app"], {
+      "app/globals.css": "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n",
+    });
+    const v3Out = run(v3, "init");
+    assert.match(v3Out, /Tailwind CSS 3[^\n]*the screens need v4/);
+    assert.doesNotMatch(read("init-next-tailwind-3", "app/globals.css"), /@import "tailwindcss"/);
+    assert.ok(!existsSync(join(v3, "postcss.config.mjs")));
+
+    // Already there (create-next-app's default): nothing added.
+    const has = project("init-next-has-tailwind", { dependencies: { next: "16" }, devDependencies: { tailwindcss: "^4", "@tailwindcss/postcss": "^4" } }, ["app"], {
+      "app/globals.css": '@import "tailwindcss";\n',
+      "postcss.config.mjs": 'const config = { plugins: { "@tailwindcss/postcss": {} } };\nexport default config;\n',
+    });
+    const hasOut = run(has, "init");
+    assert.doesNotMatch(hasOut, /outside Tailwind's layers/);
+    assert.doesNotMatch(hasOut, /Tailwind CSS v4 set up|npm install [^\n]*\btailwindcss\b/);
+    console.log("generated  init-vite-no-tailwind, init-next-no-tailwind, init-next-own-postcss, init-next-tailwind-3, init-next-has-tailwind");
+  }
   const oldHono = project("init-vite-old-hono", { scripts: { dev: "vite" }, dependencies: { hono: "^3.12.0" }, devDependencies: { vite: "7" } }, ["src"]);
   assert.match(run(oldHono, "init"), /Your hono \(\^3\.12\.0\) isn't one @ui-calling\/server accepts \(4\.13\+ or 5\.x\)[^\n]*npm install hono@\^5\n/);
   // Hono 4 below 4.13: npm nests a hono 5 under the server. The installed version counts, not the range.
