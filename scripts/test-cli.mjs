@@ -329,21 +329,18 @@ try {
     "tsconfig.json": '{\n  "files": [],\n  "references": [\n    { "path": "./tsconfig.app.json" },\n    { "path": "./tsconfig.node.json" }\n  ]\n}\n',
   });
   const viteOut = run(vite, "init");
-  // One `npm run dev` (UIC-167): a plugin in vite.config serves the API inside Vite's dev server (ssrLoadModule), so
-  // there's no second process. No proxy then: the API is on Vite's own address.
-  assert.match(viteOut, /npm run dev serves the API too \(uiCallingApi in vite\.config\.ts, from server\/app\.ts\)/);
+  // One `npm run dev` (UIC-167): a plugin in vite.config starts the API with Vite's dev server, and stops it with it.
+  assert.match(viteOut, /npm run dev starts the API too \(uiCallingApi in vite\.config\.ts\)/);
   assert.doesNotMatch(viteOut, /Run the API next to Vite/);
   {
     const c = read("init-vite", "vite.config.ts");
-    assert.match(c, /^import \{ getRequestListener \} from '@hono\/node-server'$/m);
+    assert.match(c, /^import \{ spawn, spawnSync \} from 'node:child_process'\nimport \{ createRequire \} from 'node:module'$/m);
     assert.match(c, /^import \{ defineConfig, type Plugin \} from 'vite'$/m);
-    assert.match(c, /^  plugins: \[react\(\), uiCallingApi\(\)\],$/m);
-    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*if \(process\.env\.VITEST\) return[\s\S]*process\.loadEnvFile\(\)[\s\S]*req\.url\?\.startsWith\('\/api\/'\)[\s\S]*server\.ssrLoadModule\('\/server\/app\.ts'\)[\s\S]*getRequestListener\(app\.fetch\)\(req, res\)/);
-    assert.doesNotMatch(c, /spawn|proxy/, "no second process, nothing to proxy");
+    assert.match(c, /plugins: \[react\(\), uiCallingApi\(\)\],/);
+    // tsx straight from Node, its own process restarted on each change; stdin stays Vite's; nothing under Vitest.
+    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)[\s\S]*spawn\(process\.execPath, \[tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['ignore', 'inherit', 'inherit'\] \}\)[\s\S]*api\.on\('error'[\s\S]*taskkill[\s\S]*http\.once\('close'/);
     assert.match(c, /\n\/\/ https:\/\/vite\.dev\/config\/\nexport default defineConfig/, "create-vite's comment stays on defineConfig");
     assert.doesNotMatch(c, /\n\n\n/, "no double blank lines");
-    assert.match(read("init-vite", "server/app.ts"), /export const app = new Hono/);
-    assert.match(read("init-vite", "server/index.ts"), /import \{ app \} from "\.\/app";\n[\s\S]*serve\(\{ fetch: app\.fetch/);
   }
   // Vite reads the tab title from VITE_UI_CALLING_PAGE_TITLE; the preview's tags go in index.html, which init doesn't touch.
   assert.match(viteOut, /VITE_UI_CALLING_PAGE_TITLE[^\n]*index\.html/);
@@ -370,8 +367,9 @@ try {
   assert.match(run(hono4Range, "init"), /Your hono \(~4\.12\.0\)[^\n]*hono@\^4\.13/);
   assert.match(read("init-vite", "server/ui.ts"), /http:\/\/localhost:5173/);
   assert.match(read("init-vite", "server/store.ts"), /\.ui-calling\/dev\.db/, "a clean install doesn't wipe the dev database");
-  assert.match(read("init-vite", "server/app.ts"), /from "\.\/ui"/);
+  assert.match(read("init-vite", "server/index.ts"), /from "\.\/ui"/);
   assert.ok(!read("init-vite", "src/ui-calling/surface-screen.tsx").includes("use client"), "no Next.js directive outside Next.js");
+  assert.match(read("init-vite", "vite.config.ts"), /proxy: \{ "\/api": \{ target: `http:\/\/localhost:\$\{process\.env\.API_PORT \?\? 8787\}`, changeOrigin: false \} \}/, "the API sees the Host the browser asked for");
   assert.match(read("init-vite", "src/main.tsx"), /import \{ surfaceRoute \} from "\.\/ui-calling\/surface-route";\n[\s\S]*\{surfaceRoute\(\) \?\? <App \/>\}/);
   assert.match(read("init-vite", "package.json"), /"dev:api": "tsx watch --env-file-if-exists=\.env server\/index\.ts"/);
   // `tsc -b` covers the server too.
@@ -382,38 +380,47 @@ try {
   assert.equal(viteConfig.devUrl, "http://localhost:5173");
   run(vite, "init"); // again: nothing patched twice
   assert.equal(read("init-vite", "src/main.tsx").match(/surfaceRoute/g)?.length, 2);
-  assert.equal(read("init-vite", "vite.config.ts").match(/proxy/g), null);
+  assert.equal(read("init-vite", "vite.config.ts").match(/proxy/g)?.length, 1);
   assert.equal(read("init-vite", "vite.config.ts").match(/uiCallingApi\(\)/g)?.length, 2, "defined once, used once");
-  assert.equal(read("init-vite", "vite.config.ts").match(/^import \{ getRequestListener \}/gm)?.length, 1);
+  assert.equal(read("init-vite", "vite.config.ts").match(/^import \{ spawn, spawnSync \}/gm)?.length, 1);
   {
-    // A project from an earlier init (the API in server/index.ts, proxied) keeps working as it was: two commands.
-    const older = project("init-vite-older", { scripts: { dev: "vite", "dev:api": "tsx watch server/index.ts" }, devDependencies: { vite: "7" } }, ["src", "server"], {
-      "server/index.ts": "// the whole API, serving on import\n",
+    // A project from an earlier init (proxy, no plugin) gets the plugin on the next run.
+    const older = project("init-vite-older", { scripts: { dev: "vite", "dev:api": "tsx watch server/index.ts" }, devDependencies: { vite: "7" } }, ["src"], {
       "vite.config.ts": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nexport default defineConfig({\n  // ui-calling: the screens call /api/ui, served by server/index.ts (npm run dev:api).\n  server: { proxy: { \"/api\": { target: `http://localhost:${process.env.API_PORT ?? 8787}`, changeOrigin: false } } },\n  plugins: [react()],\n})\n",
     });
-    assert.match(run(older, "init"), /Run the API next to Vite: npm run dev:api/);
-    assert.doesNotMatch(read("init-vite-older", "vite.config.ts"), /uiCallingApi/);
-    assert.ok(!existsSync(join(older, "server/app.ts")));
-    // --base-url on another port: Vite listens there.
-    const port = project("init-vite-5300", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
-      "vite.config.ts": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+    assert.match(run(older, "init"), /npm run dev starts the API too/);
+    assert.match(read("init-vite-older", "vite.config.ts"), /plugins: \[react\(\), uiCallingApi\(\)\]/);
+    // A config it can't patch: the two commands, as before.
+    const odd = project("init-vite-odd-config", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.ts": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nconst plugins = [react()]\nexport default defineConfig(() => ({ plugins }))\n",
     });
-    run(port, "init", "--base-url", "http://localhost:5300");
-    assert.match(read("init-vite-5300", "vite.config.ts"), /export default defineConfig\(\{\n  server: \{ port: 5300, strictPort: true \},\n  plugins: \[uiCallingApi\(\)\],/);
-    // Shapes it doesn't patch, falling back to the proxy and two commands: a list that isn't the config's own (Rollup's,
-    // on one line, before the top-level one), names the plugin brings, and a `$&` that a string replacement would expand.
+    // React Compiler's shape: the top-level list spans lines, and react()'s babel has a plugins list of its own.
+    const compiler = project("init-vite-compiler", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.js": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nexport default defineConfig({\n  plugins: [\n    react({\n      babel: { plugins: [['babel-plugin-react-compiler']] },\n    }),\n  ],\n})\n",
+    });
+    assert.match(run(compiler, "init"), /Run the API next to Vite/);
+    assert.doesNotMatch(read("init-vite-compiler", "vite.config.js"), /uiCallingApi/);
+    const oddOut = run(odd, "init");
+    assert.match(oddOut, /Run the API next to Vite: npm run dev:api \(and npm run dev\)/);
+    assert.doesNotMatch(read("init-vite-odd-config", "vite.config.ts"), /uiCallingApi/);
+    // Shapes it leaves alone: Rollup's plugins on one line before the config's own, names the plugin brings. And a `$&`
+    // in the config stays as written.
     const rollup = project("init-vite-rollup-plugins", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
       "vite.config.js": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  build: { rollupOptions: { plugins: [] } },\n  plugins: [],\n})\n",
     });
     assert.match(run(rollup, "init"), /Run the API next to Vite/);
     assert.doesNotMatch(read("init-vite-rollup-plugins", "vite.config.js"), /uiCallingApi/);
+    const own = project("init-vite-own-spawn", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.js": "import { spawn } from 'node:child_process'\nimport { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+    });
+    assert.match(run(own, "init"), /Run the API next to Vite/);
     const dollar = project("init-vite-dollar", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
       "vite.config.js": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [x('$&')],\n})\n",
     });
     run(dollar, "init");
     assert.match(read("init-vite-dollar", "vite.config.js"), /plugins: \[x\('\$&'\), uiCallingApi\(\)\]/);
     assert.doesNotMatch(read("init-vite-dollar", "vite.config.js"), /: Plugin/, "a .js config gets no types");
-    console.log("generated  init-vite-older, init-vite-5300, init-vite-rollup-plugins, init-vite-dollar, init-vite-compiler, init-vite-odd-config");
+    console.log("generated  init-vite-older, init-vite-odd-config, init-vite-compiler, init-vite-rollup-plugins, init-vite-own-spawn, init-vite-dollar");
   }
   run(vite, "new", "order-tracker");
   assert.match(read("init-vite", "server/order-tracker.server.ts"), /from "\.\.\/src\/ui-calling\/order-tracker\.surface"/);
@@ -434,7 +441,7 @@ try {
     "vite.config.ts": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
   });
   run(vitePort, "init", "--base-url", "http://localhost:5181");
-  assert.match(read("init-vite-port", "vite.config.ts"), /server: \{ port: 5181, strictPort: true \},\n  plugins: \[[^\n]*uiCallingApi\(\)\]/);
+  assert.match(read("init-vite-port", "vite.config.ts"), /server: \{ port: 5181, strictPort: true, proxy:/);
   console.log("generated  init-vite (+2 surfaces, +1 block), init-vite-port");
 
   // Postgres: installed, so init writes the Postgres store; the steps template uses its drafts the same way, and a
@@ -637,7 +644,7 @@ try {
   run(viteTs, "init");
   run(viteTs, "new", "order-tracker");
   assert.match(read("init-vite-ts-ext", "server/ui.ts"), /from "\.\/order-tracker\.server";/);
-  assert.match(read("init-vite-ts-ext", "server/app.ts"), /from "\.\/ui";/);
+  assert.match(read("init-vite-ts-ext", "server/index.ts"), /from "\.\/ui";/);
   // A workspace member with no tsconfig of its own, typechecked by the workspace root's bundler tsconfig (this repo's
   // apps/demo): no extensions, though it's "type": "module". A .ts suffix would fail that typecheck (TS5097).
   project("workspace", { workspaces: ["apps/*"] }, [], {

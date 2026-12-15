@@ -72,13 +72,16 @@ Run it in your project's root. It detects Next.js, Vite or React Router (with Ex
 
 ### Vite
 
-Vite has no server, so `init` adds a small Hono one and wires it in. `npm run dev` is the only command:
-- `server/app.ts`: the Hono app, serving `uiCallingRoutes(ui, { dev })` at `/api/ui`. Add your agent's routes (chat, webhook) next to it.
-- `vite.config`: `uiCallingApi()`, a plugin written into the config, has Vite's dev server answer `/api` with that app (loaded with `ssrLoadModule`, so a change to the server code applies on the next request, without a restart). It loads `.env` into `process.env` for the server code. Screens, the CLI and a phone through a tunnel reach the API at your Vite address. There's no second process, and under Vitest the plugin does nothing.
-- `server/index.ts`: the same app on its own port, 8787 (`API_PORT`): `npm run dev:api` (`tsx watch`, with `.env` loaded), and the start of your production server.
+Vite has no server, so `init` adds a small Hono one and wires it in:
+- `server/index.ts`: Hono on Node (`@hono/node-server`) serving `uiCallingRoutes(ui, { dev })` at `/api/ui`, on port 8787 (`API_PORT`). Add your agent's routes (chat, webhook) next to it.
+- `vite.config`: `server.proxy` sends `/api` to it, so screens, the CLI and a phone through a tunnel reach the API at your Vite address.
 - `src/main.tsx`: renders `{surfaceRoute() ?? <App />}`, so `/s/<token>` shows the screen and every other page your app. With a router, route `/s/:token` to `<SurfaceScreen token={token} />` instead.
-
-The plugin needs create-vite's config: `import { defineConfig } from 'vite'` on one line, `export default defineConfig({`, and a one-line `plugins: [...]` as its first `plugins`. Otherwise, and in a project from an earlier `init` (the whole API in `server/index.ts`), `init` proxies `/api` to port 8787 instead (`server.proxy`), and you run `npm run dev:api` next to `npm run dev`.
+- `package.json`: `npm run dev:api` (`tsx watch`, with `.env` loaded), to run the API alone.
+- `npm run dev` runs the API too. `init` adds `uiCallingApi()` to `vite.config`: when Vite serves (not on `vite build`), the plugin starts the API with `tsx watch` in a process of its own, and stops it when Vite stops or restarts.
+  - Each change to the server code restarts that process, so your runtime and your agent's `ui.onEvent` subscriptions start fresh, as under `dev:api`.
+  - Vite keeps the keyboard (its shortcuts work), and under Vitest nothing starts.
+  - The plugin needs create-vite's config: `import { defineConfig } from 'vite'` on one line, `export default defineConfig({`, and a one-line `plugins: [...]` at its top level. Otherwise `init` says to run `npm run dev:api` next to `npm run dev`.
+  - If Vite is killed outright (`kill -9`), the API is left running on 8787: stop it before the next `npm run dev`.
 
 When a file isn't in create-vite's shape, `init` leaves it alone and lists the step under "Next". For production, serve Vite's `dist/` from the same Hono app, with every path that isn't `/api` falling back to `index.html`.
 
