@@ -403,6 +403,14 @@ try {
     run(nested, "init");
     run(nested, "init");
     assert.match(read("init-vite-nested-css", "src/styles/main.css"), /^@import "tailwindcss";\n@import "\.\.\/ui-calling\/tokens\.css";\nbody \{\}\n$/);
+    // A stylesheet outside the project (a monorepo's shared one) is never edited: other apps load it too.
+    const mono = project("init-vite-shared-css", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
+      "vite.config.ts": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+      "src/main.tsx": "import '../../init-vite-shared-theme.css'\n",
+    });
+    writeFileSync(join(tmp, "init-vite-shared-theme.css"), "body {}\n");
+    run(mono, "init");
+    assert.equal(readFileSync(join(tmp, "init-vite-shared-theme.css"), "utf8"), "body {}\n");
     // A comment line starting with * isn't a reset.
     const comment = project("init-next-css-comment", { dependencies: { next: "16" } }, ["app"], {
       "app/globals.css": "/*\n* Site styles\n*/\nh1 { margin: 0 }\n",

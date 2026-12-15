@@ -468,14 +468,16 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
   }
 }
 
-/** The CSS files a project's global styles usually live in: the usual places first, then any directly in src/, app/ or styles/. */
 /** The stylesheet src/main.tsx imports (create-vite's index.css, or one in a subfolder like src/styles/), if any. */
 function mainCss() {
   const main = ["src/main.tsx", "src/main.jsx"].find((f) => existsSync(f));
   const path = main && readFileSync(main, "utf8").match(/^import\s+["'](\.\.?\/[^"']+\.css)["'];?$/m)?.[1];
-  return path && join(dirname(main), path);
+  const file = path && join(dirname(main), path);
+  // Only inside the project: a monorepo's shared stylesheet is loaded by other apps too.
+  return file && !relative(".", file).startsWith("..") ? file : undefined;
 }
 
+/** The CSS files a project's global styles usually live in: the usual places first, then any directly in src/, app/ or styles/. */
 function globalCssFiles() {
   const fromMain = mainCss();
   const known = ["src/app/globals.css", "app/globals.css", "app/app.css", "app/tailwind.css", "src/index.css", "src/styles.css", "src/globals.css", "styles/globals.css", "src/App.css"];
