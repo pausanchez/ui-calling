@@ -31,7 +31,7 @@ npx ui-calling new shift-picker
 | Framework | API (what the screen talks to) | Screen route |
 |---|---|---|
 | Next.js | `app/api/ui/[...path]/route.ts` | `app/s/[token]/page.tsx` |
-| Vite | A small Hono server in `server/index.ts` (port 8787, `npm run dev:api`), with `/api` proxied to it | `/s/:token`, rendered from `src/main.tsx` |
+| Vite | A small Hono server in `server/index.ts` (port 8787), started by `npm run dev` with `/api` proxied to it | `/s/:token`, rendered from `src/main.tsx` |
 | React Router 7 and 8 | `app/routes/api.ui.ts`, a resource route | `app/routes/s.$token.tsx` |
 | Express, Fastify, Koa | You mount `uiCallingNodeHandler` before your body parser; `init` prints the lines | You route `/s/:token` to `<SurfaceScreen>` |
 

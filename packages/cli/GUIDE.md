@@ -76,7 +76,7 @@ Vite has no server, so `init` adds a small Hono one and wires it in:
 - `server/index.ts`: Hono on Node (`@hono/node-server`) serving `uiCallingRoutes(ui, { dev })` at `/api/ui`, on port 8787 (`API_PORT`). Add your agent's routes (chat, webhook) next to it.
 - `vite.config`: `server.proxy` sends `/api` to it, so screens, the CLI and a phone through a tunnel reach the API at your Vite address.
 - `src/main.tsx`: renders `{surfaceRoute() ?? <App />}`, so `/s/<token>` shows the screen and every other page your app. With a router, route `/s/:token` to `<SurfaceScreen token={token} />` instead.
-- `package.json`: `npm run dev:api` (`tsx watch`, with `.env` loaded). Run it next to `npm run dev`.
+- `package.json`: `npm run dev:api` (`tsx watch`, with `.env` loaded). `npm run dev` starts it too: `init` adds `uiCallingApi()` to `vite.config`, a plugin that runs `dev:api` with Vite's dev server (not `vite build`) and stops it when Vite stops. When the config doesn't have create-vite's shape (a one-line `plugins: [...]`), `init` says to run both instead.
 
 When a file isn't in create-vite's shape, `init` leaves it alone and lists the step under "Next". For production, serve Vite's `dist/` from the same Hono app, with every path that isn't `/api` falling back to `index.html`.
 

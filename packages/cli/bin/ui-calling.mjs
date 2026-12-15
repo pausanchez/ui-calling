@@ -413,6 +413,68 @@ function allowTunnelInNextDev(done) {
  * the screen on /s/:token. Each step that can't be done safely on your files becomes a line in "Next" instead.
  */
 const API_PORT = 8787;
+/**
+ * Adds uiCallingApi() to a Vite config: in `vite` (not `vite build`), it runs dev:api with the project's package
+ * manager and stops it when the dev server closes (also when Vite restarts on a config change). True when the config
+ * has it after the call.
+ */
+function addApiPlugin(config) {
+  const c = readFileSync(config, "utf8");
+  if (c.includes("function uiCallingApi(")) return true;
+  // The config's own plugins: the first `plugins: [` in the file, on one line, with no array inside (React Compiler's
+  // `babel: { plugins: [...] }` is react()'s, further down when the top-level list spans lines).
+  const plugins = c.match(/plugins:\s*\[([^[\]\n]*)\]/);
+  if (plugins && plugins.index !== c.search(/plugins:\s*\[/)) return false;
+  const viteImport = c.match(/^import \{ ([^}]*)\} from (["'])vite\2;?$/m);
+  if (!plugins || !viteImport || !/\bdefineConfig\b/.test(viteImport[1])) return false;
+  const q = viteImport[2];
+  const semi = viteImport[0].endsWith(";") ? ";" : "";
+  const run = existsSync("pnpm-lock.yaml") ? "pnpm" : existsSync("yarn.lock") ? "yarn" : existsSync("bun.lockb") || existsSync("bun.lock") ? "bun" : "npm";
+  const names = viteImport[1].split(",").map((n) => n.trim()).filter(Boolean);
+  const typed = names.some((n) => /^(type\s+)?Plugin$/.test(n)) ? names : [...names, "type Plugin"];
+  const ts = /\.m?ts$/.test(config);
+  const fn = [
+    `// ui-calling: \`npm run dev\` also starts the API (npm run dev:api), and stops it with Vite.`,
+    `function uiCallingApi()${ts ? ": Plugin" : ""} {`,
+    `  return {`,
+    `    name: ${q}ui-calling-api${q},`,
+    `    apply: ${q}serve${q},`,
+    `    configureServer(server) {`,
+    `      // Its own process group, so stopping it stops tsx watch and the server under npm too.`,
+    `      const windows = process.platform === ${q}win32${q}${semi}`,
+    `      const api = spawn(${q}${run}${q}, [${q}run${q}, ${q}dev:api${q}], { stdio: ${q}inherit${q}, shell: windows, detached: !windows })${semi}`,
+    `      const stop = () => {`,
+    `        if (api.exitCode !== null || !api.pid) return${semi}`,
+    `        try {`,
+    `          if (windows) spawnSync(${q}taskkill${q}, [${q}/pid${q}, String(api.pid), ${q}/T${q}, ${q}/F${q}])${semi}`,
+    `          else process.kill(-api.pid, ${q}SIGTERM${q})${semi}`,
+    `        } catch {}`,
+    `      }${semi}`,
+    `      // Ctrl+C reaches Vite's group only, and Node exits on it without an exit event: stop the API, then exit.`,
+    `      const quit = () => (stop(), process.exit(130))${semi}`,
+    `      process.once(${q}exit${q}, stop)${semi}`,
+    `      process.once(${q}SIGINT${q}, quit)${semi}`,
+    `      process.once(${q}SIGHUP${q}, quit)${semi}`,
+    `      // Vite restarting on a config change: this API goes, and the new server starts its own.`,
+    `      server.httpServer?.once(${q}close${q}, () => {`,
+    `        stop()${semi}`,
+    `        process.off(${q}exit${q}, stop).off(${q}SIGINT${q}, quit).off(${q}SIGHUP${q}, quit)${semi}`,
+    `      })${semi}`,
+    `    },`,
+    `  }${semi}`,
+    `}`,
+    ``,
+  ].join("\n");
+  const inner = plugins[1].trim().replace(/,$/, "");
+  let next = c.replace(plugins[0], `plugins: [${inner ? `${inner}, ` : ""}uiCallingApi()]`);
+  next = next.replace(viteImport[0], `import { spawn, spawnSync } from ${q}node:child_process${q}${semi}\nimport { ${(ts ? typed : names).join(", ")} } from ${q}vite${q}${semi}`);
+  next = next.replace(/\n((?:\/\/ https:\/\/vite\.dev\/config\/\n)?export default defineConfig)/, `\n${fn}\n$1`);
+  if (!next.includes("function uiCallingApi(")) return false;
+  writeFileSync(config, next);
+  console.log(`  update ${config}`);
+  return true;
+}
+
 function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl }) {
   const serverEntry = join(serverLib, "index.ts");
   write(serverEntry, fill("vite-server.ts", { __UI_IMPORT__: importPath(serverEntry, runtime), __API_PORT__: String(API_PORT) }));
@@ -452,6 +514,11 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
     todo.push(`In vite.config, proxy "/api" to http://localhost:${API_PORT} with changeOrigin: false (server.proxy; the API's port is API_PORT, default ${API_PORT}), so the screens reach the API.`);
   }
 
+  // One `npm run dev` (UIC-167): a plugin starts dev:api with Vite's dev server and stops it with it. Written into the
+  // config, not imported from a package: it's ten lines the project owns. Needs a one-line `plugins: [...]`.
+  const apiInConfig = config && addApiPlugin(config);
+  if (apiInConfig) done.push(`npm run dev starts the API too (uiCallingApi in ${config})`);
+
   // create-vite's main.tsx renders <App />: show the screen instead on /s/:token.
   const main = ["src/main.tsx", "src/main.jsx"].find((f) => existsSync(f));
   const m = main && readFileSync(main, "utf8");
@@ -466,6 +533,7 @@ function setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl })
   } else if (!m?.includes("surfaceRoute")) {
     todo.push(`Render {surfaceRoute() ?? <App />} with surfaceRoute from ${route}, or route /s/:token to <SurfaceScreen token={token} /> from ${screen}.`);
   }
+  return Boolean(apiInConfig);
 }
 
 /**
@@ -695,7 +763,7 @@ function init() {
     done.push(`API routes at /api/ui (${route})`, `surface page at /s/[token] (${page})`);
     allowTunnelInNextDev(done);
   }
-  if (framework === "vite") setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl });
+  const viteApi = framework === "vite" && setUpVite({ lib, serverLib, runtime, screen, done, todo, pkg, devUrl });
   if (framework === "react-router") setUpReactRouter({ runtime, screen, done, todo });
   // Compared once the framework's own lines are back in (React Router's env loading), so a file you never edited
   // isn't counted as changed.
@@ -819,7 +887,7 @@ function init() {
   }
   if (tokensStep) steps.push(tokensStep);
   steps.push(...todo);
-  if (framework === "vite") steps.push(`Run the API next to Vite: npm run dev:api (and npm run dev). Vite proxies /api to it.`);
+  if (framework === "vite" && !viteApi) steps.push(`Run the API next to Vite: npm run dev:api (and npm run dev). Vite proxies /api to it.`);
   // The page reads its brand from env: without it, the link's preview in WhatsApp or iMessage has none (UIC-146).
   if (framework === "next" || framework === "react-router") {
     steps.push(
