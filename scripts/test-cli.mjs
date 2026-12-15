@@ -336,7 +336,7 @@ try {
     const c = read("init-vite", "vite.config.ts");
     assert.match(c, /^import \{ spawn, spawnSync \} from 'node:child_process'\nimport \{ createRequire \} from 'node:module'$/m);
     assert.match(c, /^import \{ defineConfig, type Plugin \} from 'vite'$/m);
-    assert.match(c, /plugins: \[react\(\), uiCallingApi\(\)\],/);
+    assert.match(c, /plugins: \[react\(\), uiCallingApi\(\)(, tailwindcss\(\))?\],/);
     // tsx straight from Node, its own process restarted on each change; stdin stays Vite's; nothing under Vitest.
     assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*let tsx: string\n\s*try \{\n\s*tsx = createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)\n\s*\} catch \{[\s\S]*npm install -D tsx[\s\S]*return\n\s*\}[\s\S]*spawn\(process\.execPath, \[tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['ignore', 'inherit', 'inherit'\] \}\)[\s\S]*api\.on\('error'[\s\S]*taskkill[\s\S]*for \(const sig of \['SIGINT', 'SIGHUP'\] as const\) process\.once\(sig, onSignal\)[\s\S]*http\.once\('close'[\s\S]*process\.off\(sig, onSignal\)/);
     assert.match(c, /\n\/\/ https:\/\/vite\.dev\/config\/\nexport default defineConfig/, "create-vite's comment stays on defineConfig");
@@ -358,7 +358,7 @@ try {
     });
     const out = run(bare, "init");
     assert.match(read("init-vite-no-tailwind", "vite.config.ts"), /^import tailwindcss from '@tailwindcss\/vite'$/m);
-    assert.match(read("init-vite-no-tailwind", "vite.config.ts"), /plugins: \[react\(\), tailwindcss\(\)\],/);
+    assert.match(read("init-vite-no-tailwind", "vite.config.ts"), /plugins: \[react\(\), (uiCallingApi\(\), )?tailwindcss\(\)\],/);
     assert.match(read("init-vite-no-tailwind", "src/index.css"), /^@import "tailwindcss";\n@import "\.\/ui-calling\/tokens\.css";\n/, "Tailwind first, then the tokens");
     assert.match(out, /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
     assert.match(out, /Tailwind CSS v4 set up for the screens \(vite\.config\.ts, src\/index\.css\)/);
@@ -497,7 +497,7 @@ try {
       "vite.config.ts": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nexport default defineConfig({\n  // ui-calling: the screens call /api/ui, served by server/index.ts (npm run dev:api).\n  server: { proxy: { \"/api\": { target: `http://localhost:${process.env.API_PORT ?? 8787}`, changeOrigin: false } } },\n  plugins: [react()],\n})\n",
     });
     assert.match(run(older, "init"), /npm run dev starts the API too/);
-    assert.match(read("init-vite-older", "vite.config.ts"), /plugins: \[react\(\), uiCallingApi\(\)\]/);
+    assert.match(read("init-vite-older", "vite.config.ts"), /plugins: \[react\(\), uiCallingApi\(\)(, tailwindcss\(\))?\]/);
     // A config it can't patch: the two commands, as before.
     const odd = project("init-vite-odd-config", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {
       "vite.config.ts": "import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nconst plugins = [react()]\nexport default defineConfig(() => ({ plugins }))\n",
