@@ -527,10 +527,11 @@ const SETTINGS = {
   "--base-url": ["baseUrl", /(baseUrl:\s*process\.env\.PUBLIC_URL\s*\?\?\s*)(["'])([^"'\n]*)\2/],
   "--deliver": ["deliverLinks", /(deliverLinks:\s*)(["'])([^"'\n]*)\2/],
   "--time-zone": ["timeZone", /(timeZone:\s*)(["'])([^"'\n]*)\2/],
+  "--locale": ["defaultLocale", /(defaultLocale:\s*)(["'])([^"'\n]*)\2/],
 };
 
 /**
- * `init --base-url/--deliver/--time-zone` on a project already set up: each flag given changes its own line of ui.ts
+ * `init --base-url/--deliver/--time-zone/--locale` on a project already set up: each flag given changes its own line of ui.ts
  * in place, and nothing else of yours. A line that isn't there any more (you rewrote it) is yours to edit.
  */
 function setInPlace(runtime, values, todo) {
@@ -629,6 +630,15 @@ function init() {
     console.error(`--time-zone is an IANA time zone like Europe/Madrid, not "${timeZone}"${flag("--time-zone") ? "" : ` (from ${runtime})`}.`);
     process.exit(1);
   }
+  // The language screens open in when the agent passes none: --locale, else this machine's (usually the product's).
+  // Only the language: the machine's region (es-ES) says where the developer is, not where the users are.
+  const machineLanguage = (Intl.DateTimeFormat().resolvedOptions().locale || "en").split("-")[0].toLowerCase();
+  const defaultLocale = flag("--locale", chosen("--locale") ?? raw?.defaultLocale ?? (/^[a-z]{2,3}$/.test(machineLanguage) ? machineLanguage : "en"));
+  // The runtime's own rule for a tool call's locale: a typo would only fail when a screen opens; a quote would break ui.ts.
+  if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(defaultLocale)) {
+    console.error(`--locale is a language tag like es or pt-BR, not "${defaultLocale}"${flag("--locale") ? "" : ` (from ${runtime})`}.`);
+    process.exit(1);
+  }
   // Every flag is checked before anything is written. Postgres with --store postgres, or when @ui-calling/postgres is installed without @ui-calling/sqlite: several
   // instances, serverless hosts. Both installed (everything, to try it): SQLite, which runs with no database.
   const storeFlag = flag("--store", raw?.store ?? (deps["@ui-calling/postgres"] && !deps["@ui-calling/sqlite"] ? "postgres" : "sqlite"));
@@ -643,13 +653,13 @@ function init() {
   // they're written over (a crash midway loses nothing); a copy is dropped at the end if the file came out the same.
   const registered = [runtime, screen].map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : undefined]);
   const copies = rewrite ? registered.filter(([, before]) => before !== undefined).map(([file, before]) => [file, before, backUp(file, before)]) : [];
-  write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone) }), { backup: false });
+  write(runtime, fill("ui.ts", { __BASE_URL__: literal(devUrl), __DELIVER__: deliver, __TIME_ZONE__: literal(timeZone), __LOCALE__: defaultLocale }), { backup: false });
   // "use client" is a Next.js directive: elsewhere it only reads as if this were Next-only.
   write(screen, framework === "next" ? fill("surface-screen.tsx", {}) : fill("surface-screen.tsx", {}).replace(/^"use client";\n/, ""), { backup: false });
   if (rewrite) {
     for (const [file, before] of registered) if (before !== undefined) keepRegistrations(file, before);
   } else if (previous) {
-    setInPlace(runtime, { baseUrl: literal(devUrl), deliverLinks: deliver, timeZone: literal(timeZone) }, todo);
+    setInPlace(runtime, { baseUrl: literal(devUrl), deliverLinks: deliver, timeZone: literal(timeZone), defaultLocale }, todo);
     // Vite's port was written into vite.config at the first init; a later one leaves your vite.config alone.
     if (framework === "vite" && baseUrlFlag && raw?.devUrl && new URL(devUrl).port !== new URL(raw.devUrl).port) {
       todo.push(`Make Vite listen on ${devUrl}: server.port in vite.config (and strictPort: true).`);
@@ -690,6 +700,10 @@ function init() {
     else dropBackup(copyTo);
   }
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
+  // A ui.ts from before init wrote defaultLocale: the runtime's default (English) applies until it has the line.
+  const writtenLocale = readFileSync(runtime, "utf8").match(SETTINGS["--locale"][1])?.[3];
+  if (writtenLocale) done.push(`screens in ${writtenLocale} when the agent passes no locale (defaultLocale in ${runtime}; --locale to change)`);
+  else if (!flag("--locale")) todo.push(`Add defaultLocale: "${defaultLocale}" to createUiCalling in ${runtime}: without it, screens open in English when the agent passes no locale.`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
   if (importStyle === "ts" && !tsconfig) {
@@ -711,7 +725,7 @@ function init() {
     todo.push(`Links and \`ui-calling link\` assume your dev server is at ${devUrl}. If it isn't, run init again with --base-url http://localhost:<port> (it changes only that address), or edit devUrl in ${CONFIG_FILE} and baseUrl in ${runtime}.`);
   }
 
-  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, deliver, timeZone, store: storeFlag }, null, 2) + "\n");
+  writeFileSync(CONFIG_FILE, JSON.stringify({ framework, runtime, screen, surfacesDir: lib, serverDir: serverLib, devUrl, deliver, timeZone, defaultLocale, store: storeFlag }, null, 2) + "\n");
   console.log(`  write  ${CONFIG_FILE}`);
 
   // Point coding agents at the guide, in the instructions files they already read.
@@ -1006,6 +1020,12 @@ async function devCommand(which) {
     } catch {}
   })();
   if (seen) console.log(`\nThe agent reads: ${seen}`);
+  // The language the screen opened in (UIC-164): without --locale it's defaultLocale in ui.ts, which a Spanish project
+  // may not have set. An older server doesn't say: print nothing then.
+  if (typeof json.locale === "string") {
+    const other = json.locale.split("-")[0] === "en" ? "es" : "en";
+    console.log(flag("--locale") ? `\nOpens in ${json.locale} (--locale).` : `\nOpens in ${json.locale} (defaultLocale in ui.ts); --locale ${other} for another.`);
+  }
   if (moved) {
     console.log(`\nNote: your app's baseUrl is ${linkUrl.origin}, but the dev server answered at ${answered.origin}. Links your agent sends will point at ${linkUrl.origin}: set PUBLIC_URL=${answered.origin}, or devUrl in ${CONFIG_FILE} and baseUrl in ui.ts.`);
   } else if (linkUrl.origin !== answered.origin && !local(linkUrl)) {
@@ -1216,8 +1236,9 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     (default: the same for Next.js, server/ otherwise), --deliver button|message|sms,
                     --framework next|vite|react-router|other, --base-url (your dev address, e.g.
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
+                    --locale (screens' language when the agent passes none; default: this machine's, e.g. es),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)
-                    Again later: --base-url, --time-zone or --deliver change only their own line of ui.ts
+                    Again later: --base-url, --time-zone, --locale or --deliver change only their own line of ui.ts
                     (and ui-calling.json); existing files are skipped. --force writes them again: files you changed are copied to
                     .ui-calling/backup/ first, and listed
   new <name>        scaffold a surface (contract, screen, server) and register it

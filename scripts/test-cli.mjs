@@ -253,6 +253,29 @@ try {
   // So is a time zone that isn't one (a typo, or a quote that would break ui.ts).
   assert.match(fails(kept, "init", "--time-zone", "Europe/Madird"), /--time-zone/);
   assert.match(fails(kept, "init", "--time-zone", 'Europe/X"y'), /--time-zone/);
+  // The language screens open in when the agent passes none (UIC-164): --locale, else this machine's language, like
+  // --time-zone. Without it, `link` opened a Spanish project's screens in English.
+  {
+    const machine = (lang) => ({ ...process.env, LC_ALL: lang, LANG: lang });
+    const lang = project("locale-init", { dependencies: { next: "15" } }, ["app"]);
+    const first = execFileSync("node", [cli, "init"], { cwd: lang, stdio: "pipe", env: machine("es_ES.UTF-8") }).toString();
+    assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "es",/, "a Spanish machine: es");
+    assert.match(first, /screens in es when the agent passes no locale \(defaultLocale in ui-calling\/ui\.ts; --locale to change\)/);
+    assert.equal(JSON.parse(read("locale-init", "ui-calling.json")).defaultLocale, "es");
+    // Again on another machine, without the flag: ui.ts keeps what it says.
+    execFileSync("node", [cli, "init"], { cwd: lang, stdio: "pipe", env: machine("fr_FR.UTF-8") });
+    assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "es",/);
+    assert.match(run(lang, "init", "--locale", "pt-BR"), /update ui-calling\/ui\.ts \(defaultLocale\)/);
+    assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "pt-BR",/);
+    assert.match(fails(lang, "init", "--locale", "spanish!"), /--locale is a language tag like es or pt-BR/);
+    assert.match(fails(lang, "init", "--locale", 'es"x'), /--locale/);
+    assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "pt-BR",/, "a refused --locale changes nothing");
+    // A machine with no language set (the C locale of a CI runner or a container) gets English.
+    const plain = project("locale-plain", { dependencies: { next: "15" } }, ["app"]);
+    execFileSync("node", [cli, "init"], { cwd: plain, stdio: "pipe", env: machine("C") });
+    assert.match(read("locale-plain", "ui-calling/ui.ts"), /defaultLocale: "en",/);
+    console.log("generated  locale-init, locale-plain (defaultLocale from --locale or the machine)");
+  }
   // A port no address can have is refused too.
   assert.match(fails(kept, "init", "--base-url", "http://localhost:99999"), /--base-url/);
   // ui.ts is what runs: a time zone you set there by hand survives --force, though ui-calling.json says another.
