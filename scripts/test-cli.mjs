@@ -261,6 +261,8 @@ try {
     const first = execFileSync("node", [cli, "init"], { cwd: lang, stdio: "pipe", env: machine("es_ES.UTF-8") }).toString();
     assert.match(read("locale-init", "ui-calling/ui.ts"), /defaultLocale: "es",/, "a Spanish machine: es");
     assert.match(first, /screens in es when the agent passes no locale \(defaultLocale in ui-calling\/ui\.ts; --locale to change\)/);
+    assert.doesNotMatch(first, /Add defaultLocale|This machine's language/, "a fresh init has nothing to add");
+    assert.doesNotMatch(execFileSync("node", [cli, "init"], { cwd: lang, stdio: "pipe", env: machine("en_US.UTF-8") }).toString(), /Add defaultLocale|This machine's language/, "nor does a re-run");
     assert.equal(JSON.parse(read("locale-init", "ui-calling.json")).defaultLocale, "es");
     // Again on another machine, without the flag: ui.ts keeps what it says.
     execFileSync("node", [cli, "init"], { cwd: lang, stdio: "pipe", env: machine("fr_FR.UTF-8") });
@@ -283,6 +285,7 @@ try {
     const de = execFileSync("node", [cli, "init"], { cwd: german, stdio: "pipe", env: machine("de_DE.UTF-8") }).toString();
     assert.match(read("locale-german", "ui-calling/ui.ts"), /defaultLocale: "en",/);
     assert.match(de, /This machine's language is de, but the screens init and new write have texts in en and es only: defaultLocale is en\. Add de messages to your screens, then run init --locale de\./);
+    assert.doesNotMatch(de, /Add defaultLocale/);
     run(german, "init", "--locale", "de");
     assert.match(read("locale-german", "ui-calling/ui.ts"), /defaultLocale: "de",/);
     // A ui.ts from before init wrote defaultLocale: a to-do, and ui-calling.json doesn't claim a language ui.ts hasn't.
@@ -294,6 +297,11 @@ try {
     const again = execFileSync("node", [cli, "init"], { cwd: older, stdio: "pipe", env: machine("es_ES.UTF-8") }).toString();
     assert.match(again, /Add defaultLocale: "es" to createUiCalling in ui-calling\/ui\.ts/);
     assert.equal(JSON.parse(read("locale-older", "ui-calling.json")).defaultLocale, undefined, "ui-calling.json says what ui.ts says");
+    // On a German machine the older ui.ts still gets its to-do (with English, the language the screens have).
+    assert.match(execFileSync("node", [cli, "init"], { cwd: older, stdio: "pipe", env: machine("de_DE.UTF-8") }).toString(), /Add defaultLocale: "en" to createUiCalling/);
+    // Set through an expression, it's yours: no to-do, and nothing claims it's missing.
+    writeFileSync(join(older, "ui-calling/ui.ts"), read("locale-older", "ui-calling/ui.ts").replace("  store,", '  store,\n  defaultLocale: process.env.APP_LOCALE ?? "es",'));
+    assert.doesNotMatch(run(older, "init"), /Add defaultLocale/);
     // A bad value names the file it came from.
     writeFileSync(join(older, "ui-calling.json"), read("locale-older", "ui-calling.json").replace('"timeZone"', '"defaultLocale": "es-", "timeZone"'));
     assert.match(fails(older, "init"), /not "es-" \(from ui-calling\.json\)/);

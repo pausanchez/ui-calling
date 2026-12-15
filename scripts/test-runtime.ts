@@ -785,6 +785,12 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     assert.match((await cli("link", "claim")).out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);
     writeFileSync(join(home, "ui.ts"), "export const ui = createUiCalling({});\n");
     assert.match((await cli("link", "claim")).out, /Opens in en \(ui\.ts sets no defaultLocale, so the runtime's English; npx ui-calling init --locale es sets it\)\./);
+    // Set through an expression: ui.ts sets it, whatever it reads.
+    writeFileSync(join(home, "ui.ts"), 'export const ui = createUiCalling({\n  defaultLocale: process.env.APP_LOCALE ?? "en",\n});\n');
+    assert.match((await cli("link", "claim")).out, /Opens in en \(defaultLocale in ui\.ts\); --locale es for another\./);
+    // ui.ts says es, the server says en (not restarted, or --url is another app): don't credit ui.ts.
+    writeFileSync(join(home, "ui.ts"), 'export const ui = createUiCalling({\n  defaultLocale: "es",\n});\n');
+    assert.match((await cli("link", "claim")).out, /Opens in en \(the server's defaultLocale, though ui\.ts says es: restart your dev server\?\); --locale es for another\./);
     rmSync(join(home, "ui-calling.json"));
     rmSync(join(home, "ui.ts"));
     const key = readFileSync(file, "utf8").trim();
@@ -792,7 +798,7 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600, "only this user reads it");
     assert.equal((await cli("events", "--url", url)).code, 0);
     assert.equal(readFileSync(file, "utf8").trim(), key, "the second run uses the same key");
-    assert.deepEqual(sent, [key, key, key, key, key]);
+    assert.deepEqual(sent, [key, key, key, key, key, key, key]);
     // A redirect inside the dev server is followed with the key; one to another site never takes it along.
     let elsewhere = 0;
     const otherSite = createServer((_req, res) => (elsewhere++, void res.end()));

@@ -704,13 +704,17 @@ function init() {
     else dropBackup(copyTo);
   }
   done.push(`times for the agent in ${timeZone} (timeZone in ${runtime}; --time-zone to change)`);
-  // A ui.ts from before init wrote defaultLocale: the runtime's default (English) applies until it has the line.
-  const writtenLocale = readFileSync(runtime, "utf8").match(SETTINGS["--locale"][1])?.[3];
+  // A ui.ts from before init wrote defaultLocale: the runtime's default (English) applies until it has the line. One
+  // that sets it through an expression (process.env.APP_LOCALE ?? "es") sets it: init only reads a literal.
+  const finalRuntime = readFileSync(runtime, "utf8");
+  const writtenLocale = finalRuntime.match(SETTINGS["--locale"][1])?.[3];
+  const setsLocale = /\bdefaultLocale\s*:/.test(finalRuntime);
   if (writtenLocale) done.push(`screens in ${writtenLocale} when the agent passes no locale (defaultLocale in ${runtime}; --locale to change)`);
-  if (!localeSource && !screenLanguages.includes(machineLanguage) && machineLanguage !== "und" && /^[a-z]{2,3}$/.test(machineLanguage)) {
+  else if (!setsLocale && !flag("--locale")) todo.push(`Add defaultLocale: "${defaultLocale}" to createUiCalling in ${runtime}: without it, screens open in English when the agent passes no locale.`);
+  // Only when init chose from the machine, and the machine speaks a language the screens don't.
+  if (!localeSource && writtenLocale === defaultLocale && !screenLanguages.includes(machineLanguage) && machineLanguage !== "und" && /^[a-z]{2,3}$/.test(machineLanguage)) {
     todo.push(`This machine's language is ${machineLanguage}, but the screens init and new write have texts in ${screenLanguages.join(" and ")} only: defaultLocale is ${defaultLocale}. Add ${machineLanguage} messages to your screens, then run init --locale ${machineLanguage}.`);
   }
-  else if (!flag("--locale")) todo.push(`Add defaultLocale: "${defaultLocale}" to createUiCalling in ${runtime}: without it, screens open in English when the agent passes no locale.`);
   if (switching) done.push(`store switched to ${storeFlag} in ${join(serverLib, "store.ts")}`);
   else if (!postgres && deps["@ui-calling/postgres"]) done.push(`SQLite store, which needs no database (--store postgres for Postgres)`);
   if (importStyle === "ts" && !tsconfig) {
@@ -1031,12 +1035,18 @@ async function devCommand(which) {
   // may not have set. An older server doesn't say: print nothing then.
   if (typeof json.locale === "string") {
     const other = json.locale.split("-")[0] === "en" ? "es" : "en";
-    // Where it comes from: ui.ts when it sets defaultLocale; a ui.ts from before init wrote it falls back to English.
-    const source = config?.runtime && existsSync(config.runtime) ? readFileSync(config.runtime, "utf8").match(SETTINGS["--locale"][1])?.[3] : undefined;
+    // Where it comes from, as far as ui.ts tells: it may set it through an expression (only a literal can be read), not
+    // set it at all (one from before init wrote it: English), or say another than the server answered with (a dev
+    // server that wasn't restarted, or --url pointing at another app).
+    const file = config?.runtime && existsSync(config.runtime) ? readFileSync(config.runtime, "utf8") : undefined;
+    const literal = file?.match(SETTINGS["--locale"][1])?.[3];
+    const why =
+      file === undefined ? "the runtime's defaultLocale"
+      : !/\bdefaultLocale\s*:/.test(file) ? (json.locale === "en" ? `${raw.runtime} sets no defaultLocale, so the runtime's English; npx ui-calling init --locale ${other} sets it` : "the server's defaultLocale")
+      : literal !== undefined && literal !== json.locale ? `the server's defaultLocale, though ${raw.runtime} says ${literal}: restart your dev server?`
+      : `defaultLocale in ${raw.runtime}`;
     if (flag("--locale")) console.log(`\nOpens in ${json.locale} (--locale).`);
-    else if (config?.runtime && existsSync(config.runtime) && source === undefined) {
-      console.log(`\nOpens in ${json.locale} (${raw.runtime} sets no defaultLocale, so the runtime's English; npx ui-calling init --locale ${other} sets it).`);
-    } else console.log(`\nOpens in ${json.locale} (${source ? `defaultLocale in ${raw.runtime}` : "the runtime's defaultLocale"}); --locale ${other} for another.`);
+    else console.log(`\nOpens in ${json.locale} (${why})${why.includes("init --locale") ? "." : `; --locale ${other} for another.`}`);
   }
   if (moved) {
     console.log(`\nNote: your app's baseUrl is ${linkUrl.origin}, but the dev server answered at ${answered.origin}. Links your agent sends will point at ${linkUrl.origin}: set PUBLIC_URL=${answered.origin}, or devUrl in ${CONFIG_FILE} and baseUrl in ui.ts.`);
