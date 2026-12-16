@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/adk",
-  "version": "0.1.0-preview.13",
+  "version": "0.1.0-preview.14",
   "description": "Use ui-calling surfaces as tools with Google's Agent Development Kit (ADK) for TypeScript.",
   "license": "MIT",
   "repository": {
@@ -54,7 +54,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.13"
+    "@ui-calling/core": "^0.1.0-preview.14"
   },
   "peerDependencies": {
     "@google/adk": ">=2.5.0"
