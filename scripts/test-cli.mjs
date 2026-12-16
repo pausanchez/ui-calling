@@ -867,8 +867,9 @@ try {
     console.log(`checked    README: ${targets.length} links, the loop diagram's alt`);
   }
 
-  // npm READMEs (UIC-163): the two pages people land on from npm show the loop, the demo, the quickstart and the
-  // repo. npm resolves no relative path, so every link and image there is absolute, and each points at a real file.
+  // npm READMEs (UIC-163): the two pages people land on from npm show the loop, the demo, the quickstart, what's
+  // guaranteed (UIC-172) and the repo. npm resolves no relative path, so every link and image there is absolute,
+  // and each points at a real file.
   {
     const repo = "https://github.com/pausanchez/ui-calling";
     const raw = "https://raw.githubusercontent.com/pausanchez/ui-calling/main/";
@@ -890,10 +891,14 @@ try {
           assert.ok(headings.includes(target.slice(repo.length + 1)), `packages/${dir}/README.md links to ${target}, which no heading of README.md has`);
         }
       }
-      for (const [what, url] of [["the demo GIF", `${raw}docs/demo.gif`], ["the public demo", "https://ui-calling-try.vercel.app"], ["the quickstart", `${repo}/blob/main/docs/quickstart.md`], ["the repo", repo]])
+      for (const [what, url] of [["the demo GIF", `${raw}docs/demo.gif`], ["the public demo", "https://ui-calling-try.vercel.app"], ["the quickstart", `${repo}/blob/main/docs/quickstart.md`], ["the repo", repo], ["what's guaranteed (UIC-172)", `${repo}/blob/main/docs/guarantees.md`]])
         assert.ok(targets.includes(url), `packages/${dir}/README.md shows ${what} (${url})`);
     }
-    console.log("checked    npm READMEs: cli and core, absolute links to the GIF, demo, quickstart and repo");
+    // The production notes are the same on both pages: edit one, copy it to the other.
+    const notes = (dir) => readFileSync(join(root, "packages", dir, "README.md"), "utf8").match(/^## Before production\n[\s\S]*?(?=\n\*\*Preview\*\*)/m)?.[0];
+    assert.ok(notes("core"), "packages/core/README.md has a ## Before production section");
+    assert.equal(notes("cli"), notes("core"), "packages/cli/README.md and packages/core/README.md have the same ## Before production section");
+    console.log("checked    npm READMEs: cli and core, absolute links to the GIF, demo, quickstart, guarantees and repo");
   }
 
   // Docs landing (UIC-77): the site builds, the home page has the landing and its script, and the SDK tabs (each

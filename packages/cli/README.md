@@ -22,4 +22,15 @@ npx ui-calling guide                    # the guide; guide toc for its sections 
 
 The code it writes is yours to change, like shadcn/ui. Works with Anthropic, OpenAI, the AI SDK, Bedrock, Google's ADK and MCP (some adapters are still experimental); self-hosted, MIT licensed.
 
+## Before production
+
+What you can count on, the test that checks each promise and what isn't covered yet: [What ui-calling guarantees](https://github.com/pausanchez/ui-calling/blob/main/docs/guarantees.md).
+
+- **Handlers run at least once.** A retry gets the first try's result back (on the built-in stores), but after a throw, a crash or a reload the same action can run again. For a charge or a booking, write your own record first with a unique key (an atomic insert), and send its ID as the API's idempotency key. [Retries and failures](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/GUIDE.md#retries-and-failures)
+- **Use a real store.** The default memory store forgets every link on restart and isn't shared between instances. Use `sqliteStore()` on one machine with a disk, or `postgresStore()` on several or serverless.
+- **The link opens the screen; it isn't the identity.** Whoever holds it can use it until it expires or the user finishes, like a password-reset link. `subject` says whose data the screen may show: ui-calling scopes files and drafts to it, and your `resolve` and handlers must check `ctx.subject` for your own data. For personal data, ask for a PIN or code (`verify: true`); `bindToDevice: true` also keeps the link on the first browser that opens it, against forwarding. [Security model](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/GUIDE.md#security-model)
+- **Traces without payloads.** `@ui-calling/otel` (experimental) turns each open, tap, handler and failure into OpenTelemetry spans under the agent turn that sent the link. Spans carry IDs, never what the user typed or picked. [Recipe](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/recipes/trace-an-interaction.md)
+- **Uploads are checked, not scanned.** Size, count and type, with images and PDFs checked by their first bytes. There's no virus scanning. [Recipe](https://github.com/pausanchez/ui-calling/blob/main/packages/cli/recipes/file-upload.md)
+- **Deleting a user's data.** `ui.forget({ subject })` deletes their sessions, events, files and event keys. Your own tables, and `sqliteIdentity`'s, are yours to delete.
+
 **Preview** (`0.1.0-preview`): the contract is [frozen](https://github.com/pausanchez/ui-calling#whats-stable), the rest may still change, and the experimental packages may change without notice.
