@@ -145,6 +145,7 @@ Where errors come from and how to throw your own: [GUIDE.md](packages/cli/GUIDE.
 
 - Screens retry: a connection drops, a phone sleeps, a user taps again. Each action carries a key, and a retry of one that already ran gets its result instead of running it twice. A retry while it's still running is told to wait.
 - A failed action can be retried; a store that fails after your handler ran never shows the user a false success.
+- Handlers still run at least once: after a throw, a crash or a reload, the same action can run again. For a charge or a booking with a third party, write your own record first with a unique key (an atomic insert), and send its ID as the API's idempotency key.
 - `completed` means the user is done with the screen, not that the business process finished: that's your own event, like `booked`.
 
 What each state means and exactly what's guaranteed: [GUIDE.md](packages/cli/GUIDE.md#retries-and-failures). [scripts/test-guarantees.ts](scripts/test-guarantees.ts) checks it on every store. Every guarantee, its test and what isn't covered yet: [What ui-calling guarantees](docs/guarantees.md).
@@ -152,6 +153,7 @@ What each state means and exactly what's guaranteed: [GUIDE.md](packages/cli/GUI
 ## Security, in short
 
 - The link carries only a random token; the server keeps its hash. Data is resolved when the page opens, scoped to the user the link was sent to.
+- The token opens the screen for whoever holds it, until it expires or the user finishes; it isn't the user's identity. `subject` says whose data the screen may show: your `resolve` and handlers must check `ctx.subject` for your own data.
 - Events reach the agent marked as user data, not instructions, and fields like codes and passwords are never shown to it.
 - Links expire, close once the user finishes, and can be bound to one device. Screens with personal data can ask for a PIN or a code first (`verify: true`): nothing loads until it's right.
 - A link can wake the agent only a few times a minute.
