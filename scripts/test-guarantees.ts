@@ -2089,15 +2089,17 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
   await check(`${name}: a restart mid-action: the new instance finishes nothing twice and runs the stale claim again`, async () => {
     const store = await fresh();
     const dying = mortal(store);
-    const before = boot(dying.store, { eventKeyStaleMs: 80 });
+    // The key goes stale after 1 s: a CI runner that stalls a few hundred ms between the crash
+    // and the first retry still sends it while the claim is fresh (UIC-170).
+    const before = boot(dying.store, { eventKeyStaleMs: 1000 });
     const t = await before.open();
     before.behave.hang = new Promise(() => {});
     void before.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-crash-01" });
     await until(() => before.runs.length === 1);
     dying.die(); // mid-handler: it never returns, and nothing renews its key
-    const after = boot(store, { eventKeyStaleMs: 80 });
+    const after = boot(store, { eventKeyStaleMs: 1000 });
     assert.equal((await after.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-crash-01" })).status, 409);
-    await sleep(120);
+    await sleep(1200);
     assert.equal((await after.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-crash-01" })).status, 200);
     assert.deepEqual(after.runs, ["tap-crash-01"]);
     assert.equal((await after.domain()).length, 1);
