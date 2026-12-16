@@ -2210,7 +2210,7 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-other-001" })).json.error, "too_many_events", "other actions are still refused");
   });
 
-  await check(`${name}, store without claims: two attempts of one key at once record one event, told once, and a different payload is refused`, async () => {
+  await check(`${name}, store without claims: two attempts of one key at once record one event, and a different payload is refused`, async () => {
     const told: string[] = [];
     const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
     const t = await s.open();
@@ -2225,7 +2225,26 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.deepEqual(answers, [200, "key_reused"]);
     assert.equal((await s.domain()).length, 1);
     await sleep(20);
-    assert.deepEqual(told, ["booked"]);
+    assert.ok(told.length >= 1 && told.every((x) => x === "booked"), "the agent is told, at least once");
+  });
+
+  await check(`${name}, store without claims: two attempts of one key and payload at once record one event, and the second is a repeat`, async () => {
+    const told: string[] = [];
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    const t = await s.open();
+    let go!: () => void;
+    s.behave.hang = new Promise((r) => (go = r));
+    const a = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-twice-002" });
+    const b = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-twice-002" });
+    await until(() => s.runs.length === 2); // both ran: the documented limit of a store without claims
+    s.behave.hang = undefined;
+    go();
+    const answers = await Promise.all([a, b]);
+    assert.deepEqual(answers.map((r) => r.status), [200, 200]);
+    assert.deepEqual(answers.map((r) => r.json.repeat === true).sort(), [false, true], "one stored it, the other is its repeat");
+    assert.equal((await s.domain()).length, 1);
+    await sleep(20);
+    assert.ok(told.length >= 1 && told.every((x) => x === "booked"), "the agent is told, at least once");
   });
 
   await check(`${name}, store without claims: a retry of a finished action runs nothing and records nothing again`, async () => {

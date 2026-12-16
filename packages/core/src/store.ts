@@ -172,7 +172,8 @@ export interface UiStore {
    * began before `forget` must be deleted by it or refused: see `postgresStore`. An event whose `id` is already stored
    * should be refused (throw), never ignored or replaced: a keyed action's event takes an ID made from its key, so two
    * attempts of one action that both reach the store record it once. A store that accepts the duplicate records such a
-   * race twice, as before IDs came from keys.
+   * race twice, as before IDs came from keys. Events come back from `listEvents` and `findEvent` with every field as
+   * stored (`attempt` tells a write's own event apart).
    */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */

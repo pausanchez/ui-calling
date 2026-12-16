@@ -9,7 +9,7 @@ import { throwForced } from "./dev";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
-import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, keyedEventId, sha256, withoutNonce } from "./util";
+import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, keyedEventId, randomId, sha256, withoutNonce } from "./util";
 import type { createVerify } from "./verify";
 
 type Events = ReturnType<typeof createEvents>;
@@ -406,7 +406,7 @@ export function createEmit(
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
       ...(requestHash ? { requestHash } : {}),
-      ...(keyedId ? { id: keyedId } : {}),
+      ...(keyedId ? { id: keyedId, attempt: randomId(10) } : {}),
     }, held);
     let event: UiEvent;
     try {
@@ -417,10 +417,11 @@ export function createEmit(
       const stored = keyedId ? await eventFinder(store, session.id)({ id: keyedId }).catch(() => undefined) : undefined;
       if (!stored) throw err;
       const built = held.built;
-      const mine = !!built && stored.at === built.at && stored.type === built.type && stored.requestHash === built.requestHash;
-      if (!mine) {
-        // Another attempt with this key stored it first (it told the agent itself): answer as its repeat.
+      if (!built?.attempt || stored.attempt !== built.attempt) {
+        // Another attempt with this key stored it first. It may not have told the agent (its answer was lost too, or it
+        // died), so this one does: at least once. Answered as its repeat (`key_reused` for another payload).
         await own?.finish(stored.id).catch((e) => console.error("[ui-calling] finishEventKey failed", e));
+        deliver(stored);
         return { ...(await repeat(stored)), repeat: true as const };
       }
       recorded(held);

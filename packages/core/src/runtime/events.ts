@@ -123,8 +123,10 @@ export function createEvents(
       return await record(session, { ...e, wake }, held);
     } catch (err) {
       // Keep the wake if the event landed after all (only its answer was lost): it did wake the agent.
-      const landed = e.id ? await eventFinder(store, session.id)({ id: e.id }).catch(() => undefined) : undefined;
-      if (own?.status === "claimed" && !landed) await own.release();
+      if (own?.status === "claimed") {
+        const landed = e.id ? await eventFinder(store, session.id)({ id: e.id }).catch(() => undefined) : undefined;
+        if (!landed || landed.attempt !== held.built?.attempt) await own.release();
+      }
       throw err;
     }
   }
