@@ -16,7 +16,7 @@ export type RuntimeContext = {
   moveSession(id: string, from: SessionStatus, patch: Partial<UiSession>): Promise<boolean>;
   /** One step of an interaction, to `onTrace`. Never throws. */
   trace(session: UiSession, step: Omit<TraceStep, "at" | "sessionId" | "conversationId" | "surface">, at?: Date): void;
-  record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent): Promise<UiEvent>;
+  record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at"> & { id?: string }, held?: HeldEvent): Promise<UiEvent>;
 };
 
 /**

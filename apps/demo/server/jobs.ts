@@ -12,12 +12,13 @@ export type StoredApplication = Omit<Application, "uploaded">;
 // Stand-in for the product's job board and applicant tracking system. Applications are keyed by the WhatsApp
 // subject: candidates aren't customers, so there's no account to hang them on until someone hires them.
 const jobs = new Map<string, Job>();
-const applications = new Map<string, { draft: Draft; submitted: Application["submitted"] }>();
+// `submittedBy`: the key of the tap that sent it, so a retry of that tap is told apart from a second tap.
+const applications = new Map<string, { draft: Draft; submitted: Application["submitted"]; submittedBy?: string }>();
 
 /** For the demo's persistence (app.ts). */
 export const jobsState = {
   save: () => ({ jobs: [...jobs], applications: [...applications] }),
-  load: (s: { jobs: [string, Job][]; applications: [string, { draft: Draft; submitted: Application["submitted"] }][] }) => {
+  load: (s: { jobs: [string, Job][]; applications: [string, { draft: Draft; submitted: Application["submitted"]; submittedBy?: string }][] }) => {
     jobs.clear();
     applications.clear();
     s.jobs.forEach(([k, v]) => jobs.set(k, v));
@@ -74,16 +75,20 @@ export function getApplication(jobId: string, subject: string, locale = "en"): S
 export function saveStep(jobId: string, subject: string, locale: string, patch: Partial<Draft>, reached: Step) {
   const a = getApplication(jobId, subject);
   const step = jobApplicationSteps.indexOf(reached) > jobApplicationSteps.indexOf(a.draft.step) ? reached : a.draft.step;
-  applications.set(key(jobId, subject), { draft: { ...a.draft, ...patch, step }, submitted: a.submitted });
+  // Spread first: a step saved from another tab after the send keeps `submittedBy`.
+  applications.set(key(jobId, subject), { ...applications.get(key(jobId, subject)), draft: { ...a.draft, ...patch, step }, submitted: a.submitted });
   return getApplication(jobId, subject, locale);
 }
 
-export function submitApplication(jobId: string, subject: string, locale: string) {
+export function submitApplication(jobId: string, subject: string, locale: string, by?: string) {
   const a = getApplication(jobId, subject);
   const interviewBy = new Date(Date.now() + 3 * 86_400_000).toLocaleDateString("en-CA", { timeZone: "Europe/Madrid" });
   const submitted = { reference: `APP-${Math.floor(10000 + Math.random() * 90000)}`, interviewBy };
-  applications.set(key(jobId, subject), { draft: a.draft, submitted });
+  applications.set(key(jobId, subject), { draft: a.draft, submitted, submittedBy: by });
   return getApplication(jobId, subject, locale);
 }
+
+/** The key of the tap that sent this application, if it was sent. */
+export const applicationSentBy = (jobId: string, subject: string) => applications.get(key(jobId, subject))?.submittedBy;
 
 seedJobs();

@@ -13,6 +13,15 @@ export const EVENT_KEY = /^[A-Za-z0-9_-]{8,64}$/;
  */
 export const limit = (value: number | undefined, normal: number) => Math.min(Math.ceil(value === undefined || Number.isNaN(value) ? normal : value), 2 ** 31 - 1);
 
+/**
+ * A keyed action's event ID, made from its session and key, so a later attempt with that key can look for what an
+ * earlier one stored. Same length and alphabet as `randomId(10)`.
+ */
+export async function keyedEventId(sessionId: string, key: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`ui-calling:event:${sessionId}\n${key}`)));
+  return btoa(String.fromCharCode(...digest.slice(0, 10))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 export function randomId(bytes: number) {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
   return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

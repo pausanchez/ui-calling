@@ -143,7 +143,8 @@ export function createEvents(
     });
   }
 
-  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at">, held?: HeldEvent) {
+  // `id`: only a keyed action's own event passes one, made from its key (`keyedEventId`).
+  async function record(session: UiSession, e: Omit<UiEvent, "id" | "sessionId" | "conversationId" | "subject" | "surface" | "at"> & { id?: string }, held?: HeldEvent) {
     const ev: UiEvent = {
       id: randomId(10),
       sessionId: session.id,
@@ -157,7 +158,12 @@ export function createEvents(
     if (held) held.id = ev.id;
     await store.appendEvent(ev);
     trace(session, { step: "event.recorded", type: ev.type, eventId: ev.id, wake: ev.wake });
-    // The event is stored: the agent's handler can't undo it, slow it down or fail the user's action.
+    deliver(ev);
+    return ev;
+  }
+
+  /** Hands a stored event to `onEvent` and the listeners: they can't undo it, slow it down or fail the user's action. */
+  function deliver(ev: UiEvent) {
     for (const handler of [opts.onEvent, ...listeners]) {
       try {
         void Promise.resolve(handler?.(ev)).catch((err) => console.error("[ui-calling] onEvent failed", err));
@@ -165,7 +171,6 @@ export function createEvents(
         console.error("[ui-calling] onEvent failed", err);
       }
     }
-    return ev;
   }
 
   /** The agent turn's trace context, if any. Like tracing, it never fails the tool call. */
@@ -290,5 +295,5 @@ export function createEvents(
     }
   }
 
-  return { takeEvent, recorded, giveBack, recordWaking, countEvents, moveSession, record, captureTrace, trace, toErrorInfo, recordError, storeError };
+  return { takeEvent, recorded, giveBack, recordWaking, countEvents, moveSession, record, deliver, captureTrace, trace, toErrorInfo, recordError, storeError };
 }
