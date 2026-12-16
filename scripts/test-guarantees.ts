@@ -2212,7 +2212,7 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
 
   await check(`${name}, store without claims: two attempts of one key at once record one event, and a different payload is refused`, async () => {
     const told: string[] = [];
-    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.id)) });
     const t = await s.open();
     let go!: () => void;
     s.behave.hang = new Promise((r) => (go = r));
@@ -2225,12 +2225,13 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.deepEqual(answers, [200, "key_reused"]);
     assert.equal((await s.domain()).length, 1);
     await sleep(20);
-    assert.ok(told.length >= 1 && told.every((x) => x === "booked"), "the agent is told, at least once");
+    const [one] = await s.domain();
+    assert.ok(told.length >= 1 && told.every((id) => id === one!.id), "the agent is told of that one event, at least once");
   });
 
   await check(`${name}, store without claims: two attempts of one key and payload at once record one event, and the second is a repeat`, async () => {
     const told: string[] = [];
-    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.id)) });
     const t = await s.open();
     let go!: () => void;
     s.behave.hang = new Promise((r) => (go = r));
@@ -2244,7 +2245,8 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     assert.deepEqual(answers.map((r) => r.json.repeat === true).sort(), [false, true], "one stored it, the other is its repeat");
     assert.equal((await s.domain()).length, 1);
     await sleep(20);
-    assert.ok(told.length >= 1 && told.every((x) => x === "booked"), "the agent is told, at least once");
+    const [one] = await s.domain();
+    assert.ok(told.length >= 1 && told.every((id) => id === one!.id), "the agent is told of that one event, at least once");
   });
 
   await check(`${name}, store without claims: a retry of a finished action runs nothing and records nothing again`, async () => {
