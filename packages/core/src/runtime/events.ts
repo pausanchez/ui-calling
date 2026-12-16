@@ -122,7 +122,9 @@ export function createEvents(
     try {
       return await record(session, { ...e, wake }, held);
     } catch (err) {
-      if (own?.status === "claimed") await own.release();
+      // Keep the wake if the event landed after all (only its answer was lost): it did wake the agent.
+      const landed = e.id ? await eventFinder(store, session.id)({ id: e.id }).catch(() => undefined) : undefined;
+      if (own?.status === "claimed" && !landed) await own.release();
       throw err;
     }
   }
@@ -155,7 +157,10 @@ export function createEvents(
       ...(session.traceparent ? { traceparent: session.traceparent } : {}),
       ...e,
     };
-    if (held) held.id = ev.id;
+    if (held) {
+      held.id = ev.id;
+      held.built = ev;
+    }
     await store.appendEvent(ev);
     trace(session, { step: "event.recorded", type: ev.type, eventId: ev.id, wake: ev.wake });
     deliver(ev);

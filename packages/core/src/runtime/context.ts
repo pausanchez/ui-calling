@@ -57,6 +57,8 @@ export type HeldEvent = {
   by?: UiSession;
   here?: OnTheirWay;
   id?: string;
+  /** The event this request built, before the store answered: tells its own write apart from another attempt's. */
+  built?: UiEvent;
   /** The request's own claim: on its action's key, or on the link's first open. */
   key?: OwnClaim;
   /** Ends the action's count for the abandon check (`startAction`), however the request ends. */

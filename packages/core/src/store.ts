@@ -181,11 +181,8 @@ export interface UiStore {
   countEvents?(query: CountQuery): Promise<number>;
   /**
    * Optional: a session's first event that matches (or its last, with `last`), without reading them all. Without it,
-   * the runtime reads `listEvents`. `matchesEvent` and `findEventIn` say what matches.
-   */
-  /**
-   * Without it, every keyed action reads the session's whole log once, to look for its own event by ID: implement it
-   * (at least by `id`) on a store with long logs.
+   * the runtime reads `listEvents`. `matchesEvent` and `findEventIn` say what matches. Every keyed action looks for its
+   * own event by ID first, so implement it (at least by `id`) on a store with long logs.
    */
   findEvent?(query: EventMatch): Promise<UiEvent | undefined>;
   /**

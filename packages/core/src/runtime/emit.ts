@@ -202,7 +202,10 @@ export function createEmit(
       if (step?.step === "returned") await cameBack(session);
       return unrecorded;
     };
-    if (stored >= maxEvents) {
+    // A retry of the action that filled the link isn't refused: it's answered from the event it stored (below).
+    const filledByThis = async () =>
+      key !== undefined && !!(await eventFinder(store, session.id)({ id: await keyedEventId(session.id, key) }).catch(() => undefined));
+    if (stored >= maxEvents && !(type !== "error" && !step && (await filledByThis()))) {
       if (step) return notRecorded();
       throw tooMany();
     }
@@ -413,6 +416,13 @@ export function createEmit(
       // event is there, the action is recorded and the user gets their success (UIC-173).
       const stored = keyedId ? await eventFinder(store, session.id)({ id: keyedId }).catch(() => undefined) : undefined;
       if (!stored) throw err;
+      const built = held.built;
+      const mine = !!built && stored.at === built.at && stored.type === built.type && stored.requestHash === built.requestHash;
+      if (!mine) {
+        // Another attempt with this key stored it first (it told the agent itself): answer as its repeat.
+        await own?.finish(stored.id).catch((e) => console.error("[ui-calling] finishEventKey failed", e));
+        return { ...(await repeat(stored)), repeat: true as const };
+      }
       recorded(held);
       trace(session, { step: "event.recorded", type, eventId: stored.id, wake: stored.wake });
       deliver(stored);
