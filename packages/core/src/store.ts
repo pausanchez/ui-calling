@@ -169,7 +169,11 @@ export interface UiStore {
    * Events come back from `listEvents` in the order they were appended. Like `putFile`, `claimEventKey` and
    * `finishEventKey`, it stores nothing for a session `forget` deleted (an action still running then, which ends
    * after it), and that isn't an error: keep the IDs `forget` deleted for a while. With several instances, a write that
-   * began before `forget` must be deleted by it or refused: see `postgresStore`.
+   * began before `forget` must be deleted by it or refused: see `postgresStore`. An event whose `id` is already stored
+   * should be refused (throw), never ignored or replaced: a keyed action's event takes an ID made from its key, so two
+   * attempts of one action that both reach the store record it once. A store that accepts the duplicate records such a
+   * race twice, as before IDs came from keys. Events come back from `listEvents` and `findEvent` with every field as
+   * stored (`attempt` tells a write's own event apart).
    */
   appendEvent(event: UiEvent): Promise<void>;
   /** Matching events in append order: only those after `query.after`, and at most `query.limit`. */
@@ -178,7 +182,8 @@ export interface UiStore {
   countEvents?(query: CountQuery): Promise<number>;
   /**
    * Optional: a session's first event that matches (or its last, with `last`), without reading them all. Without it,
-   * the runtime reads `listEvents`. `matchesEvent` and `findEventIn` say what matches.
+   * the runtime reads `listEvents`. `matchesEvent` and `findEventIn` say what matches. Every keyed action looks for its
+   * own event by ID first, so implement it (at least by `id`) on a store with long logs.
    */
   findEvent?(query: EventMatch): Promise<UiEvent | undefined>;
   /**
@@ -269,6 +274,7 @@ export class MemoryStore implements UiStore {
   private sessions = new Map<string, UiSession>();
   private byToken = new Map<string, string>();
   private events: UiEvent[] = [];
+  private eventIds = new Set<string>();
   private files = new Map<string, { file: UiFile; bytes: Uint8Array }>();
   private turns = new Map<string, { holder: string; until: number }>();
   private keyring = memoryKeys();
@@ -318,7 +324,10 @@ export class MemoryStore implements UiStore {
 
   // Nothing for a session `forget` deleted while its action or upload was still going.
   async appendEvent(event: UiEvent) {
-    if (!this.forgotten.has(event.sessionId)) this.events.push(event);
+    if (this.forgotten.has(event.sessionId)) return;
+    if (this.eventIds.has(event.id)) throw new Error(`Event ${event.id} is already stored`);
+    this.eventIds.add(event.id);
+    this.events.push(event);
   }
 
   async claimEventKey(sessionId: string, key: string, staleMs: number, holder?: string): Promise<EventKeyClaim> {
@@ -373,6 +382,7 @@ export class MemoryStore implements UiStore {
     }
     for (const [hash, id] of this.byToken) if (ids.has(id)) this.byToken.delete(hash);
     this.events = this.events.filter((e) => !ids.has(e.sessionId));
+    this.eventIds = new Set(this.events.map((e) => e.id));
     for (const [id, f] of this.files) if (ids.has(f.file.sessionId)) this.files.delete(id);
     for (const k of this.keyring.keys.keys()) if (ids.has(k.slice(0, k.indexOf(":")))) this.keyring.keys.delete(k);
     return { sessions: ids.size, events: before.events - this.events.length, files: before.files - this.files.size };

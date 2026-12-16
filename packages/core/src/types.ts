@@ -119,6 +119,11 @@ export type UiEvent = {
    * A retry with that key must match it, or it gets `key_reused`.
    */
   requestHash?: string;
+  /**
+   * For an action sent with a key: which attempt stored it, random. The event's ID comes from the key, so this is how a
+   * write whose answer was lost tells its own event from one another attempt with that key stored.
+   */
+  attempt?: string;
 };
 
 export class UiCallingError extends Error {

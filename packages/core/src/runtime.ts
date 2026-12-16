@@ -39,9 +39,10 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
    */
   unchanged: (data?: SurfaceData<S>) => Unchanged<S>;
   /**
-   * In an event handler: the key the screen sent with this action, the same on every retry of it. Pass it to APIs
-   * that take an idempotency key (payments, bookings): if an instance dies mid-action, the retry runs the handler
-   * again, and the key is what stops the API doing it twice.
+   * In an event handler: the key the screen sent with this action, the same on every retry from the same open page.
+   * A reload sends a new one, and a request without one has none. For an API that charges or books, send your own
+   * record's ID as its idempotency key instead (write the record first, with an atomic insert): the handler can run
+   * again after a throw, a write that failed, or a reload.
    */
   eventKey?: string;
   /**
@@ -589,7 +590,7 @@ export function createUiCalling(opts: UiCallingOptions) {
   const eventKeyStaleMs = limit(opts.eventKeyStaleMs, 2 * 60_000);
 
   // The runtime's modules. Created here, once every value they're handed exists; they call each other only later.
-  const { takeEvent, recorded, giveBack, recordWaking, countEvents, moveSession, record, captureTrace, trace, toErrorInfo, recordError, storeError } = createEvents(
+  const { takeEvent, recorded, giveBack, recordWaking, countEvents, moveSession, record, deliver, captureTrace, trace, toErrorInfo, recordError, storeError } = createEvents(
     { opts, store },
     { listeners, hasClaims, maxEvents, maxWakes, count, warnNoCount, claimKey, oneAtATime, updateSession },
   );
@@ -629,6 +630,7 @@ export function createUiCalling(opts: UiCallingOptions) {
     countEvents,
     recordError,
     toErrorInfo,
+    deliver,
     liveFields,
     freshLive,
     shown,

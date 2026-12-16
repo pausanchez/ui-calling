@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AnySurface, SurfaceInput } from "../surface";
-import { LIFECYCLE_EVENTS, SurfaceError, UiCallingError, type LifecycleEvent, type UiFile, type UiFileRef, type UiSession } from "../types";
+import { LIFECYCLE_EVENTS, SurfaceError, UiCallingError, type LifecycleEvent, type UiEvent, type UiFile, type UiFileRef, type UiSession } from "../types";
 import type { SurfaceContext, TraceStep, Unchanged } from "../runtime";
 import type { createAbandon } from "./abandon";
 import { LIFECYCLE_TEXT, eventFinder, type Claim, type HeldEvent, type OwnClaim, type RuntimeContext } from "./context";
@@ -9,15 +9,18 @@ import { throwForced } from "./dev";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
-import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, sha256, withoutNonce } from "./util";
+import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, keyedEventId, randomId, sha256, withoutNonce } from "./util";
 import type { createVerify } from "./verify";
 
 type Events = ReturnType<typeof createEvents>;
 type Live = ReturnType<typeof createLive>;
 type Files = ReturnType<typeof createFiles>;
 
+/** What an event gets back: `repeat` when it was a retry of an action that already ran. */
+type EmitAnswer = { event: UiEvent | undefined; data: unknown; live?: ReturnType<Live["liveForScreen"]>; repeat?: true };
+
 /** What the emit module needs from the rest of the runtime, until those parts are modules of their own. */
-export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo"> &
+export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo" | "deliver"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
   Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "seen" | "complete"> &
@@ -62,7 +65,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, complete,
+    recordError, toErrorInfo, deliver, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, complete,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
@@ -182,7 +185,7 @@ export function createEmit(
     }
   }
 
-  async function runEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void, held: HeldEvent) {
+  async function runEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void, held: HeldEvent): Promise<EmitAnswer> {
     if (key !== undefined && !EVENT_KEY.test(key)) throw new UiCallingError("invalid_payload", "The event key must be 8–64 letters, digits, - or _");
     let session = await verifiedSession(token);
     seen(session);
@@ -199,7 +202,10 @@ export function createEmit(
       if (step?.step === "returned") await cameBack(session);
       return unrecorded;
     };
-    if (stored >= maxEvents) {
+    // A retry of the action that filled the link isn't refused: it's answered from the event it stored (below).
+    const filledByThis = async () =>
+      key !== undefined && !!(await eventFinder(store, session.id)({ id: await keyedEventId(session.id, key) }).catch(() => undefined));
+    if (stored >= maxEvents && !(type !== "error" && !step && (await filledByThis()))) {
       if (step) return notRecorded();
       throw tooMany();
     }
@@ -282,26 +288,52 @@ export function createEmit(
         : rawPayload;
       requestHash = await sha256(`${type}\n${canonicalJson(sent) ?? ""}`);
     }
+    // A retry of an action that already ran: its result, never a second run.
+    const repeat = async (event: UiEvent | undefined) => {
+      // The same key for another action: answering with the first one's result would tell the screen the new one
+      // worked. An action whose handler said nothing changed, whose event is gone, or that an older version
+      // recorded left no hash to compare: its repeat is taken on trust.
+      if (event && (event.type !== type || (event.requestHash !== undefined && event.requestHash !== requestHash))) {
+        throw atSession(new UiCallingError("key_reused", "This action's key was already used for a different action: send it with a new key"), session);
+      }
+      trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
+      const data = await ctxOf(session).resolve().catch(() => undefined);
+      const live = await freshLive(session);
+      return { event, data: shown(session, data, live), live: liveForScreen(live) };
+    };
     // Claim the key before running anything: a retry that arrives while the first try is still running, or after
     // it finished, must not run the handler again.
     let own: OwnClaim | undefined;
-    if (key !== undefined && hasClaims) {
-      const claim = await claimKey(session.id, key);
-      if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
-      if (claim.status === "done") {
-        const event = claim.eventId ? await eventFinder(store, session.id)({ id: claim.eventId }) : undefined;
-        // The same key for another action: answering with the first one's result would tell the screen the new one
-        // worked. An action whose handler said nothing changed, whose event is gone, or that an older version
-        // recorded left no hash to compare: its repeat is taken on trust.
-        if (event && (event.type !== type || (event.requestHash !== undefined && event.requestHash !== requestHash))) {
-          throw atSession(new UiCallingError("key_reused", "This action's key was already used for a different action: send it with a new key"), session);
+    let keyedId: string | undefined;
+    if (key !== undefined) {
+      let claim: OwnClaim | undefined;
+      if (hasClaims) {
+        const found = await claimKey(session.id, key);
+        if (found.status === "running") throw atSession(new UiCallingError("in_progress", "This action is still being processed", 409, true), session);
+        if (found.status === "done") {
+          return { ...(await repeat(found.eventId ? await eventFinder(store, session.id)({ id: found.eventId }) : undefined)), repeat: true as const };
         }
-        trace(session, { step: "event.repeat", type, key, ...(event ? { eventId: event.id } : {}) });
-        const data = await ctxOf(session).resolve().catch(() => undefined);
-        const live = await freshLive(session);
-        return { event, data: shown(session, data, live), live: liveForScreen(live), repeat: true as const };
+        claim = found;
       }
-      held.key = own = claim;
+      // The event's ID comes from the key, so an attempt that stored its event but never finished the key (its
+      // instance died, or the store's answer was lost) is found instead of running the handler again (UIC-173). On a
+      // store without claims, so is a retry of an action that finished.
+      keyedId = await keyedEventId(session.id, key);
+      let earlier: UiEvent | undefined;
+      try {
+        earlier = await eventFinder(store, session.id)({ id: keyedId });
+      } catch (err) {
+        await claim?.release();
+        throw err;
+      }
+      if (earlier) {
+        await claim?.finish(earlier.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));
+        // The attempt that stored it may never have handed it to onEvent (its answer was lost, or it died): the agent
+        // hears of it now, at least once.
+        if (claim) deliver(earlier);
+        return { ...(await repeat(earlier)), repeat: true as const };
+      }
+      if (claim) held.key = own = claim;
     }
     // Every file ID the event points at must be this user's, before the handler runs: handlers don't check it
     // themselves. After the key, so a retry of an action that already ran gets its result even if a file is gone since.
@@ -363,7 +395,7 @@ export function createEmit(
     const screen = data ? shown(session, data, live) : undefined;
     // If recording fails from here on, the request fails and the key stays claimed: the screen never shows a
     // success the agent can't see, and a retry after `eventKeyStaleMs` runs the handler again with the same key.
-    const event = await (def.wake ? recordWaking : record)(session, {
+    const write = (def.wake ? recordWaking : record)(session, {
       type,
       kind: "domain",
       payload: visible,
@@ -374,7 +406,30 @@ export function createEmit(
       ...(def.includePayload === false ? { payloadForAgent: false } : {}),
       ...(files?.length ? { files } : {}),
       ...(requestHash ? { requestHash } : {}),
+      ...(keyedId ? { id: keyedId, attempt: randomId(10) } : {}),
     }, held);
+    let event: UiEvent;
+    try {
+      event = await write;
+    } catch (err) {
+      // The write may have landed with only its answer lost, or another attempt with this key stored it first: if the
+      // event is there, the action is recorded and the user gets their success (UIC-173).
+      const stored = keyedId ? await eventFinder(store, session.id)({ id: keyedId }).catch(() => undefined) : undefined;
+      if (!stored) throw err;
+      const built = held.built;
+      if (!built?.attempt || stored.attempt !== built.attempt) {
+        // Another attempt with this key stored it first. It may not have told the agent (its answer was lost too, or it
+        // died), so this one does: at least once. Answered as its repeat (`key_reused` for another payload).
+        await own?.finish(stored.id).catch((e) => console.error("[ui-calling] finishEventKey failed", e));
+        deliver(stored);
+        return { ...(await repeat(stored)), repeat: true as const };
+      }
+      recorded(held);
+      trace(session, { step: "event.recorded", type, eventId: stored.id, wake: stored.wake });
+      deliver(stored);
+      await own?.finish(stored.id).catch((e) => console.error("[ui-calling] finishEventKey failed", e));
+      return { event: stored, data: screen, live: liveForScreen(live) };
+    }
     recorded(held);
     // The event is recorded and the user gets their success: a failure here only delays a retry nobody needs.
     await own?.finish(event.id).catch((err) => console.error("[ui-calling] finishEventKey failed", err));

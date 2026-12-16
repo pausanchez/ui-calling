@@ -587,6 +587,14 @@ function bootVerify(stores: UiStore[], more: Partial<UiCallingOptions> = {}) {
     },
   };
 }
+/** Sends a retry until its claim is stale (409 until then), however slow the runner: stalls only make it wait longer. */
+async function staleRetry(s: { post: (t: string, body: unknown) => Promise<{ status: number; json: any }> }, t: string, body: unknown) {
+  for (const end = Date.now() + 10_000; ; await sleep(50)) {
+    const res = await s.post(t, body);
+    if (res.status !== 409 || Date.now() > end) return res;
+  }
+}
+
 /** Wait for something another request does, instead of guessing how long it takes. */
 async function until(done: () => boolean | Promise<boolean>) {
   for (const end = Date.now() + 10_000; !(await done()); await sleep(1)) assert.ok(Date.now() < end, "still waiting after 10 s");
@@ -2084,6 +2092,201 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     }
     assert.equal(b.runs.length, 1);
     assert.equal(hung(), 1, "and the server's log says so, once");
+  });
+
+  // UIC-173: the event was stored, but the answer saying so never came back (a lost commit ack, the instance dying
+  // right after the write). The key stays claimed; once it's stale, the retry must find that event, not run the
+  // handler again and record the action twice.
+  await check(`${name}: an event stored whose answer was lost is confirmed at once, and told to the agent`, async () => {
+    const inner = await fresh();
+    let lose = false;
+    const store = new Proxy(inner, {
+      get(target, prop, receiver) {
+        if (prop === "appendEvent") {
+          return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
+            await target.appendEvent(e);
+            if (lose && e.kind === "domain") throw new Error("connection reset after commit");
+          };
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const told: string[] = [];
+    const s = boot(store, { eventKeyStaleMs: 300, onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    const t = await s.open();
+    lose = true;
+    const res = await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-acked-00" });
+    lose = false;
+    assert.equal(res.status, 200, "the event is there: a true confirmation");
+    assert.equal(res.json.repeat, undefined, "this attempt's own event, not a repeat");
+    assert.deepEqual(told, ["booked"]);
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-acked-00" })).json.repeat, true);
+    assert.deepEqual(s.runs, ["tap-acked-00"]);
+    assert.equal((await s.domain()).length, 1);
+  });
+
+  // UIC-173: the event was stored, but the answer saying so never came back, and the store can't be read either. The
+  // key stays claimed; once it's stale, the retry must find that event, not run the handler again.
+  await check(`${name}: an event stored whose answer was lost: the stale retry gets it, and the handler doesn't run again`, async () => {
+    const inner = await fresh();
+    let lose = false;
+    const store = new Proxy(inner, {
+      get(target, prop, receiver) {
+        if (prop === "appendEvent") {
+          return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
+            await target.appendEvent(e);
+            if (lose && e.kind === "domain") throw new Error("connection reset after commit");
+          };
+        }
+        if ((prop === "findEvent" || prop === "listEvents") && lose) return async () => { throw new Error("connection reset"); };
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const told: string[] = [];
+    const s = boot(store, { eventKeyStaleMs: 300, onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    const t = await s.open();
+    const log = console.error;
+    console.error = () => {}; // the server logs the failure: expected here
+    const lost = await (async () => {
+      // Reads before the handler work; from the write on, the store answers nothing.
+      let go!: () => void;
+      s.behave.hang = new Promise((r) => (go = r));
+      const pending = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-acked-01" });
+      await until(() => s.runs.length === 1);
+      lose = true;
+      s.behave.hang = undefined;
+      go();
+      return pending;
+    })().finally(() => (console.error = log));
+    lose = false;
+    assert.equal(lost.status, 500, "no false confirmation");
+    assert.deepEqual(told, [], "the agent wasn't told yet: the write's answer was lost");
+    const retried = await staleRetry(s, t, { type: "booked", payload: { seats: 1 }, key: "tap-acked-01" });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.json.repeat, true, "answered with the stored event");
+    assert.deepEqual(s.runs, ["tap-acked-01"], "the handler ran once");
+    assert.equal((await s.domain()).length, 1, "the action is recorded once");
+    assert.deepEqual(told, ["booked"], "and the agent is told of it, once");
+    // Another action with that key is refused, not answered with the stored one's result.
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-acked-01" })).json.error, "key_reused");
+  });
+
+  await check(`${name}: the stale retry of the action that filled the link gets its event, not too_many_events`, async () => {
+    const inner = await fresh();
+    let lose = false;
+    const store = new Proxy(inner, {
+      get(target, prop, receiver) {
+        if (prop === "appendEvent") {
+          return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
+            await target.appendEvent(e);
+            if (lose && e.kind === "domain") throw new Error("connection reset after commit");
+          };
+        }
+        if ((prop === "findEvent" || prop === "listEvents") && lose) return async () => { throw new Error("connection reset"); };
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    // The open is one event; the booking fills the link.
+    const s = boot(store, { eventKeyStaleMs: 300, maxEventsPerSession: 2 });
+    const t = await s.open();
+    const log = console.error;
+    console.error = () => {};
+    let go!: () => void;
+    s.behave.hang = new Promise((r) => (go = r));
+    const pending = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-filled-01" });
+    await until(() => s.runs.length === 1);
+    lose = true;
+    s.behave.hang = undefined;
+    go();
+    const lost = await pending.finally(() => (console.error = log));
+    lose = false;
+    assert.equal(lost.status, 500);
+    const retried = await staleRetry(s, t, { type: "booked", payload: { seats: 1 }, key: "tap-filled-01" });
+    assert.equal(retried.status, 200, `got ${retried.json.error}`);
+    assert.equal(retried.json.repeat, true);
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-other-001" })).json.error, "too_many_events", "other actions are still refused");
+  });
+
+  await check(`${name}, store without claims: two attempts of one key at once record one event, and a different payload is refused`, async () => {
+    const told: string[] = [];
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.id)) });
+    const t = await s.open();
+    let go!: () => void;
+    s.behave.hang = new Promise((r) => (go = r));
+    const a = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-twice-001" });
+    const b = s.post(t, { type: "booked", payload: { seats: 2 }, key: "tap-twice-001" });
+    await until(() => s.runs.length === 2); // both ran: the documented limit of a store without claims
+    s.behave.hang = undefined;
+    go();
+    const answers = (await Promise.all([a, b])).map((r) => r.json.error ?? r.status).sort();
+    assert.deepEqual(answers, [200, "key_reused"]);
+    assert.equal((await s.domain()).length, 1);
+    await sleep(20);
+    const [one] = await s.domain();
+    assert.ok(told.length >= 1 && told.every((id) => id === one!.id), "the agent is told of that one event, at least once");
+  });
+
+  await check(`${name}, store without claims: two attempts of one key and payload at once record one event, and the second is a repeat`, async () => {
+    const told: string[] = [];
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"), { onEvent: (e) => void (e.kind === "domain" && told.push(e.id)) });
+    const t = await s.open();
+    let go!: () => void;
+    s.behave.hang = new Promise((r) => (go = r));
+    const a = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-twice-002" });
+    const b = s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-twice-002" });
+    await until(() => s.runs.length === 2); // both ran: the documented limit of a store without claims
+    s.behave.hang = undefined;
+    go();
+    const answers = await Promise.all([a, b]);
+    assert.deepEqual(answers.map((r) => r.status), [200, 200]);
+    assert.deepEqual(answers.map((r) => r.json.repeat === true).sort(), [false, true], "one stored it, the other is its repeat");
+    assert.equal((await s.domain()).length, 1);
+    await sleep(20);
+    const [one] = await s.domain();
+    assert.ok(told.length >= 1 && told.every((id) => id === one!.id), "the agent is told of that one event, at least once");
+  });
+
+  await check(`${name}, store without claims: a retry of a finished action runs nothing and records nothing again`, async () => {
+    const s = boot(without(await fresh(), "claimEventKey", "finishEventKey", "releaseEventKey"));
+    const t = await s.open();
+    assert.equal((await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-noclaim-1" })).status, 200);
+    const again = await s.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-noclaim-1" });
+    assert.equal(again.json.repeat, true);
+    assert.deepEqual(s.runs, ["tap-noclaim-1"]);
+    assert.equal((await s.domain()).length, 1);
+  });
+
+  await check(`${name}: an instance that dies right after storing an event: the next one finds it, and runs nothing twice`, async () => {
+    const store = await fresh();
+    const dying = mortal(store);
+    const proxied = new Proxy(dying.store, {
+      get(target, prop, receiver) {
+        if (prop === "appendEvent") {
+          return async (e: Parameters<UiStore["appendEvent"]>[0]) => {
+            await target.appendEvent(e);
+            if (e.kind === "domain") dying.die(); // stored, and nothing after it (finishing the key) happens
+          };
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const before = boot(proxied, { eventKeyStaleMs: 300 });
+    const t = await before.open();
+    void before.post(t, { type: "booked", payload: { seats: 1 }, key: "tap-died-001" });
+    await until(() => before.runs.length === 1);
+    const told: string[] = [];
+    const after = boot(store, { eventKeyStaleMs: 300, onEvent: (e) => void (e.kind === "domain" && told.push(e.type)) });
+    await until(async () => (await after.domain()).length === 1);
+    const retried = await staleRetry(after, t, { type: "booked", payload: { seats: 1 }, key: "tap-died-001" });
+    assert.equal(retried.status, 200);
+    assert.deepEqual(told, ["booked"], "the new instance tells the agent");
+    assert.equal(retried.json.repeat, true, "answered with the stored event");
+    assert.deepEqual(after.runs, [], "the new instance doesn't run it again");
+    assert.equal((await after.domain()).length, 1, "the action is recorded once");
   });
 
   await check(`${name}: a restart mid-action: the new instance finishes nothing twice and runs the stale claim again`, async () => {
@@ -3778,6 +3981,35 @@ await check("drafts: a stale draft starts over, and a choice that's no longer of
   assert.deepEqual((await read("R-1")).draft, { step: "details", details: "", choice: null });
   await drafts.set("__surface__:user-1:R-2", { draft: { step: "review", details: "Two boxes", choice: "gone" }, submitted: null });
   assert.deepEqual((await read("R-2")).draft, { step: "choice", details: "Two boxes", choice: null });
+});
+
+// UIC-173: the submit saved its outcome, then storing the event failed. The retry of that tap finds the outcome
+// already saved: it must still record the event, or the agent never learns the user submitted.
+await check("drafts: a submit whose event failed to store is recorded on the retry of that tap", async () => {
+  const { store, state } = breakable(new MemoryStore());
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [__const__Impl], store, eventKeyStaleMs: 200 });
+  const run = await ui.runTool("show___surface__", { id: "R-3", locale: "en" }, who);
+  assert.ok(run.ok && !run.silent);
+  const token = run.link.url.split("/s/")[1];
+  await ui.open(token);
+  await ui.emit(token, "details_saved", { details: "Two boxes" }, { key: "tap-details-1" });
+  await ui.emit(token, "choice_saved", { choice: "a" }, { key: "tap-choice-01" });
+  state.broken = true;
+  const log = console.error;
+  console.error = () => {};
+  await assert.rejects(ui.emit(token, "submitted", {}, { key: "tap-submit-01" })).finally(() => (console.error = log));
+  state.broken = false;
+  // Until the claim is stale the retry is told it's still in progress; a slower runner only waits longer.
+  for (const end = Date.now() + 10_000; ; await sleep(50)) {
+    const err = await ui.emit(token, "submitted", {}, { key: "tap-submit-01" }).then(() => undefined, (e: { code?: string }) => e);
+    if (!err) break;
+    assert.ok(err.code === "in_progress" && Date.now() < end, `the retry failed: ${err.code}`);
+  }
+  const submitted = (await ui.events(who.conversationId)).filter((e) => e.kind === "domain" && e.type === "submitted");
+  assert.equal(submitted.length, 1, "the agent reads that the user submitted");
+  // A second tap from another tab (a new key) changes nothing and isn't recorded again.
+  await ui.emit(token, "submitted", {}, { key: "tap-submit-02" });
+  assert.equal((await ui.events(who.conversationId)).filter((e) => e.kind === "domain" && e.type === "submitted").length, 1);
 });
 
 if (only && !passed) throw new Error(`No check matches GUARANTEES_CHECK="${only}"`);

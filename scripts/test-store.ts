@@ -131,6 +131,13 @@ async function contract(name: string, store: UiStore) {
     // Silently returning everything would duplicate the agent's context, so a bad cursor must fail loudly.
     await assert.rejects(store.listEvents({ conversationId: "c1", after: "missing" }), UnknownEventError);
   });
+  await check(`${name}: an event whose ID is already stored is refused, and stored once`, async () => {
+    const twice = session("s-twice", "c-twice");
+    await store.createSession(twice, "hash-twice");
+    await store.appendEvent(ev("e-twice", twice, "booked"));
+    await assert.rejects(store.appendEvent(ev("e-twice", twice, "booked")));
+    assert.deepEqual((await store.listEvents({ sessionId: "s-twice" })).map((e) => e.id), ["e-twice"]);
+  });
   await check(`${name}: files keep their bytes, list by session in upload order, and delete`, async () => {
     const file = (id: string, sessionId: string) => ({ id, sessionId, slot: "photos", name: `${id}.png`, type: "image/png", size: 3, at: new Date().toISOString() });
     await store.putFile!(file("f1", "s-a"), new Uint8Array([1, 2, 3]));
