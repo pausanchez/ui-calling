@@ -101,11 +101,11 @@ Each entry has, in this order:
 
 ## Stores
 
-- **Promise:** the `UiStore` interface keeps sessions, events, files and claims; memory for tests, SQLite for one instance, Postgres for several.
+- **Promise:** the `UiStore` interface keeps sessions, events, files and claims; memory for tests, SQLite for one instance, Postgres for several. On Node 22, 23, 24 before 24.15 and 25 before 25.7, `node:sqlite` prints Node's `ExperimentalWarning`: expected, and said so by `init` and the docs, not silenced.
 - **Code:** [store.ts](packages/core/src/store.ts), [sqlite](packages/sqlite/src/index.ts), [postgres](packages/postgres/src/index.ts)
 - **API:** `ui.store`, `opts.store`, `MemoryStore`, `sqliteStore`, `postgresStore`, `POSTGRES_SCHEMA`
 - **Tests:** [test-store.ts](scripts/test-store.ts) (the contract, on every store), [test-guarantees.ts](scripts/test-guarantees.ts) (every scenario on every store: `restart`), [pg-server.ts](scripts/pg-server.ts)
-- **Crosses:** every capability that stores something; [Several instances and claims](#several-instances-and-claims), [Forgetting a user](#forgetting-a-user)
+- **Crosses:** every capability that stores something; [Several instances and claims](#several-instances-and-claims), [Forgetting a user](#forgetting-a-user), [CLI, registry and templates](#cli-registry-and-templates) (what `init` says about the SQLite store)
 
 ## Several instances and claims
 
@@ -177,7 +177,7 @@ Each entry has, in this order:
 - **Code:** [cli](packages/cli/bin/ui-calling.mjs), [registry](packages/cli/registry/registry.json), [parts](packages/cli/registry/parts/screen-kit.tsx), [templates](packages/cli/templates), [GUIDE.md](packages/cli/GUIDE.md), [recipes](packages/cli/recipes/README.md)
 - **API:** the `ui-calling` commands
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs), [test-parts.ts](scripts/test-parts.ts), [test-guide.ts](scripts/test-guide.ts), [typecheck-strict.mjs](scripts/typecheck-strict.mjs), [test-guarantees.ts](scripts/test-guarantees.ts) (`a stale draft`); a real app by hand (AGENTS.md, "Packages and builds")
-- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs), [Demo and public try page](#demo-and-public-try-page)
+- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs, and its note on Node's SQLite warning), [Demo and public try page](#demo-and-public-try-page)
 
 ## The frozen API
 
