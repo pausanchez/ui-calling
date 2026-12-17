@@ -39,7 +39,7 @@ Real people, without a client: the [event concierge](https://github.com/pausanch
   - `packages/cli/GUIDE.md`: the "Not on npm yet" note at the top.
   - The `v0.0.1-preview` GitHub release: mark it superseded by the npm preview.
   - The docs page artifact, if it's still shared: its "Pre-release" note.
-- [x] Set the version in every `packages/*/package.json`, and the `@ui-calling/core` range in `server`, `react`, `sqlite`, `postgres` and the adapters (`^0.1.0-preview.N`, the current preview, which also accepts later previews and `0.1.0`).
+- [x] Set the version in every `packages/*/package.json`, and the `@ui-calling/core` range in `server`, `react`, `sqlite`, `postgres`, `s3` and the adapters (`^0.1.0-preview.N`, the current preview, which also accepts later previews and `0.1.0`).
 - [x] `npm run build`.
 - [x] Try the packed tarballs in fresh apps, as in AGENTS.md: `create-next-app`, install the tarballs, `init`, `new` (both templates), `next build`, then `npx ui-calling link` against `next dev`; the same on create-vite (`tsc -b`, `vite build`, a screen with one `npm run dev`, from an app without Tailwind), on create-react-router (`npm run typecheck`, `react-router build`), and on a plain Express app (`init`, `uiCallingNodeHandler`, `link`, `events`).
 
@@ -56,7 +56,7 @@ Order matters: core first, the CLI last.
 ```bash
 npm run build
 npm publish -w packages/core --tag next
-npm publish -w packages/sqlite -w packages/postgres -w packages/server -w packages/react --tag next
+npm publish -w packages/sqlite -w packages/postgres -w packages/s3 -w packages/server -w packages/react --tag next
 npm publish -w packages/anthropic -w packages/ai-sdk -w packages/openai -w packages/mcp -w packages/adk -w packages/bedrock -w packages/otel -w packages/twilio --tag next
 npm publish -w packages/cli --tag next
 ```
@@ -75,7 +75,7 @@ Then tag it (`git tag v0.1.0-preview.N && git push origin v0.1.0-preview.N`), an
 
 ```bash
 V=0.1.0-preview.1
-for p in @ui-calling/core @ui-calling/sqlite @ui-calling/postgres @ui-calling/server @ui-calling/react @ui-calling/anthropic @ui-calling/ai-sdk @ui-calling/openai @ui-calling/mcp @ui-calling/adk @ui-calling/bedrock @ui-calling/otel @ui-calling/twilio ui-calling; do npm dist-tag add $p@$V latest; done
+for p in @ui-calling/core @ui-calling/sqlite @ui-calling/postgres @ui-calling/s3 @ui-calling/server @ui-calling/react @ui-calling/anthropic @ui-calling/ai-sdk @ui-calling/openai @ui-calling/mcp @ui-calling/adk @ui-calling/bedrock @ui-calling/otel @ui-calling/twilio ui-calling; do npm dist-tag add $p@$V latest; done
 ```
 
 ## 4. Docs site

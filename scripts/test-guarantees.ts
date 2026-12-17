@@ -11,7 +11,9 @@ import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { MemoryStore, SurfaceError, TurnAbortedError, TurnBusyError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type TraceStep, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { MemoryStore, objectStorageFiles, SurfaceError, TurnAbortedError, TurnBusyError, createUiCalling, defineSurface, event, formatEventsForAgent, implement, type SurfaceContext, type TraceStep, type UiCallingInternal, type UiCallingOptions, type UiStore } from "@ui-calling/core";
+import { s3Bucket } from "@ui-calling/s3";
+import { fakeS3 } from "./fake-s3";
 import { uiCallingHandler } from "@ui-calling/server";
 import { uiCallingNodeHandler } from "@ui-calling/server/node";
 import { sqliteIdentity, sqliteStore, type VerifyResult } from "@ui-calling/sqlite";
@@ -3963,7 +3965,7 @@ async function uploadScenarios(name: string, fresh: () => Promise<UiStore>) {
     const s = bootUploads(new Proxy(inner, {
       get(target, prop) {
         const v = Reflect.get(target, prop, target);
-        if (prop === "getFile" && down) return async () => Promise.reject(new Error("connection reset"));
+        if ((prop === "getFile" || prop === "getFileInfo") && down) return async () => Promise.reject(new Error("connection reset"));
         return typeof v === "function" ? v.bind(target) : v;
       },
     }));
@@ -4148,6 +4150,48 @@ try {
     await removedSurfaceScenarios(name, fresh);
     await churnScenarios(name, fresh);
   }
+  // Files in a bucket (UIC-177): what uploads and forget promise holds with the bytes on S3.
+  const s3 = fakeS3({ pageSize: 2, deleteMax: 2 });
+  let bucket = 0;
+  const inBucket: [string, () => Promise<UiStore>][] = [
+    ["memory + s3", async () => objectStorageFiles(new MemoryStore(), s3Bucket(s3.client, `g${bucket++}`, { deleteBatchSize: 2 }))],
+    ["postgres + s3", async () => objectStorageFiles(postgresStore(await pglite()), s3Bucket(s3.client, `g${bucket++}`, { deleteBatchSize: 2 }))],
+  ];
+  for (const [name, make] of inBucket) {
+    await uploadScenarios(name, make);
+    await forgetScenarios(name, make);
+  }
+  await check("memory: reading a file reads the store once (no separate check that loads the bytes too)", async () => {
+    let reads = 0;
+    const inner = new MemoryStore();
+    const counted = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop === "getFile") return async (id: string) => (reads++, target.getFile(id));
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const s = bootUploads(counted);
+    const t = await s.open();
+    const id = await s.photo(t);
+    reads = 0;
+    assert.ok((await s.ui.file(t, id)).bytes.length > 0);
+    assert.equal(reads, 1);
+  });
+  await check("memory + s3: checking which link may use a file reads the store, not the bucket; only reading it fetches the bytes", async () => {
+    const s = bootUploads(objectStorageFiles(new MemoryStore(), s3Bucket(s3.client, `g${bucket++}`)));
+    const t = await s.open();
+    const id = await s.photo(t);
+    const before = s3.calls.length;
+    await s.ui.emit(t, "photo_drafted", { photo: id });
+    await s.ui.emit(t, "photo_sent", { photo: id });
+    assert.deepEqual(s3.calls.slice(before).filter((c) => c.startsWith("get")), [], "no download to check a file");
+    assert.equal(await s.deletable(t, id), false, "kept: the user sent it");
+    assert.deepEqual(s3.calls.slice(before).filter((c) => c.startsWith("get")), []);
+    const read = await s.ui.file(t, id);
+    assert.ok(read.bytes.length > 0);
+    assert.equal(s3.calls.slice(before).filter((c) => c.startsWith("get")).length, 1, "reading it is the one download");
+  });
   await verifyOddities();
   await limitsOverTime("memory", () => new MemoryStore());
   await limitsOverTime("memory without atomic operations", () => without(new MemoryStore(), "addToSession", "claimEventKey", "finishEventKey", "releaseEventKey"));

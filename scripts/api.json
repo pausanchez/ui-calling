@@ -24,6 +24,7 @@
     "matchesEvent",
     "matchesForget",
     "mergeLive",
+    "objectStorageFiles",
     "payloadValues",
     "pickLocalized",
     "userText"
@@ -60,6 +61,9 @@
   "@ui-calling/postgres": [
     "POSTGRES_SCHEMA",
     "postgresStore"
+  ],
+  "@ui-calling/s3": [
+    "s3Bucket"
   ],
   "@ui-calling/anthropic": [
     "anthropicContent",

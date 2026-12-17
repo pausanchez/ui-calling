@@ -82,7 +82,7 @@ export function createEmit(
         const own = (await store.listFiles?.(session.id)) ?? [];
         if (!ids) return own.map(fileRef);
         // By ID, files from this user's earlier links to the same screen count too: a draft outlives its link.
-        const found = await Promise.all(ids.map(async (id) => own.find((f) => f.id === id) ?? (await usableFile(session, id))?.file));
+        const found = await Promise.all(ids.map(async (id) => own.find((f) => f.id === id) ?? (await usableFile(session, id))));
         return found.filter((f): f is UiFile => Boolean(f)).map(fileRef);
       },
       resolve: () => impls.get(session.surface)!.resolve(session.input as never, ctx),

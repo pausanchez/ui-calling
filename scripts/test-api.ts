@@ -16,6 +16,7 @@ const ENTRIES = [
   "@ui-calling/react",
   "@ui-calling/sqlite",
   "@ui-calling/postgres",
+  "@ui-calling/s3",
   "@ui-calling/anthropic",
   "@ui-calling/ai-sdk",
   "@ui-calling/openai",
