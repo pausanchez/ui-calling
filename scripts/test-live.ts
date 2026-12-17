@@ -3,8 +3,9 @@
 // workflow (.github/workflows/live-adapters.yml) runs it, with the lockfile's SDKs and with each SDK's @latest.
 //
 // Run: npx tsx -C ui-calling-source scripts/test-live.ts
-//   ANTHROPIC_API_KEY  anthropic and ai-sdk (with @ai-sdk/anthropic)   ANTHROPIC_LIVE_MODEL (default claude-haiku-5-5)
-//   OPENAI_API_KEY     openai (Responses API)                          OPENAI_LIVE_MODEL (default gpt-5-mini)
+//   ANTHROPIC_API_KEY  anthropic and ai-sdk (with @ai-sdk/anthropic)   ANTHROPIC_LIVE_MODEL (default claude-haiku-5-5;
+//     another must accept `effort` and a forced tool_choice: not Haiku 4.5, nor Opus 5.5 or Sonnet 5.5)
+//   OPENAI_API_KEY     openai (Responses API)                          OPENAI_LIVE_MODEL (default gpt-5.4-nano)
 //   LIVE_REPORT=<file> writes a Markdown report of what failed, for the alert issue
 //   LIVE_REQUIRE=ANTHROPIC_API_KEY,OPENAI_API_KEY  keys whose absence fails (the nightly run): a secret that went missing
 //     must not read as a passing night
@@ -21,65 +22,71 @@ import { BedrockRuntimeClient, ConverseCommand, type ContentBlock, type Message 
 import { Client } from "@modelcontextprotocol/sdk/client";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createUiCalling, defineSurface, event, implement, type SurfaceLink, type UiEvent } from "@ui-calling/core";
+import { createUiCalling, defineSurface, event, implement, SurfaceError, type SurfaceLink, type UiEvent } from "@ui-calling/core";
 import { anthropicContent, anthropicToolResult, anthropicTools } from "@ui-calling/anthropic";
 import { aiSdkContent, aiSdkTools } from "@ui-calling/ai-sdk";
 import { openaiResponsesContent, openaiResponsesTools, runResponsesFunctionCall } from "@ui-calling/openai";
 import { bedrockContent, bedrockToolResult, bedrockTools } from "@ui-calling/bedrock";
 import { createUiCallingMcpServer } from "@ui-calling/mcp";
 
-/** A booking the user confirms on the screen: the reference only exists once they did. */
-const REFERENCE = "R-4821";
+/**
+ * A booking the user tries to confirm on the screen, and the restaurant's booking system is down. A failure is the
+ * case where the woken turn must speak: the library tells the model to stay silent after a success the screen already
+ * showed, and a refusal (`refused: true`) doesn't wake it at all.
+ */
 const booking = defineSurface({
   name: "booking",
   description: "Shows the user's table booking, where they can confirm it.",
   input: z.object({ booking_id: z.string() }),
-  data: z.object({ id: z.string(), status: z.enum(["pending", "confirmed"]), reference: z.string().nullable() }),
-  events: { confirmed: event(z.object({}), { describe: () => "User confirmed the booking", wake: true }) },
+  data: z.object({ id: z.string(), time: z.string() }),
+  events: { confirmed: event(z.object({}), { describe: () => "User tried to confirm the booking", wake: true, reasons: ["booking_system_down"] }) },
 });
 
-const SYSTEM = [
-  "You help people with their table bookings. To show a booking, call show_booking with its ID.",
-  "When a message says the user confirmed a booking on the screen, tell them it's confirmed and give its reference number, in one short sentence.",
-].join(" ");
+const SYSTEM = "You help people with their table bookings. To show a booking, call show_booking with its ID.";
 const ASK = "Please show me booking B-7 so I can confirm it.";
 
 /** One runtime per adapter: the screen's event goes to that adapter's woken turn only. */
 function makeUi() {
-  const confirmed = new Set<string>();
   const woken: UiEvent[] = [];
   const ui = createUiCalling({
     baseUrl: "https://ui.example.com",
     onEvent: (e) => void (e.wake && woken.push(e)),
     surfaces: [
       implement(booking, {
-        resolve: async ({ booking_id }) => ({ id: booking_id, status: confirmed.has(booking_id) ? "confirmed" : "pending", reference: confirmed.has(booking_id) ? REFERENCE : null }),
-        summarize: (d) => (d.reference ? `Booking ${d.id} is confirmed, reference ${d.reference}.` : `Booking ${d.id} is waiting for the user to confirm it.`),
+        resolve: async ({ booking_id }) => ({ id: booking_id, time: "21:00" }),
+        summarize: (d) => `Booking ${d.id}, a table at ${d.time}, waiting for the user to confirm it.`,
         on: {
-          confirmed: async (_p, ctx) => {
-            confirmed.add(ctx.input.booking_id);
-            return ctx.resolve();
+          confirmed: async () => {
+            throw new SurfaceError("booking_system_down", "The restaurant's booking system didn't answer", { retryable: true });
           },
         },
       }),
     ],
   });
   const who = { conversationId: "live-1", subject: "user-1" };
-  /** What the screen does: open the link and confirm. Returns the events the woken turn reads. */
+  /** What the screen does: open the link and confirm, which fails. Returns the events the woken turn reads. */
   const confirmOnScreen = async (link: SurfaceLink | undefined) => {
     assert.ok(link, "the model's tool call made a link");
     const token = link.url.split("/s/")[1]!;
     await ui.open(token);
     await ui.emit(token, "opened");
-    await ui.emit(token, "confirmed", {});
-    assert.equal(woken.length, 1, "the confirmation woke the agent");
+    await assert.rejects(ui.emit(token, "confirmed", {}), (err: Error & { code?: string }) => err.code === "upstream_error", "the screen hears the failure");
+    // Once: an error wakes the agent once per code and link.
+    assert.equal(woken.length, 1, "the failure woke the agent, once");
     return woken.splice(0);
   };
   return { ui, who, confirmOnScreen };
 }
 
-// Models reformat: "R‑4821" with a non-breaking hyphen, "R 4821".
-const saysReference = (text: string) => assert.ok(/R.?4821/.test(text), `the woken turn's reply gives the reference ${REFERENCE}; it said: ${JSON.stringify(text.slice(0, 300))}`);
+/**
+ * The woken turn told the user it didn't work. `how`: what the model did on the way (tools called, why it
+ * stopped), so an empty reply says why it was empty.
+ */
+const explainsFailure = ({ text, how }: { text: string; how: string[] }) => {
+  const said = `it said: ${JSON.stringify(text.slice(0, 300))} (${how.join(", ") || "nothing else"})`;
+  assert.ok(!how.includes("called stay_silent"), `the woken turn replies to a failure, never stay_silent; ${said}`);
+  assert.match(text, /booking system|system (is |was )?(down|unavailable)|(system|restaurant).{0,40}(respond|answer|unavailable|not available)|didn.?t (go through|work)|(couldn.?t|could not|can.?t|cannot|unable to|(wasn.?t|not) able to) (be )?(confirm|complete)|(isn.?t|not|wasn.?t|hasn.?t been) (yet )?confirmed|confirm\w*.{0,30}fail|fail\w*.{0,30}confirm/i, `the woken turn's reply says the confirmation didn't go through; ${said}`);
+};
 
 type Outcome = { adapter: string; sdk: string; status: "ok" | "skip" | "fail"; step?: string; error?: string; why?: string };
 const outcomes: Outcome[] = [];
@@ -145,7 +152,7 @@ if (process.argv[2] === "--mcp-server") {
 }
 
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_LIVE_MODEL || "claude-haiku-5-5";
-const OPENAI_MODEL = process.env.OPENAI_LIVE_MODEL || "gpt-5-mini";
+const OPENAI_MODEL = process.env.OPENAI_LIVE_MODEL || "gpt-5.4-nano";
 
 await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) => {
   const client = new Anthropic();
@@ -153,17 +160,21 @@ await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) =
   /** The guide's manual loop, cut to what the test needs: tool calls until a reply. */
   const turn = async (messages: Anthropic.MessageParam[], woken: boolean, force?: string) => {
     let link: SurfaceLink | undefined;
+    const how: string[] = [];
     for (let round = 0; round < 4; round++) {
       const reply = await client.messages.create({
-        model: ANTHROPIC_MODEL, max_tokens: 400, system: SYSTEM, messages,
+        // Haiku 5.5 thinks by default, and thinking counts against max_tokens: 400 cut replies off before the text.
+        model: ANTHROPIC_MODEL, max_tokens: 4000, output_config: { effort: "low" }, system: SYSTEM, messages,
         tools: anthropicTools(ui, undefined, { woken }),
         ...(force && round === 0 ? { tool_choice: { type: "tool" as const, name: force } } : {}),
       });
-      if (reply.stop_reason !== "tool_use") return { text: reply.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(""), link };
+      how.push(`stop_reason ${reply.stop_reason}`);
+      if (reply.stop_reason !== "tool_use") return { text: reply.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(""), link, how };
       messages.push({ role: "assistant", content: reply.content });
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const block of reply.content) {
         if (block.type !== "tool_use") continue;
+        how.push(`called ${block.name}`);
         const { result, run } = await anthropicToolResult(ui, block, { ...who, woken });
         assert.ok(run.ok, `the tool call ran: ${JSON.stringify(result.content)}`);
         if (!run.silent) link = run.link;
@@ -177,10 +188,10 @@ await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) =
   step("the user's turn: the model opens the screen");
   const first = await turn(messages, false, "show_booking");
   messages.push({ role: "assistant", content: first.text || "Here it is." });
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
-  saysReference((await turn(messages, true)).text);
+  explainsFailure(await turn(messages, true));
 });
 
 await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
@@ -190,19 +201,19 @@ await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
   let link: SurfaceLink | undefined;
   step("the user's turn: the model opens the screen");
   const first = await generateText({
-    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 400,
+    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 4000,
     tools: aiSdkTools(ui, who, { onLink: (l) => (link = l) }),
     prepareStep: ({ stepNumber }) => (stepNumber === 0 ? { toolChoice: { type: "tool", toolName: "show_booking" } } : {}),
   });
   messages.push(...first.responseMessages);
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(link);
   messages.push({ role: "user", content: aiSdkContent(await ui.agentContent(events, { woken: true })) });
   const second = await generateText({
-    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 400,
+    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 4000,
     tools: aiSdkTools(ui, { ...who, woken: true }, { woken: true }),
   });
-  saysReference(second.text);
+  explainsFailure({ text: second.steps.map((st) => st.text).join("\n"), how: [...second.steps.flatMap((st) => st.toolCalls.map((c) => `called ${c.toolName}`)), `finishReason ${second.finishReason}`] });
 });
 
 await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
@@ -210,6 +221,7 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
   const { ui, who, confirmOnScreen } = makeUi();
   const turn = async (items: OpenAI.Responses.ResponseInputItem[], woken: boolean, force?: string) => {
     let link: SurfaceLink | undefined;
+    const how: string[] = [];
     for (let round = 0; round < 4; round++) {
       const response = await client.responses.create({
         // Reasoning tokens count against max_output_tokens: low effort leaves room for the reply. Only reasoning
@@ -225,8 +237,9 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
       // would need `include: ["reasoning.encrypted_content"]`).
       items.push(...(response.output as OpenAI.Responses.ResponseInputItem[]));
       const calls = response.output.filter((i) => i.type === "function_call");
-      if (!calls.length) return { text: response.output_text, link };
+      if (!calls.length) return { text: response.output_text, link, how };
       for (const call of calls) {
+        how.push(`called ${call.name}`);
         const { item, run } = await runResponsesFunctionCall(ui, call, { ...who, woken });
         assert.ok(run.ok, `the tool call ran: ${JSON.stringify(item.output)}`);
         if (!run.silent) link = run.link;
@@ -238,10 +251,10 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
   const items: OpenAI.Responses.ResponseInputItem[] = [{ role: "user", content: ASK }];
   step("the user's turn: the model opens the screen");
   const first = await turn(items, false, "show_booking");
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   items.push({ role: "user", content: openaiResponsesContent(await ui.agentContent(events, { woken: true })) });
-  saysReference((await turn(items, true)).text);
+  explainsFailure(await turn(items, true));
 });
 
 // No AWS account: the Converse request our helpers build goes through the real SDK's types and serializer, and a
@@ -279,7 +292,7 @@ await live("bedrock", "@aws-sdk/client-bedrock-runtime", undefined, async (step)
   const [toolResult, ...woken] = sent.messages[2]!.content as [{ toolResult: { toolUseId: string; content: { text: string }[] } }, ...{ text?: string }[]];
   assert.equal(toolResult.toolResult.toolUseId, "tu-1");
   assert.equal((JSON.parse(toolResult.toolResult.content[0]!.text) as { status: string }).status, "link_ready");
-  assert.match(woken.map((b) => b.text ?? "").join(""), /confirmed the booking/, "the woken turn's events went out as text");
+  assert.match(woken.map((b) => b.text ?? "").join(""), /booking_system_down|booking system/, "the woken turn's events went out as text");
 });
 
 // MCP needs no provider: a real client talks to the server over stdio, in another process, as a desktop client does.
