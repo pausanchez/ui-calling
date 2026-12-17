@@ -6,7 +6,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineSurface, event, findEventIn, implement, type EventMatch, type UiCallingOptions, type UiEvent, type UiSession, type UiStore } from "@ui-calling/core";
+import { MemoryStore, TurnBusyError, UnknownEventError, createUiCalling, defineSurface, event, findEventIn, implement, objectStorageFiles, type EventMatch, type UiCallingOptions, type UiEvent, type UiFile, type UiSession, type UiStore } from "@ui-calling/core";
+import { s3Bucket } from "@ui-calling/s3";
+import { fakeS3 } from "./fake-s3";
 import { sqliteIdentity, sqliteStore } from "@ui-calling/sqlite";
 import { postgresStore } from "@ui-calling/postgres";
 import { PGlite } from "@electric-sql/pglite";
@@ -450,6 +452,150 @@ await contract("postgres", postgresStore(pg));
 // A real server when TEST_DATABASE_URL is set (CI): the same contract over a pg Pool.
 const server = testDatabaseUrl ? pgServer(testDatabaseUrl) : undefined;
 if (server) await contract("postgres server", postgresStore((await server.database()).pool()));
+// Files in a bucket (UIC-177): the same contract with the bytes on S3, on S3's limits made small so paging runs.
+const s3 = fakeS3({ pageSize: 2, deleteMax: 2 });
+await contract("memory + s3", objectStorageFiles(new MemoryStore(), s3Bucket(s3.client, "contract-memory", { deleteBatchSize: 2 })));
+await contract("sqlite + s3", objectStorageFiles(sqliteStore(join(dir, "contract-s3.db")), s3Bucket(s3.client, "contract-sqlite", { deleteBatchSize: 2 })));
+const pgS3 = new PGlite();
+await contract("postgres + s3", objectStorageFiles(postgresStore(pgS3), s3Bucket(s3.client, "contract-postgres", { prefix: "ui-calling/", deleteBatchSize: 2 })));
+await objectStorage();
+
+/** What only a store with its files in a bucket can get wrong: where the bytes are, and what's left there. */
+async function objectStorage() {
+  const upload = (id: string, sessionId: string): UiFile => ({ id, sessionId, slot: "photos", name: `${id}.png`, type: "image/png", size: 3, at: new Date().toISOString() });
+  const fresh = (bucket: string) => {
+    const base = new MemoryStore();
+    return { base, store: objectStorageFiles(base, s3Bucket(s3.client, bucket, { prefix: "ui/", deleteBatchSize: 2 })) };
+  };
+  await check("s3: the bytes go to the bucket, under the session; the store keeps the rest of the file", async () => {
+    const { base, store } = fresh("where");
+    await store.putFile!(upload("f1", "s1"), new Uint8Array([1, 2, 3]));
+    assert.deepEqual(s3.keys("where"), ["ui/s1/f1"]);
+    assert.equal(s3.objects.get("where/ui/s1/f1")!.type, "image/png");
+    assert.equal((await base.getFile("f1"))!.bytes.length, 0, "no bytes in the store");
+    const got = await store.getFile!("f1");
+    assert.deepEqual([...got!.bytes], [1, 2, 3]);
+    assert.equal(got!.file.name, "f1.png");
+    assert.deepEqual((await store.listFiles!("s1")).map((f) => f.id), ["f1"]);
+    assert.equal(await store.fileExists!("f1"), true);
+    await store.deleteFile!("f1");
+    assert.deepEqual(s3.keys("where"), [], "deleting a file deletes its object");
+    assert.equal(await store.getFile!("f1"), undefined);
+  });
+  await check("s3: forget deletes the bucket's objects for the sessions it deletes, and only those, past a page of keys", async () => {
+    const { store } = fresh("forget");
+    const s = (id: string, conversationId: string, subject: string, expiresAt?: string) => ({ ...session(id, conversationId), subject, ...(expiresAt ? { expiresAt } : {}) });
+    const sessions = [s("a1", "conv-a", "u1"), s("a2", "conv-a", "u1"), s("b1", "conv-b", "u2"), s("c1", "conv-c", "u3", "2020-01-01T00:00:00.000Z")];
+    for (const x of sessions) await store.createSession(x, `h-${x.id}`);
+    // More files than a list page or a delete request holds (2 each here).
+    for (const [f, sid] of [["fa1", "a1"], ["fa2", "a1"], ["fa3", "a1"], ["fa4", "a2"], ["fb1", "b1"], ["fc1", "c1"]] as const) await store.putFile!(upload(f, sid), new Uint8Array([1]));
+    // Objects the store doesn't list (uploads that landed meanwhile), more than a list page.
+    for (const o of ["o1", "o2", "o3"]) s3.objects.set(`forget/ui/a1/${o}`, { bytes: new Uint8Array([1]) });
+    const before = s3.calls.length;
+    assert.deepEqual(await store.forget!({ conversationId: "conv-a" }), { sessions: 2, events: 0, files: 4 });
+    const made = s3.calls.slice(before);
+    assert.deepEqual(made.filter((c) => c.startsWith("delete-many")), ["delete-many 2", "delete-many 2", "delete-many 2", "delete-many 1"], "the listed four, then the three by prefix, in requests of two");
+    assert.equal(made.filter((c) => c === "list ui/a1/").length, 2, "a1's three unlisted keys take two list pages");
+    assert.deepEqual(s3.keys("forget"), ["ui/b1/fb1", "ui/c1/fc1"]);
+    const cron = s3.calls.length;
+    assert.equal((await store.forget!({ expiredBefore: new Date().toISOString() })).files, 1);
+    assert.deepEqual(s3.calls.slice(cron), ["delete ui/c1/fc1"], "a link long expired takes no uploads: no list request");
+    assert.deepEqual(s3.keys("forget"), ["ui/b1/fb1"]);
+    await store.forget!({ subject: "u2" });
+    assert.deepEqual(s3.keys("forget"), []);
+  });
+  await check("s3: an upload that ends after forget deleted its session leaves nothing in the bucket", async () => {
+    const { store } = fresh("late");
+    await store.createSession({ ...session("gone", "conv-gone"), subject: "u-gone" }, "h-gone");
+    await store.forget!({ subject: "u-gone" });
+    await store.putFile!(upload("f-late", "gone"), new Uint8Array([1, 2]));
+    assert.equal(await store.getFile!("f-late"), undefined);
+    assert.deepEqual(s3.keys("late"), [], "the object it wrote is deleted again");
+  });
+  await check("s3: an upload the bucket refuses stores nothing, and the error reaches the caller", async () => {
+    const { base, store } = fresh("refuse");
+    s3.failNext.put = 1;
+    await assert.rejects(store.putFile!(upload("f1", "s1"), new Uint8Array([1])));
+    assert.deepEqual(await base.listFiles("s1"), []);
+    assert.deepEqual(s3.keys("refuse"), []);
+  });
+  await check("s3: a delete the bucket refuses keeps the file listed, so deleting it again works", async () => {
+    const { store } = fresh("undeleted");
+    await store.putFile!(upload("f1", "s1"), new Uint8Array([1]));
+    s3.failNext.delete = 1;
+    await assert.rejects(store.deleteFile!("f1"));
+    assert.deepEqual((await store.listFiles!("s1")).map((f) => f.id), ["f1"], "still listed: nothing points at a lost object");
+    await store.deleteFile!("f1");
+    assert.deepEqual(s3.keys("undeleted"), []);
+  });
+  await check("s3: wrapping a store opens nothing: no database file, no query, until it's used (next build, Docker)", async () => {
+    const path = join(dir, "lazy-s3.db");
+    const lite = objectStorageFiles(sqliteStore(path), s3Bucket(s3.client, "lazy"));
+    assert.equal(existsSync(path), false, "wrapping sqliteStore must not create the database");
+    await lite.getSession("none");
+    assert.equal(existsSync(path), true);
+    let queries = 0;
+    const down = { query: async () => { queries++; throw new Error("no database at build time"); } };
+    const pgWrapped = objectStorageFiles(postgresStore(down), s3Bucket(s3.client, "lazy"));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(queries, 0, "wrapping postgresStore must not query");
+    await assert.rejects(pgWrapped.getSession("none"), /no database/);
+  });
+  await check("s3: a forget the bucket refuses before the store forgot deletes nothing, so asking again deletes the sessions and their objects", async () => {
+    for (const fail of ["delete", "list"] as const) {
+      const { store } = fresh(`forget-retry-${fail}`);
+      await store.createSession({ ...session(`r-${fail}`, "conv-r"), subject: `u-${fail}` }, `h-r-${fail}`);
+      await store.putFile!(upload(`fr-${fail}`, `r-${fail}`), new Uint8Array([1]));
+      await store.putFile!(upload(`fr2-${fail}`, `r-${fail}`), new Uint8Array([1]));
+      s3.failNext[fail] = 1;
+      if (fail === "delete") {
+        await assert.rejects(store.forget!({ subject: `u-${fail}` }));
+        assert.equal((await store.forget!({ subject: `u-${fail}` })).sessions, 1, "the retry finds the session");
+      } else {
+        // A list fails in the pass by prefix, after the store forgot: it's logged, and forget still answers.
+        const log = console.error;
+        let logged = "";
+        console.error = (m: string) => (logged = m);
+        const result = await store.forget!({ subject: `u-${fail}` }).finally(() => (console.error = log));
+        assert.deepEqual(result, { sessions: 1, events: 0, files: 2 });
+        assert.match(logged, /r-list\//, "the log names the prefix it couldn't sweep");
+      }
+      s3.failNext[fail] = 0;
+      assert.deepEqual(s3.keys(`forget-retry-${fail}`), [], `${fail}: no object is left`);
+    }
+  });
+  await check("s3: objects a delete request leaves in place, or a bucket that doesn't exist, are errors, not files that look gone", async () => {
+    const { store } = fresh("partial");
+    await store.createSession({ ...session("p1", "conv-p"), subject: "u-p" }, "h-p1");
+    for (const f of ["pa", "pb"]) await store.putFile!(upload(f, "p1"), new Uint8Array([1]));
+    s3.undeletable.add("ui/p1/pa");
+    await assert.rejects(store.forget!({ subject: "u-p" }), /didn't delete 1 object/);
+    s3.undeletable.clear();
+    assert.equal((await store.forget!({ subject: "u-p" })).sessions, 1);
+    assert.deepEqual(s3.keys("partial"), []);
+    const { store: typo } = fresh("typo");
+    await typo.putFile!(upload("t1", "s1"), new Uint8Array([1])).catch(() => {});
+    s3.missingBuckets.add("typo");
+    await assert.rejects(typo.putFile!(upload("t2", "s1"), new Uint8Array([1])), /NoSuchBucket/);
+    await assert.rejects(typo.getFile!("t1"), /NoSuchBucket/, "a missing bucket isn't a missing file");
+    s3.missingBuckets.delete("typo");
+  });
+  await check("s3: a file whose object is gone reads as no file, not as an empty one", async () => {
+    const { store } = fresh("lost");
+    await store.putFile!(upload("f1", "s1"), new Uint8Array([1]));
+    s3.objects.delete("lost/ui/s1/f1");
+    assert.equal(await store.getFile!("f1"), undefined);
+  });
+  await check("s3: wrapping a store without files, or forgetting on one that can't list sessions, says what's missing", async () => {
+    const bucket = s3Bucket(s3.client, "missing");
+    const { putFile: _p, getFile: _g, listFiles: _l, deleteFile: _d, ...noFiles } = new MemoryStore() as unknown as Record<string, unknown>;
+    void [_p, _g, _l, _d];
+    assert.throws(() => objectStorageFiles(noFiles as unknown as UiStore, bucket), /putFile/);
+    const base = new MemoryStore();
+    const noList = objectStorageFiles(Object.assign(Object.create(base), { listSessions: undefined }) as UiStore, bucket);
+    await assert.rejects(noList.forget!({ subject: "u" }), /listSessions/);
+  });
+}
 
 // A surface and a helper to build a runtime over a given store, as a fresh process would.
 const ticket = defineSurface({

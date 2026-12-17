@@ -28,14 +28,22 @@ export function createFiles({ store, impls }: RuntimeContext, { hasClaims, claim
    * A file this link may use: uploaded through it, or through an earlier link of the same user (subject) to
    * the same surface. Anything else is invisible, so a file ID alone never opens another user's upload.
    */
-  async function usableFile(session: UiSession, id: string) {
-    const found = await store.getFile?.(id);
-    if (!found) return undefined;
-    if (found.file.sessionId === session.id) return found;
+  async function usableFile(session: UiSession, id: string): Promise<UiFile | undefined> {
+    const found = await fileInfo(id);
+    return found && ((await mayUse(session, found)) ? found : undefined);
+  }
+
+  async function mayUse(session: UiSession, found: UiFile) {
+    if (found.sessionId === session.id) return true;
     // Without listSessions, deleteFile can't tell a draft's photo from one the user sent: no reuse across links.
-    if (!store.listSessions) return undefined;
-    const owner = await store.getSession(found.file.sessionId);
-    return owner && owner.subject === session.subject && owner.surface === session.surface ? found : undefined;
+    if (!store.listSessions) return false;
+    const owner = await store.getSession(found.sessionId);
+    return !!owner && owner.subject === session.subject && owner.surface === session.surface;
+  }
+
+  /** A file's details, without its bytes where the store can (bytes in a bucket): checks never download a file. */
+  async function fileInfo(id: string) {
+    return store.getFileInfo ? store.getFileInfo(id) : (await store.getFile?.(id))?.file;
   }
 
   async function sessionFile(session: UiSession, id: string) {
@@ -76,7 +84,7 @@ export function createFiles({ store, impls }: RuntimeContext, { hasClaims, claim
     if (found.some(([, f]) => !f)) {
       throw atSession(new UiCallingError("invalid_payload", "A file isn't one this user uploaded to this screen", 400, false, "unknown_file"), session);
     }
-    const byId = new Map(found.map(([id, f]) => [id, fileRef(f!.file)]));
+    const byId = new Map(found.map(([id, f]) => [id, fileRef(f!)]));
     return ids((f) => !redact.includes(f)).map((id) => byId.get(id)!);
   }
 
@@ -251,8 +259,8 @@ export function createFiles({ store, impls }: RuntimeContext, { hasClaims, claim
         const claim = await claimKey(session.id, keyed);
         if (claim.status === "running") throw atSession(new UiCallingError("in_progress", "This upload is still being stored", 409, true), session);
         if (claim.status === "claimed") own = claim;
-        const found = await store.getFile!(id);
-        const stored = found && found.file.sessionId === session.id && found.file.slot === slotName ? found.file : undefined;
+        const found = await fileInfo(id);
+        const stored = found && found.sessionId === session.id && found.slot === slotName ? found : undefined;
         if (claim.status === "done") {
           // The user removed it since: this upload is over, and the screen already knows.
           if (!stored) throw atSession(new UiCallingError("not_found", "This upload was removed"), session);
@@ -286,13 +294,17 @@ export function createFiles({ store, impls }: RuntimeContext, { hasClaims, claim
 
   /** `ui.file`. */
   async function readFile(token: string, id: string) {
-    return sessionFile(await verifiedSession(token), id);
+    const session = await verifiedSession(token);
+    // One read: the check needs the details, and the answer the bytes.
+    const got = await store.getFile!(id);
+    if (!got || !(await mayUse(session, got.file))) throw atSession(new UiCallingError("not_found", "Unknown file"), session);
+    return got;
   }
 
   /** `ui.deleteFile`. */
   async function deleteUpload(token: string, id: string) {
     const session = await verifiedSession(token);
-    const { file } = await sessionFile(session, id);
+    const file = await sessionFile(session, id);
     // Accepted race: a link completing between this check and the delete. Only the same user, with two links of
     // the same screen open at once, could hit it, and only for a photo they're taking back on the other one. Clock
     // skew between instances is the same family: event times from different clocks only order roughly. So is a

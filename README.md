@@ -173,7 +173,7 @@ The whole model, plus persistence, languages and WhatsApp identity: [GUIDE.md](p
 
 ## What's stable
 
-The contract a product builds on (contracts, `implement`, `createUiCalling`, `useSurface`, the HTTP routes, what the agent reads, `UiStore`) is frozen for the `0.1` previews: until `1.0` it only changes by adding, and a removal comes with a deprecation first. Blocks, parts, templates, the files `init` writes and the CLI's messages aren't frozen. `@ui-calling/openai`, `bedrock`, `adk`, `mcp` and `otel` are experimental: tested, but they may change without a deprecation. The full list, in one place: [What's stable](packages/cli/GUIDE.md#whats-stable).
+The contract a product builds on (contracts, `implement`, `createUiCalling`, `useSurface`, the HTTP routes, what the agent reads, `UiStore`) is frozen for the `0.1` previews: until `1.0` it only changes by adding, and a removal comes with a deprecation first. Blocks, parts, templates, the files `init` writes and the CLI's messages aren't frozen. `@ui-calling/openai`, `bedrock`, `adk`, `mcp`, `otel` and `s3` are experimental: tested, but they may change without a deprecation. The full list, in one place: [What's stable](packages/cli/GUIDE.md#whats-stable).
 
 ## Roadmap
 

@@ -13,6 +13,7 @@ Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide
 | [`pick-from-options`](pick-from-options.md) | The user picks one of a few things that can run out: shifts, slots, seats |
 | [`multistep-form`](multistep-form.md) | The user gives several answers in order and may stop and come back |
 | [`file-upload`](file-upload.md) | The user has to send a photo or a document, and the agent should see it (in a chat or on a call) |
+| [`files-in-a-bucket`](files-in-a-bucket.md) | People upload files and you'd rather keep the bytes in S3 (or R2, MinIO) than in your database |
 | [`prefill`](prefill.md) | The user already said in the chat what the screen asks for |
 | [`trust-the-link`](trust-the-link.md) | Everything depends on the user tapping a link sent by WhatsApp or SMS: your domain, a preview with your brand and nothing personal, a message that says what it's for |
 | [`link-account`](link-account.md) | You must know which customer this WhatsApp user is before showing anything personal |

@@ -218,6 +218,11 @@ export interface UiStore {
   getFile?(id: string): Promise<{ file: UiFile; bytes: Uint8Array } | undefined>;
   listFiles?(sessionId: string): Promise<UiFile[]>;
   deleteFile?(id: string): Promise<void>;
+  /**
+   * Optional: a file's details without its bytes. The runtime checks which link may use a file with it (every event
+   * that names files, every delete); without it, `getFile`. Worth having when bytes live elsewhere.
+   */
+  getFileInfo?(id: string): Promise<UiFile | undefined>;
   /** Optional: whether a file is stored, without reading its bytes. `ui.removedImages` uses it before every model call; without it, `getFile`. */
   fileExists?(id: string): Promise<boolean>;
   /**
