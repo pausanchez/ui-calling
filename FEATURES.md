@@ -173,11 +173,11 @@ Each entry has, in this order:
 
 ## CLI, registry and templates
 
-- **Promise:** `init` sets up a project (Next.js, Vite, React Router), `new` scaffolds a surface (the `steps` template keeps drafts), `add` copies blocks and parts, `guide` prints the guide and recipes. Each block works as added, on example data: `appointment` books end to end (a `once` booking, checked on the server) and `events` shows its reference.
+- **Promise:** `init` sets up a project (Next.js, Vite, React Router) and installs what it needs with the project's package manager, in the app's own package (`--no-install` only prints the command), `new` scaffolds a surface (the `steps` template keeps drafts), `add` copies blocks and parts, `guide` prints the guide and recipes. Each block works as added, on example data: `appointment` books end to end (a `once` booking, checked on the server) and `events` shows its reference.
 - **Code:** [cli](packages/cli/bin/ui-calling.mjs), [registry](packages/cli/registry/registry.json), [parts](packages/cli/registry/parts/screen-kit.tsx), [appointment block](packages/cli/registry/blocks/appointment/appointment.server.ts), [templates](packages/cli/templates), [GUIDE.md](packages/cli/GUIDE.md), [recipes](packages/cli/recipes/README.md)
 - **API:** the `ui-calling` commands
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs) (the appointment block in a new app: `add`, `link`, booking, `events`), [test-parts.ts](scripts/test-parts.ts), [test-guide.ts](scripts/test-guide.ts), [typecheck-strict.mjs](scripts/typecheck-strict.mjs), [test-guarantees.ts](scripts/test-guarantees.ts) (`a stale draft`); a real app by hand (AGENTS.md, "Packages and builds")
-- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Demo and public try page](#demo-and-public-try-page), [Events from the screen](#events-from-the-screen) (`once` in the appointment block), [Development links](#development-links) (`link` and `events` in its check); recipe [pick-from-options](packages/cli/recipes/pick-from-options.md)
+- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs), [Demo and public try page](#demo-and-public-try-page), [Events from the screen](#events-from-the-screen) (`once` in the appointment block), [Development links](#development-links) (`link` and `events` in its check); recipe [pick-from-options](packages/cli/recipes/pick-from-options.md)
 
 ## The frozen API
 

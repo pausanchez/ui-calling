@@ -13,7 +13,8 @@ Your agent is talking to someone on WhatsApp, SMS, a web chat or a phone call, a
 This package is the CLI. It sets ui-calling up in your app, scaffolds screens and prints the guide:
 
 ```bash
-npx ui-calling init                     # Next.js, Vite or React Router: runtime, store, API routes, screen route
+npx ui-calling init                     # Next.js, Vite or React Router: runtime, store, API routes, screen route,
+                                        # and installs what's missing (--no-install only prints it)
 npx ui-calling new shift-picker         # contract, screen and server half, registered
 npx ui-calling add link-account         # a ready-made block (npx ui-calling list)
 npx ui-calling link shift-picker id=1   # open it for a test user on your dev server
