@@ -178,7 +178,11 @@ export type ToolRun =
        */
       summary?: string;
     }
-  /** The model called `stay_silent` on a woken turn: send nothing to the user this turn, whatever text follows. */
+  /**
+   * The model called `stay_silent` on a woken turn: send nothing to the user this turn, whatever text it writes, and
+   * don't ask the model again. Unless a link was made in the same turn: that link still goes out with the reply's text
+   * (a manual loop asks the model once more for it) or a line of your own.
+   */
   | { ok: true; silent: true; content: string; reason: string }
   | { ok: false; content: string; error: { code: string; message: string } };
 

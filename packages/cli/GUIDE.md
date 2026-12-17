@@ -259,7 +259,7 @@ let silent = false;
 for (let round = 0; round < 6; round++) {
   const response = await openai.responses.create({
     model: "gpt-5.5", instructions: SYSTEM_PROMPT,
-    input: convo.items, tools: openaiResponsesTools(ui, filter, { woken }),
+    input: convo.items, tools: openaiResponsesTools(ui, undefined, { woken }), // filter goes to the run helper: the list stays whole
   });
   // The model needs its own output back (reasoning, function_call) before the results.
   convo.items.push(...response.output);
@@ -294,7 +294,7 @@ let silent = false;
 for (let round = 0; round < 6; round++) {
   const { output, stopReason } = await bedrock.send(new ConverseCommand({
     modelId, system: [{ text: SYSTEM_PROMPT }], messages: convo.messages,
-    toolConfig: { tools: bedrockTools(ui, filter, { woken }) },
+    toolConfig: { tools: bedrockTools(ui, undefined, { woken }) }, // filter goes to the run helper: the list stays whole
   }));
   const reply = output?.message?.content ?? [];
   if (stopReason !== "tool_use") {
@@ -360,7 +360,7 @@ async function runTurn(sessionId: string, userId: string, parts: AdkContentPart[
   })) {
     reply += ev.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
   }
-  if (turn.silent) reply = ""; // whatever came before it isn't for the user
+  if (turn.silent && !turn.links.length) reply = ""; // whatever came before it isn't for the user
   // A link always goes out, and the user always gets an answer.
   if (!reply.trim() && turn.links.length) reply = "You can continue here:";
   if (!reply.trim() && !woken) reply = "Sorry, I'm having trouble right now. Try again in a minute.";
@@ -383,7 +383,7 @@ ui.onEvent((e) => {
 });
 ```
 
-`eventsSinceLastTurn` is the cursor from "Running the agent on events": `ui.events(conversationId, { after: lastEventId })`, saving the last ID when the turn ends. The event's `conversationId` and `subject` are the session and user to run the turn with, and `ui.turn` keeps a woken turn and a user's message from running at once. A woken turn sets `WOKEN_TURN` in `stateDelta`: it's a `temp:` key, so it lasts that turn only. `stay_silent` ends the turn with no further model call. Use ADK's persistent session services in production so the agent keeps its history across restarts. Use a plain function tool, not `LongRunningFunctionTool`: when its result arrives, ADK drops the turn in between from the history, including the reply that carried the link.
+`eventsSinceLastTurn` is the cursor from "Running the agent on events": `ui.events(conversationId, { after: lastEventId })`, saving the last ID when the turn ends. The event's `conversationId` and `subject` are the session and user to run the turn with, and `ui.turn` keeps a woken turn and a user's message from running at once. A woken turn sets `WOKEN_TURN` in `stateDelta`: it's a `temp:` key, so it lasts that turn only. `stay_silent` ends the turn with no further model call, even when a screen was opened in the same turn: its link then goes with what the model wrote before, or your own line. Use ADK's persistent session services in production so the agent keeps its history across restarts. Use a plain function tool, not `LongRunningFunctionTool`: when its result arrives, ADK drops the turn in between from the history, including the reply that carried the link.
 
 **Any MCP client** (`@ui-calling/mcp`): `createUiCallingMcpServer(ui, { who: (extra) => … })`, connected to any transport. MCP knows nothing of your end user, so `who` derives the user from the request (e.g. `extra.authInfo`). With `staySilent: true`, `who` also returns `woken` when your host can say whose turn it is (e.g. from `extra._meta`): with `woken: false`, `stay_silent` is refused, so the user always gets an answer.
 
@@ -610,7 +610,7 @@ OpenAI and Bedrock follow the Anthropic version: their loop from "Wiring the age
 - **Knowing the screen is open.** By default `opened` doesn't wake the agent: it reads it on the user's next message, so until then it may still say "open the link" or send a reminder. `createUiCalling({ wakeOnOpen: true })` records the first `opened` of each link with `wake: true`, so `onEvent` runs a woken turn as for a tap. In a chat, when nothing else happened on the screen yet, `formatEventsForAgent(events, { woken: true })` tells the model they just opened it and to call `stay_silent`: a message only to say "I see you opened it" is noise. The turn is for the agent to know: its history now says they have the screen, so it stops asking and its next reply fits what they're looking at. It costs one model call per link (count them with `onSilentWake`); coming back (`returned`) or leaving never wakes it, and it doesn't count toward `maxWakesPerMinute`. On a phone call the same turn says one short line instead (see "Voice"). Recipe: `know-the-screen-is-open`.
 - **Screens that are only read** (a rota, an address) shouldn't nudge: closing them without tapping anything is finishing. Set `abandonAfterMs: false` on their contract; a surface can also set its own wait, e.g. `abandonAfterMs: 30 * 60_000`.
 - **A woken turn may say nothing.** The agent gets events without a new message, and often nothing helps: the screen already shows the outcome, or it would only repeat itself. Pass `woken` on every turn, `true` when a screen started it and `false` when the user wrote, and the model also gets `stay_silent({ reason })`: in the options of `aiSdkTools`, as the third argument of `anthropicTools`, `openaiResponsesTools`, `openaiChatTools` and `bedrockTools` (`anthropicTools(ui, filter, { woken })`), or as `staySilent: true` on the MCP server. With `adkToolset`, pass `stateDelta: WOKEN_TURN` to `runner.runAsync` on woken turns. A structured call can't be misspelled the way a magic reply can, and it can be counted:
-  - **Send nothing when it's called.** The adapters call `onSilent(reason)`; the run helpers return `run.silent`. Drop any text the model writes in that turn, and end the loop there rather than asking the model again, unless a screen was opened in the same turn: its link needs a message.
+  - **Send nothing when it's called.** The adapters call `onSilent(reason)`; the run helpers return `run.silent`. Drop any text the model writes in that turn, and end the loop there rather than asking the model again. Unless a screen was opened in the same turn: its link needs a message, so keep the loop going and send the reply with the link.
   - **Count it.** `createUiCalling({ onSilentWake })` or `ui.onSilentWake((s) => metrics.increment("silent_wake", { reason: s.reason }))` gets `{ conversationId, subject, reason, at }` for each one. Many silent wakes from one surface mean its events wake the agent for nothing: drop `wake: true` there, or set `abandonAfterMs: false`.
   - **Listed on every turn, works only on woken ones.** `stay_silent` is in the tool list whether `woken` is `true` or `false`, so the list never changes between turns: Claude models with preserved thinking (Fable 5.x, Opus 5.5, Sonnet 5.5, Haiku 5.5) reject or drop earlier reasoning when the tool list changes mid-conversation. On a turn the user wrote it's refused, so they always get an answer: the adapters do this from `woken`; with the run helpers (`anthropicToolResult`, `runResponsesFunctionCall`, `runChatToolCall`, `bedrockToolResult`, `ui.runTool`) pass the turn in `who`, `{ ...who, woken }`. `filter` doesn't remove it.
   - **The same goes for `filter`.** Changing which surfaces the list offers mid-conversation (e.g. the rest once the user is linked) changes the tool list too. With those Claude models, keep the list whole: pass `filter` only to the run helper, or `allow` instead of `filter` to the adapters that run calls themselves. Either refuses what it excludes.

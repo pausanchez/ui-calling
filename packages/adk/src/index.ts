@@ -23,7 +23,10 @@ export type AdkAdapterOptions = {
   allow?: (toolName: string, ctx: ReadonlyContext) => boolean;
   /** Called with every link a tool call creates: deliver it on your channel (e.g. as a WhatsApp button). */
   onLink?: (link: SurfaceLink, ctx: Context) => void;
-  /** Called when the model calls `stay_silent`. The turn ends there: send nothing for it, whatever text came before. */
+  /**
+   * Called when the model calls `stay_silent`. The turn ends there: send nothing for it, whatever text came before.
+   * Unless `onLink` got a link in the same turn: send that link, with the text that came before or a line of your own.
+   */
   onSilent?: (reason: string, ctx: Context) => void;
 };
 

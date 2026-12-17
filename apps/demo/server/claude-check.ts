@@ -132,6 +132,13 @@ await check("the model ends with no text after opening a screen: the link still 
   assert.ok(sent[0]!.text.length > 0, "with a short text of its own");
 });
 
+await check("the model ends with no text and no screen on the user's turn: they still get an answer", async () => {
+  const sent = await turn([{ content: [], stop: "end_turn" }], "¿Dónde está mi pedido?");
+  assert.equal(sent.length, 1, "the user always gets an answer");
+  assert.equal(sent[0]!.cta, undefined);
+  assert.ok(sent[0]!.text.length > 0);
+});
+
 await check("a regional locale (es-ES) gets the Spanish text of our own", async () => {
   const sent = await turn([toolUse(apply("J-310", "es-ES"), apply("J-311", "es-ES")), { content: [], stop: "end_turn" }]);
   assert.equal(sent.length, 2);

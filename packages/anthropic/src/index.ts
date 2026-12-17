@@ -19,7 +19,10 @@ export type AnthropicAdapterOptions = {
    * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
    */
   woken?: boolean;
-  /** Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes after. */
+  /**
+   * Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes. Unless `onLink` got a
+   * link in the same turn: send that link, with the reply's text.
+   */
   onSilent?: (reason: string) => void;
 };
 
@@ -36,9 +39,9 @@ export function anthropicTools(ui: UiCalling, filter?: (toolName: string) => boo
 }
 
 /**
- * Run one `tool_use` block from a manual loop. Returns the `tool_result` block to send back and the
- * run: deliver `run.link` when `run.ok`, and send nothing this turn when `run.silent`. Failures come back
- * as `is_error` results, never throws.
+ * Run one `tool_use` block from a manual loop. Returns the `tool_result` block to send back and the run: deliver
+ * `run.link` when `run.ok`, and send nothing this turn when `run.silent` and no link was made. Failures come back as
+ * `is_error` results, never throws.
  * Pass your `filter` here, so a tool it excludes is refused. Give it to `anthropicTools` too only if the list may
  * change mid-conversation: that rewrites the cached prompt, and models that keep their reasoning reject it.
  */

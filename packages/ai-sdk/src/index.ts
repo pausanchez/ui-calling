@@ -17,7 +17,10 @@ export type AiSdkAdapterOptions = {
    * `stay_silent` is then always offered (the tool list never changes) and refused on the user's turns.
    */
   woken?: boolean;
-  /** Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes after. */
+  /**
+   * Called when the model calls `stay_silent`: send nothing this turn, whatever text it writes. Unless `onLink` got a
+   * link in the same turn: send that link, with the reply's text.
+   */
   onSilent?: (reason: string) => void;
 };
 

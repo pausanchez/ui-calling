@@ -27,7 +27,8 @@ export function openaiChatTools(ui: UiCalling, filter?: Filter, turn: Turn = {})
 
 /**
  * Run a Responses API `function_call` output item. Returns the `function_call_output` item to add to
- * the next request's input, and the run: deliver `run.link` when `run.ok`, send nothing this turn when `run.silent`.
+ * the next request's input, and the run: deliver `run.link` when `run.ok`, send nothing this turn when `run.silent`
+ * and no link was made.
  */
 export async function runResponsesFunctionCall(
   ui: UiCalling,

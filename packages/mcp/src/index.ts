@@ -30,7 +30,7 @@ export type McpAdapterOptions = {
    * MCP tool lists don't change per turn, so its description tells the model it's only for those turns.
    */
   staySilent?: boolean;
-  /** Called when the model calls `stay_silent`: the host should send nothing this turn. */
+  /** Called when the model calls `stay_silent`: the host should send nothing this turn, unless a link was made in it. */
   onSilent?: (reason: string) => void;
 };
 
