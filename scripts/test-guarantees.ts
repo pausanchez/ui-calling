@@ -3132,7 +3132,9 @@ async function abandonScenarios(name: string, fresh: Fresh) {
     const after = bootLive(counted, options({ abandonTimers: true }));
     await after.ui.ready;
     // Polled through listSessions: event reads are what's being counted.
-    const gone = await until(async () => (await counted.listSessions!({ status: "abandoned" })).length, (n) => n === 8);
+    // One check is about 15 store calls of 20 ms on this store, so the eight take about 2.5 s, on CI too: 3 s left
+    // no margin for a stalled runner (UIC-190). A screen left unchecked still fails, after 10 s.
+    const gone = await eventually(async () => (await counted.listSessions!({ status: "abandoned" })).length, (n) => n === 8);
     assert.equal(gone, 8, "all eight are abandoned");
     assert.equal(most, 1, "the store isn't hit by every check at once");
   });
