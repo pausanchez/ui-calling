@@ -64,6 +64,83 @@ async function liveCall(cwd, env, port) {
   }
 }
 
+/**
+ * Runs Vite with the uiCallingApi() plugin init wrote in `cwd`, waits for the API, stops it the way `how` says, and
+ * returns what it printed and the API's processes still alive (UIC-188). `group-INT`: Ctrl+C in a terminal, SIGINT
+ * to Vite and everything in its process group; `group-KILL`: SIGKILL to that group (Playwright's webServer, a stuck
+ * IDE); `INT`, `TERM`, `KILL`: that signal to Vite alone (kill -INT, an IDE's stop button, kill -9).
+ */
+async function stopVite(cwd, how, { restart = false } = {}) {
+  const vite = spawn(process.execPath, [join(root, "node_modules/vite/bin/vite.js"), "--port", "0", "--clearScreen", "false"], { cwd, env: { ...process.env, NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  // Without colors: in CI, Vite colors its output anyway, and "Local:" comes with escape codes inside.
+  let raw = "";
+  vite.stdout.on("data", (d) => (raw += d));
+  vite.stderr.on("data", (d) => (raw += d));
+  const text = () => raw.replace(/\x1b\[[0-9;]*m/g, "");
+  const exited = new Promise((resolve) => vite.on("exit", (code, signal) => resolve(code ?? signal)));
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Everything Vite started (the API and whatever runs it), while Vite is still their parent.
+  const descendants = () => {
+    const children = new Map();
+    for (const line of execFileSync("ps", ["-A", "-o", "pid=,ppid="]).toString().trim().split("\n")) {
+      const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+      children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+    }
+    const all = [];
+    for (let next = [vite.pid]; next.length; ) next = next.flatMap((p) => children.get(p) ?? []).filter((p) => !all.includes(p) && all.push(p));
+    return all;
+  };
+  let pids = [];
+  try {
+    for (const start = Date.now(); !/API pid \d+/.test(text()) || !/Local:/.test(text()); await new Promise((r) => setTimeout(r, 50))) {
+      if (Date.now() - start > 20_000) {
+        pids = descendants();
+        assert.fail(`vite (${how}): no API after 20 s\n${text()}`);
+      }
+    }
+    pids = descendants();
+    const server = Number(text().match(/API pid (\d+)/)[1]);
+    assert.ok(pids.includes(server), `vite (${how}): the API runs under Vite`);
+    if (restart) {
+      // Two config changes in a row (a double save) restart Vite twice: the old API stops, then the last one starts
+      // on the same port, and answers.
+      for (const _ of [1, 2]) {
+        writeFileSync(join(cwd, "vite.config.ts"), `${readFileSync(join(cwd, "vite.config.ts"), "utf8")}\n`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      for (const start = Date.now(); (text().match(/API pid \d+/g) ?? []).length < 2; await new Promise((r) => setTimeout(r, 50))) {
+        if (Date.now() - start > 20_000) assert.fail(`vite (${how}): no new API after a config change\n${text()}`);
+      }
+      await new Promise((r) => setTimeout(r, 1_500)); // the second restart, if it waits for the first
+      assert.deepEqual(pids.filter(alive), [], `vite (${how}): the old API still runs after the restart\n${text()}`);
+      assert.doesNotMatch(text(), /EADDRINUSE/, `vite (${how}): a new API started before the old one let go of its port\n${text()}`);
+      const port = text().match(/API pid \d+ under \d+ on (\d+)/)[1];
+      assert.equal(await fetch(`http://localhost:${port}`).then((r) => r.text(), (e) => e.message), "ok", `vite (${how}): no API after the restarts\n${text()}`);
+      pids = descendants();
+    }
+    const [, group, sig] = how.match(/^(group-)?(\w+)$/);
+    process.kill(group ? -vite.pid : vite.pid, `SIG${sig}`);
+    const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r("still running after 10 s"), 10_000))]);
+    // tsx watch waits up to 5 s for the server before it forces it.
+    for (const start = Date.now(); pids.some(alive) && Date.now() - start < 7_000; ) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 100)); // the last lines still in the pipe
+    return { out: text(), code, left: pids.filter(alive) };
+  } finally {
+    for (const pid of [-vite.pid, ...pids.filter(alive)]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {} // already gone
+    }
+  }
+}
+
 function project(name, pkg, dirs = [], files = {}) {
   const dir = join(tmp, name);
   for (const d of ["", ...dirs]) mkdirSync(join(dir, d), { recursive: true });
@@ -564,11 +641,14 @@ try {
   assert.doesNotMatch(viteOut, /Run the API next to Vite/);
   {
     const c = read("init-vite", "vite.config.ts");
-    assert.match(c, /^import \{ spawn, spawnSync \} from 'node:child_process'\nimport \{ createRequire \} from 'node:module'$/m);
+    assert.match(c, /^import \{ spawn \} from 'node:child_process'\nimport \{ createRequire \} from 'node:module'$/m);
     assert.match(c, /^import \{ defineConfig, type Plugin \} from 'vite'$/m);
     assert.match(c, /plugins: \[react\(\), uiCallingApi\(\)(, tailwindcss\(\))?\],/);
-    // tsx straight from Node, its own process restarted on each change; stdin stays Vite's; nothing under Vitest.
-    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*let tsx: string\n\s*try \{\n\s*tsx = createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)\n\s*\} catch \{[\s\S]*npm install -D tsx[\s\S]*return\n\s*\}[\s\S]*spawn\(process\.execPath, \[tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['ignore', 'inherit', 'inherit'\] \}\)[\s\S]*api\.on\('error'[\s\S]*taskkill[\s\S]*for \(const sig of \['SIGINT', 'SIGHUP'\] as const\) process\.once\(sig, onSignal\)[\s\S]*http\.once\('close'[\s\S]*process\.off\(sig, onSignal\)/);
+    // tsx straight from Node, its own process restarted on each change, under the lifeline that stops it when Vite
+    // ends; stdin stays Vite's; nothing under Vitest.
+    assert.match(c, /^const LIFELINE = \[\n  'const \{ spawn, spawnSync \} = process\.getBuiltinModule\("node:child_process"\)',\n[\s\S]*process\.stdin\.on\("end", stop\)[\s\S]*\]\.join\(';'\)$/m);
+    assert.match(c, /function uiCallingApi\(\): Plugin \{[\s\S]*apply: 'serve'[\s\S]*if \(!http \|\| process\.env\.VITEST\) return[\s\S]*let tsx: string\n\s*try \{\n\s*tsx = createRequire\(import\.meta\.url\)\.resolve\('tsx\/cli'\)\n\s*\} catch \{[\s\S]*npm install -D tsx[\s\S]*return\n\s*\}[\s\S]*spawn\(process\.execPath, \['-e', LIFELINE, '--', tsx, 'watch', '--clear-screen=false', '--env-file-if-exists=\.env', 'server\/index\.ts'\], \{ stdio: \['pipe', 'inherit', 'inherit'\], detached: process\.platform !== 'win32', env: \{ \.\.\.process\.env, UI_CALLING_API_AFTER: after \} \}\)[\s\S]*api\.on\('error'[\s\S]*http\.once\('close', \(\) => api\.stdin\?\.end\(\)\)/);
+    assert.doesNotMatch(c, /process\.(once|on)\('SIG/, "no signal handlers: the lifeline sees Vite end, however it ends");
     assert.match(c, /\n\/\/ https:\/\/vite\.dev\/config\/\nexport default defineConfig/, "create-vite's comment stays on defineConfig");
     assert.doesNotMatch(c, /\n\n\n/, "no double blank lines");
   }
@@ -721,7 +801,7 @@ try {
   assert.equal(read("init-vite", "src/main.tsx").match(/surfaceRoute/g)?.length, 2);
   assert.equal(read("init-vite", "vite.config.ts").match(/proxy/g)?.length, 1);
   assert.equal(read("init-vite", "vite.config.ts").match(/uiCallingApi\(\)/g)?.length, 2, "defined once, used once");
-  assert.equal(read("init-vite", "vite.config.ts").match(/^import \{ spawn, spawnSync \}/gm)?.length, 1);
+  assert.equal(read("init-vite", "vite.config.ts").match(/^import \{ spawn \}/gm)?.length, 1);
   {
     // A project from an earlier init (proxy, no plugin) gets the plugin on the next run.
     const older = project("init-vite-older", { scripts: { dev: "vite", "dev:api": "tsx watch server/index.ts" }, devDependencies: { vite: "7" } }, ["src"], {
@@ -760,6 +840,32 @@ try {
     assert.match(read("init-vite-dollar", "vite.config.js"), /plugins: \[x\('\$&'\), uiCallingApi\(\)\]/);
     assert.doesNotMatch(read("init-vite-dollar", "vite.config.js"), /: Plugin/, "a .js config gets no types");
     console.log("generated  init-vite-older, init-vite-odd-config, init-vite-compiler, init-vite-rollup-plugins, init-vite-own-spawn, init-vite-dollar");
+  }
+  {
+    // Stopping `npm run dev` stops the API with it, quietly (UIC-188): with Ctrl+C the terminal signals the whole
+    // group, and a second signal from the plugin made tsx watch print "Force killing..." and SIGKILL the server.
+    // Real Vite and tsx (the repo's), with a plain server in place of init's (its packages aren't built under npm test).
+    const stop = project("init-vite-stop", { type: "module", scripts: { dev: "vite" }, devDependencies: { vite: "*" } }, ["src"], {
+      "vite.config.ts": "import { defineConfig } from 'vite'\n\nexport default defineConfig({\n  plugins: [],\n})\n",
+    });
+    run(stop, "init");
+    // It keeps its port a moment after SIGTERM, as a server that finishes its requests does: a new API started before
+    // it's gone can't have it. The port is free when the test starts.
+    const apiPort = await new Promise((resolve) => {
+      const probe = createServer().listen(0, () => {
+        const { port } = probe.address();
+        probe.close(() => resolve(port));
+      });
+    });
+    writeFileSync(join(stop, "server/index.ts"), `import { createServer } from "node:http";\n\nconst server = createServer((_, res) => res.end("ok")).listen(${apiPort}, () => console.log(\`API pid \${process.pid} under \${process.ppid} on ${apiPort}\`));\nprocess.once("SIGTERM", () => setTimeout(() => server.close(() => process.exit(0)), 500));\n`);
+    for (const [how, opts] of [["group-INT"], ["group-KILL"], ["INT"], ["TERM"], ["KILL"], ["group-INT", { restart: true }]]) {
+      const { out, code, left } = await stopVite(stop, how, opts);
+      assert.doesNotMatch(out, /Force killing|Killing process/, `vite stopped with ${how}: tsx forced the API\n${out}`);
+      assert.notEqual(code, "still running after 10 s", `vite stopped with ${how}: still running\n${out}`);
+      assert.deepEqual(left, [], `vite stopped with ${how}: API processes left running\n${out}`);
+    }
+    rmSync(stop, { recursive: true, force: true }); // only here to run: its server isn't init's, so it's not typechecked
+    console.log("ok         Vite's plugin stops the API with Vite (Ctrl+C, kill -INT, kill -TERM, kill -9 to Vite or its group) and on a restart");
   }
   run(vite, "new", "order-tracker");
   assert.match(read("init-vite", "server/order-tracker.server.ts"), /from "\.\.\/src\/ui-calling\/order-tracker\.surface"/);

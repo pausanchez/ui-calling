@@ -77,12 +77,11 @@ Vite has no server, so `init` adds a small Hono one and wires it in:
 - `vite.config`: `server.proxy` sends `/api` to it, so screens, the CLI and a phone through a tunnel reach the API at your Vite address.
 - `src/main.tsx`: renders `{surfaceRoute() ?? <App />}`, so `/s/<token>` shows the screen and every other page your app. With a router, route `/s/:token` to `<SurfaceScreen token={token} />` instead.
 - `package.json`: `npm run dev:api` (`tsx watch`, with `.env` loaded), to run the API alone.
-- `npm run dev` runs the API too. `init` adds `uiCallingApi()` to `vite.config`: when Vite serves (not on `vite build`), the plugin starts the API with `tsx watch` in a process of its own, and stops it when Vite stops or restarts.
+- `npm run dev` runs the API too. `init` adds `uiCallingApi()` to `vite.config`: when Vite serves (not on `vite build`), the plugin starts the API with `tsx watch` in a process of its own, and stops it when Vite stops or restarts, however Vite ends (Ctrl+C, `q`, an IDE's stop button, even `kill -9`), with nothing left running. On a restart the new API starts once the old one has let go of its port.
   - Each change to the server code restarts that process, so your runtime and your agent's `ui.onEvent` subscriptions start fresh, as under `dev:api`.
   - Vite keeps the keyboard (its shortcuts work), and under Vitest nothing starts.
   - The plugin needs create-vite's config: `import { defineConfig } from 'vite'` on one line, `export default defineConfig({`, and a one-line `plugins: [...]` at its top level. Otherwise `init` says to run `npm run dev:api` next to `npm run dev`.
   - Before `tsx` is installed, Vite still serves the screens and warns that the API needs it.
-  - If Vite is killed outright (`kill -9`), the API is left running on 8787: stop it before the next `npm run dev`.
 
 When a file isn't in create-vite's shape, `init` leaves it alone and lists the step under "Next". For production, serve Vite's `dist/` from the same Hono app, with every path that isn't `/api` falling back to `index.html`.
 
