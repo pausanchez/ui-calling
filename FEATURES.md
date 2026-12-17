@@ -101,11 +101,11 @@ Each entry has, in this order:
 
 ## Stores
 
-- **Promise:** the `UiStore` interface keeps sessions, events, files and claims; memory for tests, SQLite for one instance, Postgres for several.
+- **Promise:** the `UiStore` interface keeps sessions, events, files and claims; memory for tests, SQLite for one instance, Postgres for several. On Node 22, 23, 24 before 24.15 and 25 before 25.7, `node:sqlite` prints Node's `ExperimentalWarning`: expected, and said so by `init` and the docs, not silenced.
 - **Code:** [store.ts](packages/core/src/store.ts), [sqlite](packages/sqlite/src/index.ts), [postgres](packages/postgres/src/index.ts)
 - **API:** `ui.store`, `opts.store`, `MemoryStore`, `sqliteStore`, `postgresStore`, `POSTGRES_SCHEMA`
 - **Tests:** [test-store.ts](scripts/test-store.ts) (the contract, on every store), [test-guarantees.ts](scripts/test-guarantees.ts) (every scenario on every store: `restart`), [pg-server.ts](scripts/pg-server.ts)
-- **Crosses:** every capability that stores something; [Several instances and claims](#several-instances-and-claims), [Forgetting a user](#forgetting-a-user)
+- **Crosses:** every capability that stores something; [Several instances and claims](#several-instances-and-claims), [Forgetting a user](#forgetting-a-user), [CLI, registry and templates](#cli-registry-and-templates) (what `init` says about the SQLite store)
 
 ## Several instances and claims
 
@@ -121,7 +121,7 @@ Each entry has, in this order:
 - **Code:** [server](packages/server/src/index.ts), [node.ts](packages/server/src/node.ts), [dev-key.ts](packages/server/src/dev-key.ts)
 - **API:** `uiCallingRoutes`, `uiCallingHandler`, `uiCallingNodeHandler`
 - **Tests:** [test-guarantees.ts](scripts/test-guarantees.ts) (`retried`), [test-runtime.ts](scripts/test-runtime.ts), the demo's [smoke.ts](apps/demo/server/smoke.ts)
-- **Crosses:** [Events from the screen](#events-from-the-screen), [File uploads](#file-uploads), [React screens](#react-screens)
+- **Crosses:** [Events from the screen](#events-from-the-screen), [File uploads](#file-uploads), [React screens](#react-screens), [Development links](#development-links) (the dev key)
 
 ## React screens
 
@@ -165,11 +165,11 @@ Each entry has, in this order:
 
 ## Development links
 
-- **Promise:** `ui-calling link` opens a screen without an agent, also in a forced state (`--fail`, `--state`) on development links only.
+- **Promise:** `ui-calling link` opens a screen without an agent, also in a forced state (`--fail`, `--state`) on development links only. The dev routes answer only to the dev key, which the CLI makes on its first run: in `~/.ui-calling/dev-key`, or in the project's `.ui-calling/dev-key` where `~` can't be written (never at a monorepo root); the server reads `UI_CALLING_DEV_KEY`, then `.ui-calling/dev-key` in the folder it runs in (one that isn't this user's alone, or is a link, opens nothing), then `~`'s. When no file can hold it, or the server reads another key, the CLI prints the two commands with one `UI_CALLING_DEV_KEY`.
 - **Code:** [dev.ts](packages/core/src/runtime/dev.ts), [dev-key.ts](packages/server/src/dev-key.ts), [cli](packages/cli/bin/ui-calling.mjs)
 - **API:** the `link` command
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs), [test-runtime.ts](scripts/test-runtime.ts)
-- **Crosses:** [Links: create, open, expire, who may see them](#links-create-open-expire-who-may-see-them), [CLI, registry and templates](#cli-registry-and-templates)
+- **Crosses:** [Links: create, open, expire, who may see them](#links-create-open-expire-who-may-see-them), [HTTP routes for the screen](#http-routes-for-the-screen) (`dev-key.ts` reads the key the CLI saves, in the same order), [CLI, registry and templates](#cli-registry-and-templates)
 
 ## CLI, registry and templates
 
@@ -177,7 +177,7 @@ Each entry has, in this order:
 - **Code:** [cli](packages/cli/bin/ui-calling.mjs), [registry](packages/cli/registry/registry.json), [parts](packages/cli/registry/parts/screen-kit.tsx), [templates](packages/cli/templates), [GUIDE.md](packages/cli/GUIDE.md), [recipes](packages/cli/recipes/README.md)
 - **API:** the `ui-calling` commands
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs), [test-parts.ts](scripts/test-parts.ts), [test-guide.ts](scripts/test-guide.ts), [typecheck-strict.mjs](scripts/typecheck-strict.mjs), [test-guarantees.ts](scripts/test-guarantees.ts) (`a stale draft`); a real app by hand (AGENTS.md, "Packages and builds")
-- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs), [Demo and public try page](#demo-and-public-try-page)
+- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs, and its note on Node's SQLite warning), [Demo and public try page](#demo-and-public-try-page)
 
 ## The frozen API
 
