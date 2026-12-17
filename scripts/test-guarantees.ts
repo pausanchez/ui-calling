@@ -468,16 +468,17 @@ async function liveScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: a screen the agent keeps changing isn't abandoned while it does`, async () => {
-    // Wide margins: a slow CI runner stalls for 100 ms or more (UIC-141). Opened at 0, changed at 600 ms, quiet since.
-    const s = bootLive((await fresh()).store, { abandonAfterMs: 1000 });
+    // Opened at 0, changed at 1.7 s, swept at 2.1 s: past the abandon time since the open, so a runtime that ignores the
+    // change fails it, and a stall has to last ~1.6 s at once to (UIC-132; with 1 s and 600 ms gaps, ~0.4 s did).
+    const s = bootLive((await fresh()).store, { abandonAfterMs: 2000 });
     const { token, sessionId } = await s.link();
     await s.call("POST", `${token}/events`, { type: "opened" });
-    await sleep(600);
+    await sleep(1700);
     await s.ui.update(caseFile, sessionId, { request: "refund" });
-    await sleep(600);
+    await sleep(400);
     assert.equal((await s.ui.sweep()).abandoned, 0, "the user is watching the case take shape");
-    await sleep(500);
-    assert.equal((await s.ui.sweep()).abandoned, 1);
+    await sleep(1700);
+    assert.equal((await s.ui.sweep()).abandoned, 1, "quiet for the abandon time since the change");
   });
 }
 
@@ -2679,13 +2680,14 @@ async function churnScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: a user who keeps coming back past the cap isn't called abandoned`, async () => {
-    // 250 ms between returns against an abandon time of 1 s: a runner stalling for most of a second can't fail it.
-    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 1000 });
+    // 250 ms between returns against an abandon time of 2 s: the check fails only if one gap passes 2 s, so a runner
+    // has to stall for ~1.7 s at once. With 1 s, a stall of ~0.8 s failed it in CI (UIC-161).
+    const s = bootLimits([(await fresh()).store], { abandonAfterMs: 2000 });
     const { t, id } = await s.link();
     assert.equal(await s.emit(t, "opened"), "ok");
     for (let i = 0; i < 60; i++) await s.emit(t, "left"), await s.emit(t, "opened");
-    // From here no switch is recorded: each return still counts as the user being there, for twice the abandon time.
-    for (let i = 0; i < 8; i++) {
+    // From here no switch is recorded: each return still counts as the user being there, for 1.5 times the abandon time.
+    for (let i = 0; i < 12; i++) {
       await sleep(250);
       await s.emit(t, "left");
       await s.emit(t, "opened");
@@ -2699,12 +2701,12 @@ async function churnScenarios(name: string, fresh: Fresh) {
   });
 
   await check(`${name}: on a link with no events left, coming back still keeps the user from being called abandoned`, async () => {
-    // As above: 250 ms between returns, 1 s to abandon, for twice the abandon time.
-    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 1000 });
+    // As above: 250 ms between returns, 2 s to abandon, for 1.5 times the abandon time.
+    const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 2000 });
     const { t, id } = await s.link();
     assert.equal(await s.emit(t, "opened"), "ok");
     for (let i = 0; i < 9; i++) assert.equal(await s.emit(t, "step"), "ok");
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 12; i++) {
       await sleep(250);
       assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"], "not refused");
     }
