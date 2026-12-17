@@ -39,8 +39,9 @@ ui.onEvent(async (e) => {
   await ui.turn(e.conversationId, async ({ signal }) => {
     const events = await unreadEvents(e.conversationId);           // the cursor, as in GUIDE.md
     // signal: pass it to the model call. It aborts if the turn runs past timeoutMs (3 min) or loses its lease.
-    const text = await runAgent(e.conversationId, formatEventsForAgent(events, { woken: true }), { woken: true, signal });
-    if (text && !signal.aborted) await sendToUser(e.conversationId, text); // undefined when it called stay_silent
+    const { text, links } = await runAgent(e.conversationId, formatEventsForAgent(events, { woken: true }), { woken: true, signal });
+    // Nothing only when it called stay_silent and opened no screen: a link it opened still needs a message (in their language).
+    if ((text || links.length) && !signal.aborted) await sendToUser(e.conversationId, text || "You can continue here:", links);
   });
 });
 ```

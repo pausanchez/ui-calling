@@ -19,7 +19,8 @@ export function bedrockTools(ui: UiCalling, filter?: Filter, turn: Turn = {}) {
 
 /**
  * Run one `toolUse` block from a Converse response. Returns the `toolResult` block to send back in the next
- * user message, and the run: deliver `run.link` when `run.ok`, send nothing this turn when `run.silent`.
+ * user message, and the run: deliver `run.link` when `run.ok`, send nothing this turn when `run.silent` and no link
+ * was made.
  * Never throws: a failure is a result whose JSON says `"status": "error"` and why.
  * Pass the `filter` you gave `bedrockTools`, so a tool the model wasn't offered is refused.
  */

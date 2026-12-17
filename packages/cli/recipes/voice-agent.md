@@ -236,7 +236,7 @@ wss.on("connection", (ws) => {
     let blocks = await model([...history, user], true);
     // Into the history once the model answered: if it throws, these events come back in a later turn.
     history.push(user);
-    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return;
+    if (silentOnly(blocks)) return;
     const said: Anthropic.MessageParam[] = [];
     for (let round = 0; ; round++) {
       const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use" && b.name !== STAY_SILENT);
@@ -302,6 +302,12 @@ function scripted(messages: Anthropic.MessageParam[], woken: boolean, tools: Ant
     { type: "text", text: MESSAGES.opening },
     { type: "tool_use", id: `toolu_${crypto.randomUUID().replace(/-/g, "")}`, name: tool.name, input: { id: "1", locale } }, // locale: every show_* tool takes one (see "Watch out")
   ];
+}
+
+/** It only called stay_silent. A screen it opened alongside still needs its SMS and a line, so the turn goes on. */
+function silentOnly(blocks: Anthropic.ContentBlockParam[]) {
+  const calls = blocks.flatMap((b) => (b.type === "tool_use" ? [b.name] : []));
+  return calls.length > 0 && calls.every((name) => name === STAY_SILENT);
 }
 
 /** The API's rules for a history: no empty message, and each tool call answered in the very next message. */
@@ -587,7 +593,7 @@ On a real call, log the time from the last `prompt` to the next `agentSpeaking: 
 
 ## When the screen talks back
 
-The caller attaches the invoice while you talk, and the agent says so on the call: that's what makes the screen and the voice one conversation. `speakScreenEvents` does it, in the server's `onSetup`. An event that wakes the agent (`wake: true`, an error, an abandon) runs its `turn` (the server's `woken()`) inside `ui.turn`, like a woken turn in a chat, and what it returns is said on the call. `prompt` is `formatEventsForAgent(events, { woken: true, channel: "voice" })`: it asks for one or two sentences to say. `woken()` adds it to the history only once the model answered: if the call throws, these events come back in a later turn. When the model calls `stay_silent` it returns nothing, and nothing is said (run the call with `anthropicToolResult(ui, block, who)` if you count silent wakes). A woken turn can also open a screen ("I'm texting you another link"): its tool calls run like the caller's, in rounds, so the SMS really goes, and what it says across those rounds is the comment.
+The caller attaches the invoice while you talk, and the agent says so on the call: that's what makes the screen and the voice one conversation. `speakScreenEvents` does it, in the server's `onSetup`. An event that wakes the agent (`wake: true`, an error, an abandon) runs its `turn` (the server's `woken()`) inside `ui.turn`, like a woken turn in a chat, and what it returns is said on the call. `prompt` is `formatEventsForAgent(events, { woken: true, channel: "voice" })`: it asks for one or two sentences to say. `woken()` adds it to the history only once the model answered: if the call throws, these events come back in a later turn. When the model only calls `stay_silent` it returns nothing, and nothing is said; if it opens a screen in the same reply, the turn goes on and that screen's SMS still goes (run the call with `anthropicToolResult(ui, block, who)` if you count silent wakes). A woken turn can also open a screen ("I'm texting you another link"): its tool calls run like the caller's, in rounds, so the SMS really goes, and what it says across those rounds is the comment.
 
 `answer()` runs in `ui.turn` too, so a tap and a question never write to the history at once: a tap while the model answers waits for that answer.
 
@@ -611,7 +617,7 @@ import { anthropicContent, anthropicDropOldImages, anthropicToolResult, anthropi
     const user: Anthropic.MessageParam = { role: "user", content: anthropicContent(await turn.content()) }; // changed: content(), not prompt
     let blocks = await model([...history, user], true);
     history.push(user);
-    if (blocks.some((b) => b.type === "tool_use" && b.name === STAY_SILENT)) return dropImages(); // changed
+    if (silentOnly(blocks)) return dropImages(); // changed
     const said: Anthropic.MessageParam[] = [];
     for (let round = 0; ; round++) {
       const calls = blocks.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use" && b.name !== STAY_SILENT);

@@ -669,8 +669,8 @@ async function claudeLoop(c: Conversation, woken: boolean, signal: AbortSignal, 
     if (res.stop_reason !== "tool_use" || toolUses.length === 0) {
       const end = endOfTurn(res.content, res.stop_reason);
       if (end.keep) c.messages.push({ role: "assistant", content: end.keep });
-      // No text and no link (an empty reply) sends nothing, as before.
-      answer(c, end.cut ? (t) => t.lost : end.text, links);
+      // The user always gets an answer; a woken turn with no text and no link sends nothing, unless it was cut short.
+      answer(c, end.cut || (!end.text && !woken && !links.length) ? (t) => t.lost : end.text, links);
       return;
     }
 

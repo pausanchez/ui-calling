@@ -66,6 +66,8 @@ async function turn(signal: AbortSignal, events: UiEvent[], text?: string) {
   if (last?.role === "user" && Array.isArray(last.content)) last.content.push(...content);
   else messages.push({ role: "user", content });
 
+  let silent = false;
+  let linked = false; // a screen opened this turn: its link needs a message, even if the agent chose silence
   for (;;) {
     const reply = await client.messages.create({
       model: "claude-sonnet-5-5", max_tokens: 2000, system, messages,
@@ -74,18 +76,17 @@ async function turn(signal: AbortSignal, events: UiEvent[], text?: string) {
     messages.push({ role: "assistant", content: reply.content });
     const calls = reply.content.filter((b) => b.type === "tool_use");
     const results: Anthropic.ToolResultBlockParam[] = [];
-    let silent = false;
     for (const call of calls) {
       const { result, run } = await anthropicToolResult(ui, call, { ...who, woken });
       results.push(result);
       if (run.ok && run.silent) (silent = true), console.log(`(the agent says nothing: ${run.reason})\n`);
-      else if (run.ok) console.log(`\n  ${run.link.label}: ${run.link.url}\n`);
+      else if (run.ok) (linked = true), console.log(`\n  ${run.link.label}: ${run.link.url}\n`);
     }
     const said = reply.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
-    if (said && !silent) console.log(`agent: ${said}\n`);
+    if (said && (!silent || linked)) console.log(`agent: ${said}\n`);
     if (!calls.length) return;
     messages.push({ role: "user", content: results });
-    if (silent) return; // the agent chose to say nothing
+    if (silent && !linked) return; // the agent chose to say nothing
   }
 }
 
