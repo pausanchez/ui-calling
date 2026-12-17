@@ -90,6 +90,63 @@ for (const f of readdirSync(join(root, "packages/server/src"))) {
     assert.ok(hono5Paths.includes(spec), `packages/server/src/${f} imports "${spec}": map it in tsconfig.hono5.json`);
   }
 }
+// FEATURES.md, the feature map agents read before a change. Its API lines list every export, runtime method and
+// createUiCalling option exactly once; it links every source file and recipe; its links resolve; every capability has
+// its fields in order; and every test word after test-guarantees.ts selects a check.
+{
+  const map = readFileSync(join(root, "FEATURES.md"), "utf8");
+  // GitHub's anchors: lowercase, punctuation but `-` and `_` dropped, spaces to `-`.
+  const slug = (h) => h.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
+  const sections = map.split(/^## /m).slice(1).map((s) => ({ title: s.split("\n")[0].trim(), body: s }));
+  const anchors = sections.map((s) => slug(s.title));
+  assert.equal(new Set(anchors).size, anchors.length, "FEATURES.md: two capabilities with the same title");
+  const FIELDS = ["Promise", "Code", "API", "Tests", "Crosses"];
+  for (const { title, body } of sections) {
+    const fields = [...body.matchAll(/^- \*\*(\w+):\*\* \S/gm)].map((m) => m[1]);
+    assert.deepEqual(fields, FIELDS, `FEATURES.md, "${title}": the fields are ${FIELDS.join(", ")}, in that order`);
+  }
+  for (const [, target] of map.matchAll(/\]\(([^)\s]+)\)/g)) {
+    if (target.startsWith("#")) assert.ok(anchors.includes(target.slice(1)), `FEATURES.md links to ${target}, which isn't a capability on it`);
+    else if (!/^https?:/.test(target)) assert.ok(existsSync(join(root, target.split("#")[0])), `FEATURES.md links to ${target}, which doesn't exist`);
+  }
+  // What the API lines must hold: api.json's exports and methods, and createUiCalling's options.
+  const api = JSON.parse(readFileSync(join(root, "scripts/api.json"), "utf8"));
+  const runtimeSrc = readFileSync(join(root, "packages/core/src/runtime.ts"), "utf8");
+  const optionsType = runtimeSrc.match(/^export type UiCallingOptions = \{\n([\s\S]*?)^\};/m);
+  assert.ok(optionsType, "test-cli.mjs reads createUiCalling's options from `export type UiCallingOptions = {` in runtime.ts: update it if that moved");
+  const options = [...optionsType[1].matchAll(/^  (\w+)\??[(:]/gm)].map((m) => `opts.${m[1]}`);
+  const want = [...Object.entries(api).flatMap(([pkg, names]) => names.map((n) => (pkg === "createUiCalling()" ? `ui.${n}` : n))), ...options];
+  const listed = sections.flatMap((s) => [...s.body.matchAll(/^- \*\*API:\*\* (.*)$/gm)]).flatMap((m) => [...m[1].matchAll(/`([^`]+)`/g)].map((c) => c[1]));
+  const placeholders = new Set(["link", "ui-calling"]);
+  const names = listed.filter((n) => !placeholders.has(n));
+  for (const n of want) assert.equal(names.filter((x) => x === n).length, 1, `FEATURES.md lists \`${n}\` on ${names.filter((x) => x === n).length} API lines: put it on the one capability it belongs to`);
+  for (const n of names) assert.ok(want.includes(n), `FEATURES.md lists \`${n}\`, which isn't in scripts/api.json or createUiCalling's options`);
+  const sources = (dir) => readdirSync(join(root, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? sources(join(dir, e.name)) : [join(dir, e.name)]));
+  for (const pkg of readdirSync(join(root, "packages"))) {
+    if (!existsSync(join(root, "packages", pkg, "src"))) continue;
+    for (const f of sources(join("packages", pkg, "src"))) assert.ok(map.includes(`(${f})`), `FEATURES.md doesn't link ${f} (a bare link, no #fragment): add it to the capability it belongs to`);
+  }
+  for (const f of readdirSync(join(root, "packages/cli/recipes"))) {
+    if (f.endsWith(".md")) assert.ok(map.includes(`(packages/cli/recipes/${f})`), `FEATURES.md doesn't link the recipe ${f}`);
+  }
+  const guarantees = readFileSync(join(root, "scripts/test-guarantees.ts"), "utf8");
+  // Names in backticks or quotes; what a `${…}` fills in at run time can't be matched here, so it's left out.
+  const checkNames = [...guarantees.matchAll(/check\((["`])((?:(?!\1).)*)\1/g)].map((m) => m[2].replace(/\$\{[^}]*\}/g, "\u0000"));
+  for (const [, words] of map.matchAll(/\[test-guarantees\.ts\]\(scripts\/test-guarantees\.ts\) \(([^)]*)\)/g)) {
+    for (const [, w] of words.matchAll(/`([^`]+)`/g)) assert.ok(checkNames.some((n) => n.includes(w)), `FEATURES.md: GUARANTEES_CHECK="${w}" selects no check in test-guarantees.ts`);
+  }
+  // The names in parentheses after a Code link are in that file, so a rename can't leave the entry behind.
+  for (const [, file, names] of map.matchAll(/\]\(([^)#\s]+\.tsx?)\) \(((?:`[^`]+`(?:, )?)+)\)/g)) {
+    if (file === "scripts/test-guarantees.ts") continue; // test words, checked above
+    const src = readFileSync(join(root, file), "utf8");
+    for (const [, n] of names.matchAll(/`([^`]+)`/g)) {
+      const id = n.split(".").at(-1);
+      assert.ok(new RegExp(`\\b${id}\\b`).test(src), `FEATURES.md says ${file} has \`${n}\`, which isn't in it`);
+    }
+  }
+  console.log(`ok         FEATURES.md: ${sections.length} capabilities, ${want.length} exports, methods and options each listed once, every source file and recipe linked`);
+}
+
 try {
   // `new` on its own, in three layouts (no ui-calling.json).
   for (const [name, args] of [
