@@ -4,6 +4,8 @@ Use it when the user chooses one of a few things that can run out: shifts, appoi
 
 Full example: the demo's `shift_picker`.
 
+For appointments, start from the `appointment` block: `npx ui-calling add appointment` gives you a screen that books a made-up appointment end to end, with free times in its `appointment.server.ts`, the choice checked on the server, one booking per link (`once: true`) and its reference in what the agent reads. `npx ui-calling link appointment` opens it; after you book, `npx ui-calling events` shows the reference. Replace the made-up diary with your calendar.
+
 ## Contract
 
 The event carries the ID **and** what the user saw, so the server can tell if it changed.
@@ -80,3 +82,4 @@ Not in the package: these are files in the ui-calling repo, for reading. The lin
 - Server: [`shift-picker.server.ts`](../../../apps/demo/server/shift-picker.server.ts)
 - Screen: [`shift-picker.tsx`](../../../apps/demo/src/components/ui-calling/shift-picker.tsx)
 - Proof: the `shifts:` checks in [`smoke.ts`](../../../apps/demo/server/smoke.ts)
+- The `appointment` block: [`appointment.surface.ts`](../registry/blocks/appointment/appointment.surface.ts), [`appointment.server.ts`](../registry/blocks/appointment/appointment.server.ts), [`appointment.tsx`](../registry/blocks/appointment/appointment.tsx); in the demo, [`appointment.server.ts`](../../../apps/demo/server/appointment.server.ts) on its own diary ([`appointments.ts`](../../../apps/demo/server/appointments.ts)); proof: the `appointment:` checks in [`smoke.ts`](../../../apps/demo/server/smoke.ts) and the appointment block check in [`test-cli.mjs`](../../../scripts/test-cli.mjs)

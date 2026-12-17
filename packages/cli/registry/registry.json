@@ -47,6 +47,24 @@
           "text"
         ]
       }
+    },
+    "appointment": {
+      "description": "Book an appointment: free times for the next few days, the choice checked on the server, one booking per link, and its reference.",
+      "files": [
+        "blocks/appointment/appointment.surface.ts",
+        "blocks/appointment/appointment.tsx"
+      ],
+      "server": "blocks/appointment/appointment.server.ts",
+      "register": {
+        "impl": "appointmentImpl",
+        "component": "Appointment",
+        "surface": "appointment"
+      },
+      "dependencies": [
+        "@ui-calling/core",
+        "@ui-calling/react",
+        "zod"
+      ]
     }
   },
   "parts": {

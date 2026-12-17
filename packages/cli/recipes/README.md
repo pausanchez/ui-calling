@@ -10,7 +10,7 @@ Print one with `npx ui-calling guide <recipe>`, or one section of it with `guide
 | Recipe | Use it when |
 |---|---|
 | [`show-and-act`](show-and-act.md) | Seeing beats reading (an order, a booking), and the user may change something from there |
-| [`pick-from-options`](pick-from-options.md) | The user picks one of a few things that can run out: shifts, slots, seats |
+| [`pick-from-options`](pick-from-options.md) | The user picks one of a few things that can run out: shifts, slots, seats. To book an appointment, start from `npx ui-calling add appointment` |
 | [`multistep-form`](multistep-form.md) | The user gives several answers in order and may stop and come back |
 | [`file-upload`](file-upload.md) | The user has to send a photo or a document, and the agent should see it (in a chat or on a call) |
 | [`files-in-a-bucket`](files-in-a-bucket.md) | People upload files and you'd rather keep the bytes in S3 (or R2, MinIO) than in your database |

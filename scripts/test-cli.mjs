@@ -1086,6 +1086,76 @@ try {
   assert.match(photoChecked, /^ok: /m, photoChecked);
   nodeEsm.push("voice-agent-photos");
   console.log("ok         voice-agent recipe: its server typechecks and passes its own check, also with the Photos woken() and answer(), and live-call.ts keeps a call open");
+  // The appointment block (UIC-187): in a new app, `add appointment` alone is a screen that books a made-up
+  // appointment end to end, and `events` shows the booking's reference. On a real server, through the dev routes and
+  // the commands a newcomer runs (`link`, then `events`), with the screen's taps sent over HTTP.
+  {
+    const appt = project("appointment", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
+    run(appt, "init");
+    assert.match(run(appt, "add", "appointment"), /appointment/);
+    assert.match(read("appointment", "server/ui.ts"), /appointmentImpl,/);
+    assert.match(read("appointment", "ui-calling/surface-screen.tsx"), /Appointment/);
+    assert.match(read("appointment", "server/appointment.server.ts"), /Acme Clinic/, "made-up data, ready to replace");
+    writeFileSync(
+      join(appt, "server/serve.ts"),
+      'import { createServer } from "node:http";\nimport { uiCallingNodeHandler } from "@ui-calling/server/node";\nimport { ui } from "./ui.ts";\n\n' +
+        'const server = createServer(uiCallingNodeHandler(ui, { dev: true }));\nserver.listen(0, "127.0.0.1", () => console.log(`listening on ${(server.address() as { port: number }).port}`));\n',
+    );
+    const env = { ...process.env, UI_CALLING_DEV_KEY: "appointment-check-0123456789" };
+    const child = spawn(join(root, "node_modules/.bin/tsx"), ["-C", "ui-calling-source", "server/serve.ts"], { cwd: appt, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("error", (err) => (out += `\nspawn failed: ${err.message}`));
+    try {
+      for (const start = Date.now(); !/listening on \d+/.test(out); await new Promise((r) => setTimeout(r, 20))) {
+        if (Date.now() - start > 30_000) assert.fail(`appointment server didn't start\n${out}`);
+      }
+      const url = `http://127.0.0.1:${out.match(/listening on (\d+)/)[1]}`;
+      const cmd = (...args) => execFileSync("node", [cli, ...args, "--url", url], { cwd: appt, env, stdio: "pipe" }).toString();
+      // No input needed: `link appointment` opens it, and what the agent is told lists free times, not a TODO.
+      const linked = cmd("link", "appointment");
+      assert.doesNotMatch(linked, /TODO/);
+      assert.match(linked, /Free times/);
+      const token = linked.match(/\/s\/([\w-]+)/)[1];
+      const api = `${url}/api/ui/sessions/${token}`;
+      const post = async (type, payload = {}) => {
+        const r = await fetch(`${api}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
+        const answer = { status: r.status, body: await r.json() };
+        if (answer.status >= 500) assert.fail(`${type}: ${JSON.stringify(answer)}\n${out}`);
+        return answer;
+      };
+      const { data } = await (await fetch(api)).json();
+      assert.equal(data.booking, null);
+      // From the last day: today's times run out as the clock moves, and the test mustn't race it.
+      const [first, second] = data.days.at(-1).slots;
+      assert.ok(first && second, "at least two free times");
+      assert.equal((await post("opened")).status, 200);
+      // The choice is checked on the server: a time that isn't offered is refused with a reason the screen explains.
+      const gone = await post("book", { slot_id: "2000-01-01T09:00" });
+      assert.equal(gone.body.reason, "slot_unavailable", JSON.stringify(gone));
+      const booked = await post("book", { slot_id: first.id });
+      assert.equal(booked.status, 200, JSON.stringify(booked));
+      const reference = booked.body.data.booking?.reference;
+      assert.match(reference ?? "", /^APT-[A-Z0-9]{6}$/);
+      assert.equal(booked.body.data.booking.slotId, first.id);
+      // once: true: the same tap again (a reload, a double tap) is the same booking, and another time is refused.
+      const again = await post("book", { slot_id: first.id });
+      assert.equal(again.body.repeat, true);
+      assert.equal(again.body.data.booking.reference, reference);
+      assert.equal((await post("book", { slot_id: second.id })).body.reason, "already_booked");
+      // What the agent reads: the booking and its reference, as the final event's outcome.
+      const events = cmd("events");
+      assert.match(events, new RegExp(`User asked to book ${first.id.replace("T", " at ")}`));
+      assert.match(events, new RegExp(`Reference ${reference}`));
+    } finally {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {} // already gone
+    }
+    nodeEsm.push("appointment");
+    console.log("ok         appointment block: add, link, book (checked, once), events shows the reference");
+  }
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
   const viteTs = project("init-vite-ts-ext", { scripts: { dev: "vite" }, devDependencies: { vite: "7" } }, ["src"], {

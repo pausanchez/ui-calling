@@ -7,6 +7,7 @@ import { orderStatusImpl } from "./order-status.server";
 import { shiftPickerImpl } from "./shift-picker.server";
 import { linkAccountImpl } from "./link-account.server";
 import { jobApplicationImpl } from "./job-application.server";
+import { appointmentImpl } from "./appointment.server";
 import { demoVerifier } from "./identity";
 
 export { failures };
@@ -47,5 +48,6 @@ export const ui = createUiCalling({
     shiftPickerImpl,
     linkAccountImpl,
     jobApplicationImpl,
+    appointmentImpl,
   ],
 });

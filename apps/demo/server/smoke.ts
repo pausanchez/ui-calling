@@ -567,6 +567,41 @@ await check("jobs: a stalled application gets a nudge naming the step, and after
   await call("POST", "/api/demo/failures", { serviceWindowClosed: false });
 });
 
+await check("appointment: the choice is checked, booking wakes the agent with the reference, once per link", async () => {
+  await call("POST", "/api/chat/reset");
+  const reply = await say("I'd like to book a repair appointment");
+  assert.equal(reply.cta?.label, "Pick a time");
+  const t = token(reply.cta!.url);
+  const open = (await call("GET", `/api/ui/sessions/${t}`)).json;
+  assert.equal(open.locale, "en");
+  assert.equal(open.data.booking, null);
+  // From the last day: today's times run out as the clock moves.
+  const [first, second] = open.data.days.at(-1).slots;
+  await event(t, "opened");
+  const gone = await event(t, "book", { slot_id: "2000-01-01T10:00" });
+  assert.equal(gone.status, 422);
+  assert.equal(gone.json.reason, "slot_unavailable");
+  assert.equal((await lastEvent("error")).wake, false, "a refusal is the screen's to explain: it doesn't wake the agent");
+  const booked = await event(t, "book", { slot_id: first.id });
+  const ref = booked.json.data.booking.reference;
+  assert.match(ref, /^APT-/);
+  assert.match((await lastEvent("book")).state ?? "", new RegExp(`Reference ${ref}`));
+  assert.match((await chat()).chat.at(-1)!.text, new RegExp(`${first.id.slice(11)}.*${ref}`));
+  assert.equal((await event(t, "book", { slot_id: first.id })).json.repeat, true, "a reload or a double tap books nothing more");
+  assert.equal((await event(t, "book", { slot_id: second.id })).json.reason, "already_booked");
+  // A time booked on one link isn't offered on the next.
+  const next = token((await say("Can I book another appointment?")).cta!.url);
+  const ids = (await call("GET", `/api/ui/sessions/${next}`)).json.data.days.flatMap((d: { slots: { id: string }[] }) => d.slots.map((s) => s.id));
+  assert.ok(!ids.includes(first.id));
+});
+
+await check("appointment: in Spanish, the link and the screen are in Spanish", async () => {
+  await call("POST", "/api/chat/reset");
+  const reply = await say("Hola, quiero pedir cita para el servicio técnico");
+  assert.equal(reply.cta?.label, "Elegir hora");
+  assert.equal((await call("GET", `/api/ui/sessions/${token(reply.cta!.url)}`)).json.locale, "es");
+});
+
 await check("security: through a tunnel, the console's API refuses; screens and webhook still answer", async () => {
   const via = (path: string, method = "GET") =>
     app.request(`https://abc.trycloudflare.com${path}`, { method, body: method === "POST" ? "{}" : undefined });
