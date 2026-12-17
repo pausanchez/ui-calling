@@ -3,7 +3,8 @@
 // workflow (.github/workflows/live-adapters.yml) runs it, with the lockfile's SDKs and with each SDK's @latest.
 //
 // Run: npx tsx -C ui-calling-source scripts/test-live.ts
-//   ANTHROPIC_API_KEY  anthropic and ai-sdk (with @ai-sdk/anthropic)   ANTHROPIC_LIVE_MODEL (default claude-haiku-5-5)
+//   ANTHROPIC_API_KEY  anthropic and ai-sdk (with @ai-sdk/anthropic)   ANTHROPIC_LIVE_MODEL (default claude-haiku-5-5;
+//     another must accept `effort` and a forced tool_choice: not Haiku 4.5, nor Opus 5.5 or Sonnet 5.5)
 //   OPENAI_API_KEY     openai (Responses API)                          OPENAI_LIVE_MODEL (default gpt-5.4-nano)
 //   LIVE_REPORT=<file> writes a Markdown report of what failed, for the alert issue
 //   LIVE_REQUIRE=ANTHROPIC_API_KEY,OPENAI_API_KEY  keys whose absence fails (the nightly run): a secret that went missing
@@ -70,7 +71,8 @@ function makeUi() {
     await ui.open(token);
     await ui.emit(token, "opened");
     await assert.rejects(ui.emit(token, "confirmed", {}), (err: Error & { code?: string }) => err.code === "upstream_error", "the screen hears the failure");
-    assert.ok(woken.length >= 1, "the failure woke the agent");
+    // Once: an error wakes the agent once per code and link.
+    assert.equal(woken.length, 1, "the failure woke the agent, once");
     return woken.splice(0);
   };
   return { ui, who, confirmOnScreen };
@@ -83,7 +85,7 @@ function makeUi() {
 const explainsFailure = ({ text, how }: { text: string; how: string[] }) => {
   const said = `it said: ${JSON.stringify(text.slice(0, 300))} (${how.join(", ") || "nothing else"})`;
   assert.ok(!how.includes("called stay_silent"), `the woken turn replies to a failure, never stay_silent; ${said}`);
-  assert.match(text, /couldn|could not|didn|did not|unable|not able|problem|issue|error|wrong|down|try again|later|fail/i, `the woken turn's reply says the confirmation didn't go through; ${said}`);
+  assert.match(text, /booking system|system (is |was )?down|(system|restaurant).{0,40}(respond|answer|available)|didn.?t go through|couldn.?t (be )?(confirm|complete)|not (been |yet )?confirmed|unable to confirm|wasn.?t (able to be )?confirmed/i, `the woken turn's reply says the confirmation didn't go through; ${said}`);
 };
 
 type Outcome = { adapter: string; sdk: string; status: "ok" | "skip" | "fail"; step?: string; error?: string; why?: string };
@@ -186,7 +188,7 @@ await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) =
   step("the user's turn: the model opens the screen");
   const first = await turn(messages, false, "show_booking");
   messages.push({ role: "assistant", content: first.text || "Here it is." });
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
   explainsFailure(await turn(messages, true));
@@ -204,14 +206,14 @@ await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
     prepareStep: ({ stepNumber }) => (stepNumber === 0 ? { toolChoice: { type: "tool", toolName: "show_booking" } } : {}),
   });
   messages.push(...first.responseMessages);
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(link);
   messages.push({ role: "user", content: aiSdkContent(await ui.agentContent(events, { woken: true })) });
   const second = await generateText({
     model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 4000,
     tools: aiSdkTools(ui, { ...who, woken: true }, { woken: true }),
   });
-  explainsFailure({ text: second.text, how: [...second.steps.flatMap((st) => st.toolCalls.map((c) => `called ${c.toolName}`)), `finishReason ${second.finishReason}`] });
+  explainsFailure({ text: second.steps.map((st) => st.text).join("\n"), how: [...second.steps.flatMap((st) => st.toolCalls.map((c) => `called ${c.toolName}`)), `finishReason ${second.finishReason}`] });
 });
 
 await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
@@ -249,7 +251,7 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
   const items: OpenAI.Responses.ResponseInputItem[] = [{ role: "user", content: ASK }];
   step("the user's turn: the model opens the screen");
   const first = await turn(items, false, "show_booking");
-  step("the screen confirms; the woken turn reads it");
+  step("the confirmation fails on the screen; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   items.push({ role: "user", content: openaiResponsesContent(await ui.agentContent(events, { woken: true })) });
   explainsFailure(await turn(items, true));
