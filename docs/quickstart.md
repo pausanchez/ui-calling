@@ -142,6 +142,7 @@ That's the loop: the agent calls a screen like a function, and what happens on t
 
 ## Next
 
+- A screen that ends in a booking: `npx ui-calling add appointment` books a made-up appointment end to end. `npx ui-calling link appointment` opens it, and after you book, `npx ui-calling events` shows the booking's reference. Recipe: [pick-from-options](../packages/cli/recipes/pick-from-options.md).
 - Your own screen: `npx ui-calling new <name>` writes the three files, with TODOs where your product comes in. `npx ui-calling new <name> --template steps` writes one with several steps and a saved draft.
 - The agent in your server, not a terminal: "Running the agent on events" in [the guide](../packages/cli/GUIDE.md#running-the-agent-on-events) has the whole module, for the AI SDK, Anthropic, OpenAI and Bedrock.
 - Without an agent: `npx ui-calling link order-status order_id=A-1042` prints a link for the test user, and `npx ui-calling events` prints what the agent would read.

@@ -18,6 +18,7 @@ import { ordersState, seedOrders } from "./orders";
 import { returnsState, seedReturns } from "./returns";
 import { jobsState, seedJobs } from "./jobs";
 import { seedShifts, shiftsState } from "./shifts";
+import { appointmentsState, seedAppointments } from "./appointments";
 import { failures, onUiEvent, store, ui } from "./ui";
 import { demoUser, demoUserState, inboundNumberChange, inboundText, seedDemoUser } from "./whatsapp-sim";
 
@@ -28,7 +29,7 @@ onUiEvent(handleUiEvent);
 // The demo's own state (chat, links, mock data) lives next to ui-calling's sessions and events, in the
 // same SQLite file, so a restart loses nothing. A real product keeps these in its own database.
 store.db.exec("CREATE TABLE IF NOT EXISTS demo_state (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
-const STATE = { orders: ordersState, returns: returnsState, shifts: shiftsState, jobs: jobsState, links: linksState, user: demoUserState, conversations: conversationsState };
+const STATE = { orders: ordersState, returns: returnsState, shifts: shiftsState, jobs: jobsState, appointments: appointmentsState, links: linksState, user: demoUserState, conversations: conversationsState };
 const getState = store.db.prepare("SELECT json FROM demo_state WHERE key = ?");
 const putState = store.db.prepare(
   "INSERT INTO demo_state (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json",
@@ -114,12 +115,13 @@ app.post("/api/chat", async (c) => {
   return c.json(snapshot(getConversation(CONVERSATION)));
 });
 
-/** Mock orders, returns and shifts back to the start, outages off. */
+/** Mock orders, returns, shifts, jobs and appointments back to the start, outages off. */
 function seedData() {
   seedOrders();
   seedReturns();
   seedShifts();
   seedJobs();
+  seedAppointments();
   failures.ordersApi = failures.carrierApi = failures.schedulingApi = failures.serviceWindowClosed = failures.uploadAnswerLost = failures.returnsOff = false;
 }
 

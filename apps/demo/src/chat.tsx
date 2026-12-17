@@ -27,6 +27,7 @@ const SUGGESTIONS = [
   "The blender arrived cracked, I want to return it",
   "¿Hay turnos libres esta semana?",
   "Busco trabajo, ¿tenéis ofertas?",
+  "I'd like to book a repair appointment",
 ];
 const NO_FAILURES = { ordersApi: false, carrierApi: false, schedulingApi: false, serviceWindowClosed: false, returnsOff: false };
 

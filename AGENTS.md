@@ -86,7 +86,7 @@ Each chat message becomes the webhook Meta would send (`server/whatsapp-sim.ts`)
 The demo keeps ui-calling's sessions and events, and its own state, in `apps/demo/.ui-calling/demo.db`. Its own state is:
 - chat;
 - links;
-- mock orders, returns, shifts and job applications;
+- mock orders, returns, shifts, job applications and appointments;
 - the simulated user.
 
 Restarting the dev server keeps all of it. **Reset all** in the UI (or `POST /api/chat/reset`) clears it, real WhatsApp chats included, so ask before using it on a demo someone is testing from their phone. **Reset data** (`POST /api/demo/reset-data`) only puts the mock data back to the start. Module state that should survive exposes a `{ save, load }` object, registered in `STATE` in `server/app.ts`. The smoke test runs on `:memory:`.

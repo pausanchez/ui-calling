@@ -8,7 +8,7 @@ It fits when the agent's channel can't, or shouldn't, show the screen a task nee
 
 - A **screen** is what the user opens from the link.
 - A **surface** is how you define one in code: a contract, a server part and the screen. The agent gets each surface as a tool (`show_<name>`).
-- A **block** is a ready-made surface you copy into your project with `npx ui-calling add` (`order-status`, `link-account`).
+- A **block** is a ready-made surface you copy into your project with `npx ui-calling add` (`order-status`, `link-account`, `appointment`).
 
 ## Install and set up
 
