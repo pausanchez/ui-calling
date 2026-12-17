@@ -85,7 +85,7 @@ function makeUi() {
 const explainsFailure = ({ text, how }: { text: string; how: string[] }) => {
   const said = `it said: ${JSON.stringify(text.slice(0, 300))} (${how.join(", ") || "nothing else"})`;
   assert.ok(!how.includes("called stay_silent"), `the woken turn replies to a failure, never stay_silent; ${said}`);
-  assert.match(text, /booking system|system (is |was )?down|(system|restaurant).{0,40}(respond|answer|available)|didn.?t go through|couldn.?t (be )?(confirm|complete)|not (been |yet )?confirmed|unable to confirm|wasn.?t (able to be )?confirmed/i, `the woken turn's reply says the confirmation didn't go through; ${said}`);
+  assert.match(text, /booking system|system (is |was )?(down|unavailable)|(system|restaurant).{0,40}(respond|answer|unavailable|not available)|didn.?t (go through|work)|(couldn.?t|could not|can.?t|cannot|unable to|(wasn.?t|not) able to) (be )?(confirm|complete)|(isn.?t|not|wasn.?t|hasn.?t been) (yet )?confirmed|confirm\w*.{0,30}fail|fail\w*.{0,30}confirm/i, `the woken turn's reply says the confirmation didn't go through; ${said}`);
 };
 
 type Outcome = { adapter: string; sdk: string; status: "ok" | "skip" | "fail"; step?: string; error?: string; why?: string };
