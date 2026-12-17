@@ -1439,9 +1439,11 @@ await check("interrupt into a comment before its audio started: it goes again wh
   await tick();
   assert.deepEqual(c.tokens(), ["Ya veo la factura.", "|", "Ya veo la factura.", "|"]);
   c.next(); // its audio starts
-  assert.ok(played! > 0);
+  // `agentSpeaking` on alone isn't heard: Twilio may still drop it with an interrupt of "" (UIC-159).
+  assert.equal(played, undefined, "not yet");
   // Cut into the second time, now playing: its hook carries over.
   c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Ya veo la", durationUntilInterruptMs: 600 });
+  assert.ok(played! > 0, "heard in part: onPlay with when its audio started");
   assert.deepEqual(cut, ["Ya veo la —"]);
 });
 
@@ -1503,13 +1505,16 @@ await check("aheadSentences: no gap between sentences on a timed Twilio, unless 
   assert.ok(gaps.slice(1, 5).every((g) => g < 3), "long sentences follow each other");
 });
 
-await check("say onPlay: when Twilio reports the audio started, or undefined after audioTimeoutMs", async () => {
+await check("say onPlay: once some of its audio was heard, with when it started; or undefined after audioTimeoutMs", async () => {
   const c = fakeCall();
   let at: number | undefined = 0;
   await c.relay.say("Hola.", { onPlay: (t) => (at = t) });
   assert.equal(at, 0);
-  c.next();
-  assert.ok(at! > 0);
+  const before = Date.now();
+  c.next(); // agentSpeaking on: Twilio may still drop it, with an interrupt of "" (UIC-159)
+  assert.equal(at, 0, "not on agentSpeaking alone");
+  c.next(); // "Hola." reported
+  assert.ok(at! >= before, "when its audio started");
   c.playAll();
   // Behind a reply that was playing (a preempt), its tokensPlayed says when it started.
   let at2: number | undefined = 0;
@@ -1520,6 +1525,8 @@ await check("say onPlay: when Twilio reports the audio started, or undefined aft
   c.next(); // "Algo largo." played
   assert.equal(at2, 0);
   c.next(); // " Y más." played: the comment, already at Twilio, follows
+  assert.equal(at2, 0, "following isn't heard yet");
+  c.next(); // its first segment reported
   assert.ok(at2! > 0);
 
   const d = fakeCall({ audioTimeoutMs: 20 });
@@ -2035,6 +2042,9 @@ await check("speakScreenEvents: a tap wakes a voice turn, the comment is spoken,
   assert.deepEqual(c.tokens(), ["Perfecto, ya veo la factura de 42 euros.", "|"], "words to say: no markdown, no URL");
   c.speaking("agent", true);
   await tick(5);
+  assert.equal(spoken.length, 0, "started isn't heard: Twilio may still drop it (UIC-159)");
+  c.next(); // its first segment reported
+  await tick(5);
   assert.equal(spoken.length, 1);
   const delivered = steps.find((s) => s.step === "reply.delivered")!;
   assert.equal(delivered.type, "invoice_attached");
@@ -2114,10 +2124,10 @@ await check("speakScreenEvents wakeOnOpen: the first opened of a link wakes one 
   await tick();
   assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
   c.speaking("agent", true);
+  c.speaking("agent", false); // played out
   await tick(5);
   assert.equal(spoken.length, 1);
   assert.equal(spoken[0]!.events[0]!.type, "opened");
-  c.speaking("agent", false);
 
   // A second open (another tab) is recorded as returned, and leaving and coming back don't wake it either.
   await ui.emit(token, "opened");
@@ -2289,8 +2299,109 @@ await check("speakScreenEvents: a comment Twilio dropped when the caller cut in 
   stop();
 });
 
+// Two real calls (UIC-159, CA0075…, CA49ac…): a comment sent into silence that the caller talks over before any of
+// it plays. Twilio drops it and says so: `interrupt` with an empty utterance, whether its audio hadn't started
+// (0 ms) or had just started (214 ms). A cough is no speech to Twilio: nothing is reported, and the comment plays.
+await check("speakScreenEvents: a comment the caller talks over before any of it plays is dropped, never reported spoken (UIC-159)", async () => {
+  for (const started of [false, true]) {
+    // Twilio's prompt comes 1-3 ms after `clientSpeaking` off: well within the relay's wait for an answer.
+    const { ui, token, c, start } = await openCall(`CA-159-${started}`, "Veo la factura adjunta.", false, false, { answerWaitMs: 200 });
+    const cut: string[] = [];
+    const spoken: SpokenComment[] = [];
+    const stop = start({ onInterrupt: (h) => cut.push(h), onSpoken: (s) => spoken.push(s) });
+    await tick(20);
+    await ui.emit(token, "invoice_attached", {});
+    await tick(30);
+    assert.ok(c.tokens().includes("Veo la factura adjunta."), "sent into silence");
+    // In the calls' order. Not started (CA0075…, 85454–87109): the caller already on, `interrupt` (0 ms), then off.
+    // Started (CA49ac…, 55431–55643): `agentSpeaking` on; `clientSpeaking` on and off in the same ms, `agentSpeaking`
+    // off, and `interrupt` 2 ms later (214 ms).
+    if (started) {
+      c.speaking("agent", true);
+      c.speaking("client", true);
+      c.speaking("client", false);
+      c.speaking("agent", false);
+      c.twilio({ type: "interrupt", utteranceUntilInterrupt: "", durationUntilInterruptMs: 214 });
+    } else {
+      c.speaking("client", true);
+      c.twilio({ type: "interrupt", utteranceUntilInterrupt: "", durationUntilInterruptMs: 0 });
+      c.speaking("client", false);
+    }
+    c.twilio({ type: "prompt", voicePrompt: "Hola.", last: true });
+    const r = c.relay.reply();
+    r.write("Hola, dime. ");
+    r.end();
+    c.playAll();
+    await tick(50);
+    assert.equal(c.tokens().filter((t) => t === "Veo la factura adjunta.").length, 1, `not said after the answer (started: ${started})`);
+    assert.deepEqual(cut, [""], "taken out of the history");
+    assert.equal(spoken.length, 0, `never heard, so never reported spoken (started: ${started})`);
+    stop();
+  }
+
+  // A cough while it's about to play: no events at all, and it plays whole.
+  const { ui, token, c, start } = await openCall("CA-159-cough", "Veo la factura adjunta.", false);
+  const spoken: SpokenComment[] = [];
+  const stop = start({ onSpoken: (s) => spoken.push(s) });
+  await tick(20);
+  await ui.emit(token, "invoice_attached", {});
+  await tick(30);
+  c.playAll();
+  await tick(50);
+  assert.equal(c.heard.join(""), "Veo la factura adjunta.");
+  assert.equal(spoken.length, 1);
+  stop();
+});
+
+await check("say onPlay: audio that started and goes unreported gets its start, not undefined, from audioTimeoutMs (UIC-159)", async () => {
+  const c = fakeCall({ audioTimeoutMs: 20 });
+  let at: number | undefined = 0;
+  await c.relay.say("Una frase bastante larga, con una coma.", { onPlay: (t) => (at = t) });
+  const before = Date.now();
+  c.next(); // agentSpeaking on
+  c.stall(); // and no report for longer than audioTimeoutMs
+  await tick(40);
+  assert.equal(at, 0, "still waiting to be heard");
+  c.stall(false);
+  c.next(); // its first segment, reported late
+  assert.ok(at! >= before, `when its audio started, got ${at}`);
+});
+
+await check("interrupt: a comment taken to follow a reply that the cut ended inside was never heard, and goes again (UIC-159)", async () => {
+  const c = fakeCall();
+  const r = c.relay.reply();
+  r.write("Hola. Te llamo luego. ");
+  r.end();
+  let played: number | undefined = 0;
+  const cut: string[] = [];
+  void c.relay.say("Vale, veo la factura.", { onPlay: (t) => (played = t), onInterrupt: (h) => cut.push(h) });
+  c.next(3); // on, "Hola.", " Te llamo luego." reported: the comment is taken to follow
+  c.twilio({ type: "interrupt", utteranceUntilInterrupt: "Hola.Te llamo lue", durationUntilInterruptMs: 1500 });
+  assert.equal(played, 0, "not heard");
+  assert.deepEqual(cut, []);
+  c.speaking("client", true);
+  c.speaking("client", false);
+  await tick();
+  assert.equal(c.tokens().filter((t) => t === "Vale, veo la factura.").length, 2, "said again whole");
+  c.playAll();
+  assert.ok(played! > 0, "heard the second time");
+});
+
+await check("agentSpeaking off right after a blip of the caller, with no interrupt: it played out", async () => {
+  const c = fakeCall();
+  let played: number | undefined = 0;
+  void c.relay.say("Ya veo la factura.", { onPlay: (t) => (played = t) });
+  c.speaking("agent", true);
+  c.speaking("client", true);
+  c.speaking("client", false);
+  c.speaking("agent", false);
+  assert.equal(played, 0, "waits for an interrupt");
+  await tick(150);
+  assert.ok(played! > 0, "none came: played out");
+});
+
 /** A call with a case form whose `invoice_attached` wakes the agent, and `speakScreenEvents` with `wakeOnOpen`. */
-async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true, coreWakeOnOpen = false) {
+async function openCall(conversationId: string, answer = "Ya veo que lo tienes abierto.", wakeOnOpen = true, coreWakeOnOpen = false, relay: Parameters<typeof fakeCall>[0] = {}) {
   const form = defineSurface({
     name: "case_form",
     description: "Lets the caller attach the invoice of their billing problem.",
@@ -2311,7 +2422,7 @@ async function openCall(conversationId: string, answer = "Ya veo que lo tienes a
   });
   const link = await ui.call("show_case_form", { locale: "es" }, { conversationId, subject: "tel:+34600000001" });
   const token = new URL(link.url).pathname.split("/").pop()!;
-  const c = fakeCall();
+  const c = fakeCall(relay);
   const turns: ScreenEventsTurn[] = [];
   const start = (more: Partial<SpeakScreenEventsOptions> = {}) =>
     speakScreenEvents(ui, c.relay, { conversationId, wakeOnOpen, turn: (t) => (turns.push(t), answer), ...more });
@@ -2650,7 +2761,7 @@ await check("speakScreenEvents wakeOnOpen: by default the open's line is dropped
     assert.deepEqual(c.tokens(), [], "the caller gets a moment first");
     await tick(1600);
     assert.deepEqual(c.tokens(), ["Ya veo que lo tienes abierto.", "|"]);
-    c.next(1);
+    c.next(2); // its audio starts, and its first segment is reported
     await tick(5);
     assert.equal(spoken.length, 1);
     assert.deepEqual(cut, []);
