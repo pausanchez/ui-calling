@@ -97,7 +97,7 @@ import type { SurfaceLink, UiCalling } from "@ui-calling/core";
 import { anthropicRunnableTools, anthropicTools, anthropicToolResult } from "@ui-calling/anthropic";
 import { openaiResponsesTools, runResponsesFunctionCall } from "@ui-calling/openai";
 import { bedrockTools, bedrockToolResult } from "@ui-calling/bedrock";
-type ContentBlock = { text?: string; toolUse?: any; toolResult?: any }; // @aws-sdk and openai aren't installed here: their clients are loosely typed
+type ContentBlock = { text?: string; toolUse?: any; toolResult?: any }; // stand-ins: these blocks are checked against our helpers, and scripts/test-live.ts checks them against the real SDKs
 class ConverseCommand { constructor(readonly input: any) {} }
 const SYSTEM_PROMPT = "Help.", modelId = "m", conversationId = "c1", subject = "user-1";
 ${name === "manual" ? "" : "const filter = (_name: string) => true;"}
