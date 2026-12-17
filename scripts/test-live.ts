@@ -4,7 +4,7 @@
 //
 // Run: npx tsx -C ui-calling-source scripts/test-live.ts
 //   ANTHROPIC_API_KEY  anthropic and ai-sdk (with @ai-sdk/anthropic)   ANTHROPIC_LIVE_MODEL (default claude-haiku-5-5)
-//   OPENAI_API_KEY     openai (Responses API)                          OPENAI_LIVE_MODEL (default gpt-5-mini)
+//   OPENAI_API_KEY     openai (Responses API)                          OPENAI_LIVE_MODEL (default gpt-5.4-nano)
 //   LIVE_REPORT=<file> writes a Markdown report of what failed, for the alert issue
 //   LIVE_REQUIRE=ANTHROPIC_API_KEY,OPENAI_API_KEY  keys whose absence fails (the nightly run): a secret that went missing
 //     must not read as a passing night
@@ -79,7 +79,9 @@ function makeUi() {
 }
 
 // Models reformat: "R‑4821" with a non-breaking hyphen, "R 4821".
-const saysReference = (text: string) => assert.ok(/R.?4821/.test(text), `the woken turn's reply gives the reference ${REFERENCE}; it said: ${JSON.stringify(text.slice(0, 300))}`);
+/** `how`: what the model did on the way (tools called, why it stopped), so an empty reply says why it was empty. */
+const saysReference = ({ text, how }: { text: string; how: string[] }) =>
+  assert.ok(/R.?4821/.test(text), `the woken turn's reply gives the reference ${REFERENCE}; it said: ${JSON.stringify(text.slice(0, 300))} (${how.join(", ") || "nothing else"})`);
 
 type Outcome = { adapter: string; sdk: string; status: "ok" | "skip" | "fail"; step?: string; error?: string; why?: string };
 const outcomes: Outcome[] = [];
@@ -145,7 +147,7 @@ if (process.argv[2] === "--mcp-server") {
 }
 
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_LIVE_MODEL || "claude-haiku-5-5";
-const OPENAI_MODEL = process.env.OPENAI_LIVE_MODEL || "gpt-5-mini";
+const OPENAI_MODEL = process.env.OPENAI_LIVE_MODEL || "gpt-5.4-nano";
 
 await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) => {
   const client = new Anthropic();
@@ -153,17 +155,21 @@ await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) =
   /** The guide's manual loop, cut to what the test needs: tool calls until a reply. */
   const turn = async (messages: Anthropic.MessageParam[], woken: boolean, force?: string) => {
     let link: SurfaceLink | undefined;
+    const how: string[] = [];
     for (let round = 0; round < 4; round++) {
       const reply = await client.messages.create({
-        model: ANTHROPIC_MODEL, max_tokens: 400, system: SYSTEM, messages,
+        // Haiku 5.5 thinks by default, and thinking counts against max_tokens: 400 cut replies off before the text.
+        model: ANTHROPIC_MODEL, max_tokens: 4000, output_config: { effort: "low" }, system: SYSTEM, messages,
         tools: anthropicTools(ui, undefined, { woken }),
         ...(force && round === 0 ? { tool_choice: { type: "tool" as const, name: force } } : {}),
       });
-      if (reply.stop_reason !== "tool_use") return { text: reply.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(""), link };
+      how.push(`stop_reason ${reply.stop_reason}`);
+      if (reply.stop_reason !== "tool_use") return { text: reply.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(""), link, how };
       messages.push({ role: "assistant", content: reply.content });
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const block of reply.content) {
         if (block.type !== "tool_use") continue;
+        how.push(`called ${block.name}`);
         const { result, run } = await anthropicToolResult(ui, block, { ...who, woken });
         assert.ok(run.ok, `the tool call ran: ${JSON.stringify(result.content)}`);
         if (!run.silent) link = run.link;
@@ -180,7 +186,7 @@ await live("anthropic", "@anthropic-ai/sdk", "ANTHROPIC_API_KEY", async (step) =
   step("the screen confirms; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   messages.push({ role: "user", content: anthropicContent(await ui.agentContent(events, { woken: true })) });
-  saysReference((await turn(messages, true)).text);
+  saysReference(await turn(messages, true));
 });
 
 await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
@@ -190,7 +196,7 @@ await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
   let link: SurfaceLink | undefined;
   step("the user's turn: the model opens the screen");
   const first = await generateText({
-    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 400,
+    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 4000,
     tools: aiSdkTools(ui, who, { onLink: (l) => (link = l) }),
     prepareStep: ({ stepNumber }) => (stepNumber === 0 ? { toolChoice: { type: "tool", toolName: "show_booking" } } : {}),
   });
@@ -199,10 +205,10 @@ await live("ai-sdk", "ai", "ANTHROPIC_API_KEY", async (step) => {
   const events = await confirmOnScreen(link);
   messages.push({ role: "user", content: aiSdkContent(await ui.agentContent(events, { woken: true })) });
   const second = await generateText({
-    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 400,
+    model, instructions: SYSTEM, messages, stopWhen: stepCountIs(4), maxOutputTokens: 4000,
     tools: aiSdkTools(ui, { ...who, woken: true }, { woken: true }),
   });
-  saysReference(second.text);
+  saysReference({ text: second.text, how: [...second.steps.flatMap((st) => st.toolCalls.map((c) => `called ${c.toolName}`)), `finishReason ${second.finishReason}`] });
 });
 
 await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
@@ -210,6 +216,7 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
   const { ui, who, confirmOnScreen } = makeUi();
   const turn = async (items: OpenAI.Responses.ResponseInputItem[], woken: boolean, force?: string) => {
     let link: SurfaceLink | undefined;
+    const how: string[] = [];
     for (let round = 0; round < 4; round++) {
       const response = await client.responses.create({
         // Reasoning tokens count against max_output_tokens: low effort leaves room for the reply. Only reasoning
@@ -225,8 +232,9 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
       // would need `include: ["reasoning.encrypted_content"]`).
       items.push(...(response.output as OpenAI.Responses.ResponseInputItem[]));
       const calls = response.output.filter((i) => i.type === "function_call");
-      if (!calls.length) return { text: response.output_text, link };
+      if (!calls.length) return { text: response.output_text, link, how };
       for (const call of calls) {
+        how.push(`called ${call.name}`);
         const { item, run } = await runResponsesFunctionCall(ui, call, { ...who, woken });
         assert.ok(run.ok, `the tool call ran: ${JSON.stringify(item.output)}`);
         if (!run.silent) link = run.link;
@@ -241,7 +249,7 @@ await live("openai", "openai", "OPENAI_API_KEY", async (step) => {
   step("the screen confirms; the woken turn reads it");
   const events = await confirmOnScreen(first.link);
   items.push({ role: "user", content: openaiResponsesContent(await ui.agentContent(events, { woken: true })) });
-  saysReference((await turn(items, true)).text);
+  saysReference(await turn(items, true));
 });
 
 // No AWS account: the Converse request our helpers build goes through the real SDK's types and serializer, and a
