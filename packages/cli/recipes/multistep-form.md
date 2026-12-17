@@ -33,14 +33,15 @@ export const claim = defineSurface({
   events: {
     details_saved: event(z.object({ details: z.string().max(500) }), { describe: (p) => `Step 1 of 3: entered details "${p.details}"` }),
     choice_saved: event(z.object({ choice: z.string() }), { describe: (p) => `Step 2 of 3: chose ${p.choice}` }),
-    submitted: event(z.object({}), { describe: () => "Step 3 of 3: submitted", wake: true }),
+    // `once`: a second tap, a reload or another tab on this link gets `repeat: true` without running the handler.
+    submitted: event(z.object({}), { describe: () => "Step 3 of 3: submitted", wake: true, once: true }),
   },
 });
 ```
 
 ## Server
 
-Each handler validates its step, saves it, and returns fresh data. The furthest step only moves forward, so going back to edit doesn't lose progress. The last handler checks everything again, and on a second tap returns `ctx.unchanged()`: no second event, so the agent hears one submission. The retry of the tap that submitted is the exception: if its outcome was saved but its event wasn't stored (the instance died, the store failed), it answers as a submit, so the event is recorded and the agent learns of it. That's why the saved draft keeps `ctx.eventKey` (`submittedBy`). A reload after that failure sends a new key, so the outcome shows but its event is lost: the runtime can't tell it from a second tap. It saves the link it was sent from (`ctx.session.id`), so the same link reloads on "Sent" while a later link for the same record starts a new draft.
+Each handler validates its step, saves it, and returns fresh data. The furthest step only moves forward, so going back to edit doesn't lose progress. The last handler checks everything again. `submitted` is `once`, so a second tap, a reload or another tab never reaches it after its event is stored: the runtime answers `repeat: true`, and the agent hears one submission. So when the handler finds the draft already submitted on this link, its outcome was saved but its event wasn't (the instance died, the store failed): it answers as a submit, so the event is recorded and the agent learns of it, after a reload too. It saves the link it was sent from (`ctx.session.id`, `sentIn`), so the same link reloads on "Sent" while a later link for the same record starts a new draft.
 
 ```ts
 // Your drafts table, in the store `init` wrote (store.ts): store.db is a node:sqlite DatabaseSync. The steps
@@ -50,7 +51,7 @@ import { store } from "./store";
 function save(id: string, subject: string, patch: Partial<Draft>, reached: Step) {
   const d = load(id, subject);
   const step = claimSteps.indexOf(reached) > claimSteps.indexOf(d.draft.step) ? reached : d.draft.step;
-  // Spread first: a step saved from another tab after the submit keeps `sentIn` and `submittedBy`.
+  // Spread first: a step saved from another tab after the submit keeps `sentIn`.
   writeDraft(`${subject}:${id}`, { ...readDraft(`${subject}:${id}`), draft: { ...d.draft, ...patch, step }, submitted: d.submitted });
   return load(id, subject);
 }
@@ -71,15 +72,15 @@ export const claimImpl = implement(claim, {
     submitted: async (_p, ctx) => {
       const d = load(ctx.input.id, ctx.subject);
       if (d.submitted) {
-        // The retry of the tap that submitted, whose event wasn't stored (a crash, a store failing): answer as a
-        // submit, so it's recorded now and the agent learns of it.
-        if (ctx.eventKey && readDraft(`${ctx.subject}:${ctx.input.id}`)?.submittedBy === ctx.eventKey) return d;
-        return ctx.unchanged(d); // a second tap, or another tab: no second event, no second wake
+        // Submitted on this link but its event wasn't stored (a crash, a store failing): answer as a submit, so it's
+        // recorded now and the agent learns of it.
+        if (readDraft(`${ctx.subject}:${ctx.input.id}`)?.sentIn === ctx.session.id) return d;
+        return ctx.unchanged(d); // sent through another link: no second event, no second wake
       }
       if (!d.draft.details || !d.draft.choice) throw new SurfaceError("incomplete", "Details or choice is missing", { refused: true });
-      // Your system; throw SurfaceError(..., { retryable: true }) if it fails. Save ctx.session.id (sentIn) and
-      // ctx.eventKey (submittedBy) with the result.
-      return submitClaim(d, ctx.session.id, ctx.eventKey);
+      // Your system: send ctx.operationKey as its idempotency key, and throw SurfaceError(..., { retryable: true }) if
+      // it fails. Save ctx.session.id (sentIn) with the result.
+      return submitClaim(d, ctx.session.id, ctx.operationKey);
     },
   },
 });

@@ -71,7 +71,7 @@ export function createLinks(
     const traceparent = captureTrace();
     if (traceparent) session.traceparent = traceparent;
     // Resolve once now so the agent knows what the user will see (and bad input fails early).
-    const data = await impl.resolve(input as never, ctxOf(session, undefined, false));
+    const data = await impl.resolve(input as never, ctxOf(session, {}, false));
     const summary = safeSummary(impl, data, { time });
     await store.createSession(session, await sha256(token));
     trace(session, { step: "link.created" });

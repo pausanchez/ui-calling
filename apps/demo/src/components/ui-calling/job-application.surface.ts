@@ -49,6 +49,6 @@ export const jobApplication = defineSurface({
       files: ["files"],
     }),
     // The finish line, and the only event that wakes the agent.
-    application_sent: event(z.object({}), { describe: () => "Step 4 of 4: sent the application", wake: true, reasons: ["incomplete"] }),
+    application_sent: event(z.object({}), { describe: () => "Step 4 of 4: sent the application", wake: true, once: true, reasons: ["incomplete"] }),
   },
 });

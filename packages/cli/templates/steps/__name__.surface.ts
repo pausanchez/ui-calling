@@ -44,6 +44,7 @@ export const __const__ = defineSurface({
       reasons: ["unknown_choice"],
     }),
     // The finish line: the only event that wakes the agent. On failure it reads as "Attempted: …".
-    submitted: event(z.object({}), { describe: () => "Step 3 of 3: submitted", wake: true, reasons: ["incomplete"] }),
+    // `once`: a reload, another tab or a retry sends it again; it runs once per link, and the agent hears it once.
+    submitted: event(z.object({}), { describe: () => "Step 3 of 3: submitted", wake: true, once: true, reasons: ["incomplete"] }),
   },
 });

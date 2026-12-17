@@ -9,7 +9,7 @@ import { throwForced } from "./dev";
 import { fileRef, type createFiles } from "./files";
 import type { createLive } from "./live";
 import { safeDescribe, safeSummary } from "./summary";
-import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, keyedEventId, randomId, sha256, withoutNonce } from "./util";
+import { EVENT_KEY, UNCHANGED, canonicalJson, isUnchanged, keyedEventId, operationKey, randomId, sha256, withoutNonce } from "./util";
 import type { createVerify } from "./verify";
 
 type Events = ReturnType<typeof createEvents>;
@@ -68,9 +68,10 @@ export function createEmit(
     recordError, toErrorInfo, deliver, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, complete,
   }: EmitDeps,
 ) {
-  function ctxOf(session: UiSession, eventKey?: string, stored = true): SurfaceContext {
+  function ctxOf(session: UiSession, keys: { eventKey?: string; operationKey?: string } = {}, stored = true): SurfaceContext {
     const ctx: SurfaceContext = {
-      ...(eventKey ? { eventKey } : {}),
+      ...(keys.eventKey ? { eventKey: keys.eventKey } : {}),
+      ...(keys.operationKey ? { operationKey: keys.operationKey } : {}),
       // Not the device nonce: handlers log and pass on what they're given.
       session: withoutNonce(session),
       input: session.input as SurfaceInput<AnySurface>,
@@ -185,11 +186,30 @@ export function createEmit(
     }
   }
 
-  async function runEvent(token: string, type: string, rawPayload: unknown, key: string | undefined, seen: (s: UiSession) => void, held: HeldEvent): Promise<EmitAnswer> {
-    if (key !== undefined && !EVENT_KEY.test(key)) throw new UiCallingError("invalid_payload", "The event key must be 8–64 letters, digits, - or _");
+  async function runEvent(token: string, type: string, rawPayload: unknown, screenKey: string | undefined, seen: (s: UiSession) => void, held: HeldEvent): Promise<EmitAnswer> {
+    if (screenKey !== undefined && !EVENT_KEY.test(screenKey)) throw new UiCallingError("invalid_payload", "The event key must be 8–64 letters, digits, - or _");
     let session = await verifiedSession(token);
     seen(session);
     const impl = impls.get(session.surface)!;
+    // Own keys only: "constructor" or "__proto__" aren't events.
+    const def = Object.hasOwn(impl.surface.events, type) ? impl.surface.events[type] : undefined;
+    // What a retry with this key must send again: the request as the screen sent it, before the contract fills in
+    // defaults (a timestamp differs on every try) or transforms it. Taken now, before the handler: zod hands it some
+    // of the body's own objects (`z.any()`, loose objects), which it may change. Redacted fields (a PIN) are left out:
+    // a short one could be guessed from its hash.
+    // A `once` action's key leaves out the top-level fields a plain `z.object` drops (an unknown field, extra client
+    // metadata): those would make every send a new action. Any other schema (a transform, a loose object) keeps them.
+    const shape = def?.once && def.payload instanceof z.ZodObject && def.payload._zod.def.catchall === undefined ? def.payload.shape : undefined;
+    let requestHash: string | undefined;
+    if (def && (screenKey !== undefined || def.once)) {
+      const sent = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload) && (def.redact?.length || shape)
+        ? Object.fromEntries(Object.entries(rawPayload).filter(([k]) => !def.redact?.includes(k) && (!shape || Object.hasOwn(shape, k))))
+        : rawPayload;
+      requestHash = await sha256(`${type}\n${canonicalJson(sent) ?? ""}`);
+    }
+    // A `once` action's key is the action itself, whatever the screen sent: a reload or another tab finds it (UIC-174).
+    // Not a valid screen key (`:`), so the two never meet.
+    const key = def?.once ? `once:${requestHash}` : screenKey;
     // Whoever holds the link can post events: cap them so a loop or a script can't flood the agent.
     const tooMany = () => new UiCallingError("too_many_events", "This screen has sent too many events");
     // Leaving and coming back are never refused: the screen sends them on its own, and has nothing to tell the user.
@@ -266,8 +286,6 @@ export function createEmit(
       }
     }
 
-    // Own keys only: "constructor" or "__proto__" aren't events.
-    const def = Object.hasOwn(impl.surface.events, type) ? impl.surface.events[type] : undefined;
     if (!def) throw new UiCallingError("unknown_event", `Unknown event ${type}`);
     const parsed = def.payload.safeParse(rawPayload);
     if (!parsed.success) throw new UiCallingError("invalid_payload", z.prettifyError(parsed.error));
@@ -277,17 +295,6 @@ export function createEmit(
     const visible = def.redact?.length
       ? { ...(payload as object), ...Object.fromEntries(def.redact.map((k: string) => [k, "[redacted]"])) }
       : payload;
-    // What a retry with this key must send again: the request as the screen sent it, before the contract fills in
-    // defaults (a timestamp differs on every try) or transforms it. Taken now, before the handler: zod hands it some
-    // of the body's own objects (`z.any()`, loose objects), which it may change. Redacted fields (a PIN) are left out:
-    // a short one could be guessed from its hash.
-    let requestHash: string | undefined;
-    if (key !== undefined) {
-      const sent = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload) && def.redact?.length
-        ? Object.fromEntries(Object.entries(rawPayload).filter(([k]) => !def.redact!.includes(k)))
-        : rawPayload;
-      requestHash = await sha256(`${type}\n${canonicalJson(sent) ?? ""}`);
-    }
     // A retry of an action that already ran: its result, never a second run.
     const repeat = async (event: UiEvent | undefined) => {
       // The same key for another action: answering with the first one's result would tell the screen the new one
@@ -363,7 +370,8 @@ export function createEmit(
       handler && trace(session, { step: "handler.finished", type, ...(key ? { key } : {}), ms: Date.now() - started, outcome });
     try {
       throwForced(session, type);
-      data = handler ? await handler(payload, ctxOf(session, key)) : undefined;
+      const opKey = def.once ? await operationKey(session.id, key!) : undefined;
+      data = handler ? await handler(payload, ctxOf(session, { eventKey: screenKey, operationKey: opKey })) : undefined;
     } catch (err) {
       finished("failed");
       // A code the contract doesn't list: the screen has no message for it.
@@ -385,7 +393,10 @@ export function createEmit(
     finished(isUnchanged(data) ? "unchanged" : "ok");
     // The handler said nothing happened (a repeat): no event, no wake, just the screen's current data.
     if (isUnchanged(data)) {
-      await own?.finish();
+      // A `once` action that changed nothing (sent before the step it needs, or through another link) isn't done: it
+      // has no event to answer a later send with, and that send may find things changed. Its key is freed.
+      if (def.once) await own?.release();
+      else await own?.finish();
       const raw = data.data ?? (await ctxOf(session).resolve().catch(() => undefined));
       const live = await freshLive(session);
       return { event: undefined, data: shown(session, raw, live), live: liveForScreen(live) };

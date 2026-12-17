@@ -12,14 +12,14 @@ export type StoredReturn = Omit<Return, "uploaded">;
 
 // Stand-in for the product's order history, returns system and carrier pickups.
 const orders = new Map<string, Order>();
-// `submittedBy`: the key of the tap that submitted, so a retry of that tap is told apart from a second tap.
-const drafts = new Map<string, { draft: Draft; submitted: Return["submitted"]; submittedBy?: string }>();
+// `sentIn`: the link it was submitted through, so a submit on that link whose event wasn't stored is told apart from another link's.
+const drafts = new Map<string, { draft: Draft; submitted: Return["submitted"]; sentIn?: string }>();
 const pickups = new Map<string, Slot>();
 
 /** For the demo's persistence (app.ts). */
 export const returnsState = {
   save: () => ({ orders: [...orders], drafts: [...drafts], pickups: [...pickups] }),
-  load: (s: { orders: [string, Order][]; drafts: [string, { draft: Draft; submitted: Return["submitted"]; submittedBy?: string }][]; pickups: [string, Slot][] }) => {
+  load: (s: { orders: [string, Order][]; drafts: [string, { draft: Draft; submitted: Return["submitted"]; sentIn?: string }][]; pickups: [string, Slot][] }) => {
     orders.clear();
     drafts.clear();
     pickups.clear();
@@ -101,7 +101,7 @@ export function getReturn(orderId: string, subject: string, prefill?: { sku?: st
     drafts.set(orderId, { ...current, draft: { ...current.draft, lines: [...current.draft.lines, line] } });
   }
   const { owner, ...rest } = order;
-  const { submittedBy: _, ...saved } = drafts.get(orderId)!; // the server's own: never sent to the screen
+  const { sentIn: _, ...saved } = drafts.get(orderId)!; // the server's own: never sent to the screen
   return { ...rest, ...saved, pickupOptions: [...pickups.values()], pickupUnavailable: false };
 }
 
@@ -109,13 +109,13 @@ export function getReturn(orderId: string, subject: string, prefill?: { sku?: st
 export function saveDraft(orderId: string, subject: string, patch: Partial<Draft>, reached: Step) {
   const current = getReturn(orderId, subject);
   const step = RETURN_STEPS.indexOf(reached) > RETURN_STEPS.indexOf(current.draft.step) ? reached : current.draft.step;
-  // Spread first: a step saved from another tab after the submit keeps `submittedBy`.
+  // Spread first: a step saved from another tab after the submit keeps `sentIn`.
   drafts.set(orderId, { ...drafts.get(orderId)!, draft: { ...current.draft, ...patch, step }, submitted: current.submitted });
   return getReturn(orderId, subject);
 }
 
 /** Book the pickup and file the return. */
-export function submitReturn(orderId: string, subject: string, by?: string) {
+export function submitReturn(orderId: string, subject: string, sessionId: string) {
   const r = getReturn(orderId, subject);
   const { pickup, refund } = r.draft;
   const slot = pickup && pickups.get(`${pickup.date} ${pickup.window}`);
@@ -125,10 +125,10 @@ export function submitReturn(orderId: string, subject: string, by?: string) {
   drafts.set(orderId, {
     draft: r.draft,
     submitted: { returnId: `R-${Math.floor(1000 + Math.random() * 9000)}`, refundAmount, refund: refund!, pickup: pickup! },
-    submittedBy: by,
+    sentIn: sessionId,
   });
   return getReturn(orderId, subject);
 }
 
-/** The key of the tap that submitted this return, if it was submitted. */
-export const returnSubmittedBy = (orderId: string) => drafts.get(orderId)?.submittedBy;
+/** The link this return was submitted through, if it was submitted. */
+export const returnSentIn = (orderId: string) => drafts.get(orderId)?.sentIn;
