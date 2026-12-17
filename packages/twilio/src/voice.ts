@@ -420,7 +420,12 @@ export type SayOptions = SayBaseOptions &
   );
 
 export type SayBaseOptions = {
-  /** Called once: with the time its audio started, or `undefined` if Twilio didn't say within `audioTimeoutMs`. */
+  /**
+   * Called once: with the time its audio started, once some of it was heard (a `tokensPlayed` reached it, it played
+   * out, or the caller cut into it after hearing some); or `undefined` if Twilio didn't say within `audioTimeoutMs`.
+   * Not on `agentSpeaking` alone: Twilio drops text the caller talks over, even a moment into its audio, and says
+   * so with an `interrupt` of "" (UIC-159). Then the line goes again, or is dropped, and `onPlay` comes with that.
+   */
   onPlay?: (at: number | undefined) => void;
   /**
    * The caller cut into this text once its audio had started: `heard` is what they heard of it (`heardText`, `""`
@@ -526,6 +531,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   const speechMs = (text: string) =>
     [...text].filter((c) => WORD.test(c)).length * 55 + (text.match(/[,:;]["»)]?\s/g) ?? []).length * 400;
   const GAP_MS = 400;
+  /** How soon after the caller starts an `agentSpeaking` off may be their cut: Twilio's `interrupt` follows in 1-3 ms. */
+  const CUT_MS = 100;
   /**
    * For when reports stall: slower than Twilio speaks, so the estimate stays behind the audio. On a real call Spanish
    * ran 50–70 ms a letter, with pauses of about 0.4 s at a colon, 1.8 s at a comma and 1.2 s after a sentence.
@@ -573,6 +580,8 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     reportAt?: number;
     /** About when each sentence started playing: when a report or the audio showed the one before it had ended. */
     startAts: (number | undefined)[];
+    /** When its audio started, for `onPlay`: once it's known that some of it was heard. */
+    beganAt?: number;
     /** How far Twilio's reports say it has played. Reports are matched from here. */
     pos: number;
     /** Where the last report for it began. */
@@ -586,6 +595,10 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
 
   let setup: RelaySetup | undefined;
   let callerSpeaking = false;
+  /** When `clientSpeaking` and `agentSpeaking` last went on. */
+  let callerOnAt = -Infinity;
+  let agentOnAt = -Infinity;
+  let cutTimer: ReturnType<typeof setTimeout> | undefined;
   let agentSpeaking = false;
   let quietSince = Date.now();
   /**
@@ -663,7 +676,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     return m;
   }
 
-  /** Calls a line's `onPlay`, once: when its audio starts, or `undefined` if it never does. */
+  /** Calls a line's `onPlay`, once: with when its audio started once some of it was heard, or `undefined` if none was. */
   function notify(l: Line, at?: number) {
     clearTimeout(l.msg?.timer);
     const onPlay = l.onPlay;
@@ -676,11 +689,20 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
     l.onInterrupt?.("");
     notify(l);
   }
-  function begin(m: Msg, at: number) {
-    if (m.started) return;
-    m.started = true;
-    m.startAts[0] ??= at;
-    notify(m.line, at);
+  /**
+   * Its audio started at `at`. `heard`: something of it reached the caller (a report, or the audio ran its course),
+   * so `onPlay` gets the start. `agentSpeaking` on alone isn't that: Twilio drops what it had when the caller speaks,
+   * with an `interrupt` of "" if none of it was heard (214 ms in, on a real call: UIC-159).
+   */
+  function begin(m: Msg, at: number, heard = true) {
+    if (!m.started) {
+      m.started = true;
+      m.startAts[0] ??= at;
+      m.beganAt = at;
+      // Its audio did start: `onPlay` waits for it to be heard, not for `audioTimeoutMs`.
+      clearTimeout(m.timer);
+    }
+    if (heard) notify(m.line, m.beganAt);
   }
 
   /** Sentences sent that haven't finished playing. Speech that never started within `audioTimeoutMs` doesn't count. */
@@ -851,7 +873,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
       if (lines.includes(m.line) || WORD.test(m.text.slice(m.pos))) break;
       playedOut = msgs.shift();
       // The next message, already at Twilio, follows without a gap.
-      if (msgs[0]) (msgs[0].startAts[0] ??= Math.max(heardAt, msgs[0].sentAt + 400)), begin(msgs[0], now);
+      if (msgs[0]) (msgs[0].startAts[0] ??= Math.max(heardAt, msgs[0].sentAt + 400)), begin(msgs[0], now, false);
     }
     pump();
   }
@@ -859,7 +881,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
   /** Twilio played all it had (`agentSpeaking` off). */
   function playedAll() {
     offPending = false;
-    for (const m of msgs) if (m.started) m.pos = m.text.length;
+    for (const m of msgs) if (m.started) (m.pos = m.text.length), notify(m.line, m.beganAt);
     const left: Msg[] = [];
     for (const m of msgs) {
       if (!m.started || lines.includes(m.line)) left.push(m);
@@ -903,7 +925,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         case "interrupt": {
           // Twilio drops everything it had. The message the caller cut into is the one the utterance ends in: reports
           // come late, so the oldest one may have finished playing without our knowing.
-          const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "", playedOut);
+          const into = cutInto(msgs, msg.utteranceUntilInterrupt ?? "", playedOut, msg.durationUntilInterruptMs);
           playedOut = undefined;
           const heard = heardText(into?.heard ?? msg.utteranceUntilInterrupt ?? "");
           // With nothing of ours at Twilio, the reply still here (being written, or held), not one that played out.
@@ -912,9 +934,11 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           const upTo = into ? gone.slice(0, gone.indexOf(into.msg) + 1) : [];
           // The utterance ends in its text: its audio had started, and what came before it played whole, though their
           // reports are late. A comment heard in part isn't said again.
-          if (into?.matched) for (const m of upTo) m.started = true;
+          if (into?.matched) for (const m of upTo) if (!m.started) (m.started = true), (m.beganAt ??= m.startAts[0] ?? m.sentAt);
           // Nothing of it was heard: though we took its audio to follow the one before, it hadn't started.
           if (into?.none) into.msg.started = false;
+          // After the one cut into, a message no report reached was never heard, though we took it to follow.
+          for (const m of gone) if (!upTo.includes(m) && m.reportAt === undefined) m.started = false;
           // Replies after the one cut into (at Twilio, or still here, being written or not) won't play at all. Those up
           // to it were heard whole, and so was a `current` that played out: its line has left `lines`.
           const lost = new Set<Reply>();
@@ -930,7 +954,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           const again: Line[] = [];
           for (const m of gone) {
             const l = m.line;
-            if (l.said === undefined || m.started) notify(l);
+            if (l.said === undefined || m.started) notify(l, m.started ? m.beganAt : undefined);
             else if (l.dropIfCut) {
               clearTimeout(m.timer);
               drop(l);
@@ -967,12 +991,14 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           const on = msg.value === "on";
           if (msg.name === "clientSpeaking") {
             callerSpeaking = on;
+            if (on) callerOnAt = Date.now();
             answerDue = on ? Infinity : Date.now() + (promptPending ? 10_000 : answerWaitMs);
             if (!on) quiet();
             else {
               asked = false;
-              // Twilio drops text it hasn't started saying when the caller speaks, with no `interrupt` if nothing of
-              // ours was playing: a `dropIfBusy` line sent at the end of its pause is gone, not heard.
+              // Twilio drops text it hasn't started saying when the caller speaks: a `dropIfBusy` line sent at the end
+              // of its pause is gone, not heard. Real calls then got an `interrupt` of "" (UIC-159); this doesn't wait
+              // for it.
               const unheard = msgs.filter((m) => m.line.quietMs !== undefined && !m.started);
               if (unheard.length) {
                 msgs = msgs.filter((m) => !unheard.includes(m));
@@ -984,13 +1010,19 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
           } else if (msg.name === "agentSpeaking") {
             agentSpeaking = on;
             if (on) {
+              agentOnAt = Date.now();
               dropBusy();
               // Now we know when it started, which times the next.
-              if (msgs[0]) begin(msgs[0], Date.now()), pump();
-            } else if (callerSpeaking) {
+              if (msgs[0]) begin(msgs[0], Date.now(), false), pump();
+            } else if (callerSpeaking || (callerOnAt >= agentOnAt && Date.now() - callerOnAt < CUT_MS)) {
               // The caller cut in: on real calls Twilio stops the audio, says so, then sends `interrupt` 1-3 ms later.
-              // Taking it as played out would leave the interrupt nothing to cut. The next message decides.
+              // Taking it as played out would leave the interrupt nothing to cut. The next message decides. A short
+              // word over our audio can come as `clientSpeaking` on and off in the same ms, before this (UIC-159): it
+              // counts too, and with nothing else coming, it played out.
               offPending = true;
+              // Not seen on calls: the caller's off before the interrupt. Then it's taken as played out, as before.
+              clearTimeout(cutTimer);
+              if (!callerSpeaking) cutTimer = setTimeout(() => offPending && !closed && playedAll(), CUT_MS);
             } else playedAll();
           } else if (msg.name === "tokensPlayed") {
             const v = msg.value as unknown;
@@ -1124,7 +1156,7 @@ export function conversationRelay(opts: ConversationRelayOptions): ConversationR
         l.done?.(false);
         notify(l);
       }
-      for (const m of msgs) notify(m.line);
+      for (const m of msgs) notify(m.line, m.started ? m.beganAt : undefined);
     },
 
     get setup() {
@@ -1168,13 +1200,15 @@ function lettersOf(s: string) {
  * message, that part was heard whole and is left out. `matched`: found by its text, not the oldest by default.
  * `none`: nothing of it was heard (`heard` is ""), only ever for a message no `tokensPlayed` has reached: the
  * utterance ends where an earlier message ends (one whose late reports kept it listed, or one already gone), so its
- * audio hadn't started, though we took it to follow without a gap. `gone`: the last message that left the list played
+ * audio hadn't started, though we took it to follow without a gap; or the utterance is empty while Twilio was
+ * playing (`cutMs`, its `durationUntilInterruptMs`): cut before a word of it. `gone`: the last message that left the list played
  * in full; it is returned when the utterance ends inside it (reported whole before its audio ended).
  */
 function cutInto<M extends { text: string; reportAt?: number }>(
   msgs: M[],
   utterance: string,
   gone?: M,
+  cutMs?: number,
 ): { msg: M; heard?: string; matched: boolean; none?: boolean } | undefined {
   const text = utterance.normalize("NFC");
   const u = lettersOf(text);
@@ -1248,6 +1282,10 @@ function cutInto<M extends { text: string; reportAt?: number }>(
   // reached it and the utterance doesn't reach it either (a reply that played out and left the list before it),
   // nothing of it was heard.
   if (!msgs[0]) return undefined;
+  // Twilio was playing (`cutMs`) but says none of it was heard, and no report reached the oldest: dropped before the
+  // caller heard a word, though its audio had started (151 and 214 ms in, on real calls: UIC-159). With nothing
+  // playing (0 ms), what had played out did play.
+  if (!u.text && cutMs && unreported(msgs[0])) return { ...nothingOf(msgs[0]), matched: false };
   const oldest = of(msgs[0], false);
   return u.text && oldest.heard === undefined && unreported(msgs[0]) && !lettersOf(msgs[0].text).text.startsWith(u.text)
     ? { ...nothingOf(msgs[0]), matched: false }
@@ -1354,6 +1392,10 @@ export type SpeakScreenEventsOptions = {
   images?: boolean;
   /** For `content()` and `unseenContent()`: at most this many images per turn, the newest. Default 4. */
   maxImages?: number;
+  /**
+   * A comment reached the caller: some of it was heard (`SayOptions.onPlay`), with when its audio started. Not when
+   * Twilio only started it: one the caller talks over is dropped with nothing heard, and said again or dropped.
+   */
   onSpoken?: (comment: SpokenComment) => void;
   /**
    * The caller cut into a comment once its audio had started: `heard` is what they heard of it (`heardText`, `""`
@@ -1503,7 +1545,8 @@ export function speakScreenEvents(ui: UiCalling, relay: ConversationRelay, opts:
     });
     if (!sent) return;
     const sentAt = Date.now();
-    // The relay always calls onPlay: when the audio starts, or after its audioTimeoutMs without knowing.
+    // The relay always calls onPlay: once some of it was heard (with when its audio started), or undefined: never started
+    // within audioTimeoutMs, or dropped.
     const playAt = await playing;
     if (dropped && playAt === undefined) return; // never heard: nothing reached the call
     const at = playAt ?? sentAt;

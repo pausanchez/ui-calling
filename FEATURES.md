@@ -144,7 +144,7 @@ Each entry has, in this order:
 - **Promise:** a voice agent on ConversationRelay opens screens like a chat: turn-taking, what the caller heard, the link by SMS, screen events spoken on the call.
 - **Code:** [twilio](packages/twilio/src/index.ts), [voice.ts](packages/twilio/src/voice.ts), [sms.ts](packages/twilio/src/sms.ts), [testing.ts](packages/twilio/src/testing.ts)
 - **API:** `TwilioError`, `phoneSubject`, `twilioPost`, `validateTwilioSignature`, `answeredBy`, `callSubject`, `conversationRelay`, `conversationRelayTwiml`, `heardText`, `machineTwiml`, `speakScreenEvents`, `startCall`, `sendSms`, `fakeTwilioApi`, `simulateCall`, `twilioSignature`
-- **Tests:** [test-twilio.ts](scripts/test-twilio.ts), the `voice-agent` recipe's server in [test-cli.mjs](scripts/test-cli.mjs)
+- **Tests:** [test-twilio.ts](scripts/test-twilio.ts), the `voice-agent` recipe's server in [test-cli.mjs](scripts/test-cli.mjs). What Twilio really does is checked on real calls with [probe-relay.ts](scripts/probe-relay.ts) (UIC-159: text the caller talks over is dropped with an `interrupt` of `""`; a cough isn't speech), then pinned in test-twilio.ts
 - **Crosses:** [Waking the agent and what it reads](#waking-the-agent-and-what-it-reads) (the voice guidance), [Links: create, open, expire, who may see them](#links-create-open-expire-who-may-see-them); recipe [voice-agent](packages/cli/recipes/voice-agent.md)
 
 ## WhatsApp
