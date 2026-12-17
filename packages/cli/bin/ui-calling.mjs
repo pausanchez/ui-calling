@@ -413,6 +413,22 @@ function allowTunnelInNextDev(done) {
  * the screen on /s/:token. Each step that can't be done safely on your files becomes a line in "Next" instead.
  */
 const API_PORT = 8787;
+// What the Vite plugin's lifeline runs (`node -e`, in the config, UIC-188): tsx watch, started once the API of the
+// server Vite is replacing has stopped (UI_CALLING_API_AFTER), and stopped once when stdin closes. Stopped while it
+// waits (a second restart right after the first), it still waits, so the next one waits for the API before it too.
+// getBuiltinModule, not require: -e may run as a module (NODE_OPTIONS=--input-type=module).
+const LIFELINE = [
+  'const { spawn, spawnSync } = process.getBuiltinModule("node:child_process")',
+  "const after = Number(process.env.UI_CALLING_API_AFTER)",
+  "delete process.env.UI_CALLING_API_AFTER",
+  "delete process.env.UI_CALLING_API_PID",
+  "const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }",
+  "let api, stopped = false",
+  'const stop = () => { if (stopped) return; stopped = true; if (!api) return; if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(api.pid), "/T", "/F"]); else api.kill() }',
+  'const start = (tries) => { if (after && alive(after) && tries < 200) return setTimeout(start, 50, tries + 1); if (stopped) process.exit(0); api = spawn(process.execPath, ["--", ...process.argv.slice(1)], { stdio: ["ignore", "inherit", "inherit"] }); api.on("exit", (code, signal) => process.exit(code ?? (signal ? 0 : 1))) }',
+  'process.stdin.on("end", stop).on("error", stop).resume()',
+  "start(0)",
+];
 /**
  * Adds uiCallingApi() to a Vite config (UIC-167), so `npm run dev` is the only command: when Vite serves, it runs the
  * API (`serverEntry`) with tsx watch, as dev:api does, and stops it with Vite. A process of its own, restarted on every
@@ -433,7 +449,7 @@ function addApiPlugin(config, serverEntry) {
   const viteImport = c.match(/^import \{ ([^}]*)\} from (["'])vite\2;?$/m);
   if (!viteImport || !/\bdefineConfig\b/.test(viteImport[1]) || !/^export default defineConfig\(\{$/m.test(c)) return false;
   // Names the plugin brings: a config that has them already is left to you.
-  if (/\b(spawn|spawnSync|createRequire|uiCallingApi)\b/.test(c)) return false;
+  if (/\b(spawn|createRequire|uiCallingApi|LIFELINE)\b/.test(c)) return false;
   const q = viteImport[2];
   const semi = viteImport[0].endsWith(";") ? ";" : "";
   const ts = /\.m?ts$/.test(config);
@@ -443,6 +459,11 @@ function addApiPlugin(config, serverEntry) {
   const entry = serverEntry.split(sep).join("/");
   const fn = [
     `// ui-calling: \`npm run dev\` also runs the API (${entry}, restarted when you change it, like npm run dev:api), and stops it with Vite.`,
+    `// The lifeline (in uiCallingApi): runs tsx watch once the last API has stopped, and stops it when Vite ends.`,
+    `const LIFELINE = [`,
+    ...LIFELINE.map((line) => `  ${q}${line.replaceAll('"', q === '"' ? "'" : '"')}${q},`),
+    `].join(${q};${q})${semi}`,
+    ``,
     `function uiCallingApi()${ts ? ": Plugin" : ""} {`,
     `  return {`,
     `    name: ${q}ui-calling-api${q},`,
@@ -459,28 +480,18 @@ function addApiPlugin(config, serverEntry) {
     `        server.config.logger.warn(${q}[ui-calling] the API needs tsx: npm install -D tsx${q})${semi}`,
     `        return${semi}`,
     `      }`,
-    `      // stdin stays Vite's: its shortcuts (r, o, q), not tsx's restart on Enter.`,
-    `      const api = spawn(process.execPath, [tsx, ${q}watch${q}, ${q}--clear-screen=false${q}, ${q}--env-file-if-exists=.env${q}, ${q}${entry}${q}], { stdio: [${q}ignore${q}, ${q}inherit${q}, ${q}inherit${q}] })${semi}`,
+    `      // tsx watch runs under a lifeline: a few lines of Node, in a session of its own (not on Windows, where that opens`,
+    `      // a console), whose stdin is a pipe from Vite. However Vite ends (Ctrl+C, q, kill, even kill -9 to its group),`,
+    `      // the pipe closes and the lifeline stops tsx, once: Ctrl+C reaching tsx too, then a second signal, made it print`,
+    `      // "Force killing..." and SIGKILL the server. Vite keeps the terminal's stdin, for r, o and q. Restarting (r, a`,
+    `      // config change), Vite starts this server before it closes the last one: the lifeline waits for the last API to`,
+    `      // stop (UI_CALLING_API_PID), so the new one gets its port.`,
+    `      const after = process.env.UI_CALLING_API_PID ?? ${q}${q}${semi}`,
+    `      const api = spawn(process.execPath, [${q}-e${q}, LIFELINE, ${q}--${q}, tsx, ${q}watch${q}, ${q}--clear-screen=false${q}, ${q}--env-file-if-exists=.env${q}, ${q}${entry}${q}], { stdio: [${q}pipe${q}, ${q}inherit${q}, ${q}inherit${q}], detached: process.platform !== ${q}win32${q}, env: { ...process.env, UI_CALLING_API_AFTER: after } })${semi}`,
+    `      if (api.pid) process.env.UI_CALLING_API_PID = String(api.pid)${semi}`,
     `      api.on(${q}error${q}, (error) => server.config.logger.error(\`[ui-calling] the API didn't start: \${error.message}\`))${semi}`,
-    `      // Ctrl+C reaches the API with Vite. Otherwise (Vite stopped or restarting) stop it here, with the server under it.`,
-    `      const stop = () => {`,
-    `        if (api.exitCode !== null || !api.pid) return${semi}`,
-    `        if (process.platform === ${q}win32${q}) spawnSync(${q}taskkill${q}, [${q}/pid${q}, String(api.pid), ${q}/T${q}, ${q}/F${q}])${semi}`,
-    `        else api.kill()${semi}`,
-    `      }${semi}`,
-    `      process.once(${q}exit${q}, stop)${semi}`,
-    `      // A signal to Vite alone (an IDE's stop button, kill -INT): Vite dies without an exit event, so stop the API`,
-    `      // here, then let the signal end Vite as it would have.`,
-    `      const onSignal = (sig${ts ? ": NodeJS.Signals" : ""}) => {`,
-    `        stop()${semi}`,
-    `        if (process.listenerCount(sig) === 0) process.kill(process.pid, sig)${semi}`,
-    `      }${semi}`,
-    `      for (const sig of [${q}SIGINT${q}, ${q}SIGHUP${q}]${ts ? " as const" : ""}) process.once(sig, onSignal)${semi}`,
-    `      http.once(${q}close${q}, () => {`,
-    `        stop()${semi}`,
-    `        process.off(${q}exit${q}, stop)${semi}`,
-    `        for (const sig of [${q}SIGINT${q}, ${q}SIGHUP${q}]${ts ? " as const" : ""}) process.off(sig, onSignal)${semi}`,
-    `      })${semi}`,
+    `      api.stdin?.on(${q}error${q}, () => {})${semi} // the lifeline gone already`,
+    `      http.once(${q}close${q}, () => api.stdin?.end())${semi}`,
     `    },`,
     `  }${semi}`,
     `}`,
@@ -489,7 +500,7 @@ function addApiPlugin(config, serverEntry) {
   const inner = plugins[1].trim().replace(/,$/, "");
   // Functions, not strings, as replacements: a `$&` in the config stays as it is.
   let next = c.replace(plugins[0], () => `  plugins: [${inner ? `${inner}, ` : ""}uiCallingApi()]`);
-  next = next.replace(viteImport[0], () => `import { spawn, spawnSync } from ${q}node:child_process${q}${semi}\nimport { createRequire } from ${q}node:module${q}${semi}\nimport { ${viteNames.join(", ")} } from ${q}vite${q}${semi}`);
+  next = next.replace(viteImport[0], () => `import { spawn } from ${q}node:child_process${q}${semi}\nimport { createRequire } from ${q}node:module${q}${semi}\nimport { ${viteNames.join(", ")} } from ${q}vite${q}${semi}`);
   next = next.replace(/\n((?:\/\/ https:\/\/vite\.dev\/config\/\n)?export default defineConfig\(\{\n)/, (_, decl) => `\n${fn}\n${decl}`);
   if (!next.includes("function uiCallingApi(")) return false;
   writeFileSync(config, next);
