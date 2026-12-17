@@ -18,6 +18,8 @@ const RETRY_MAX_MS = 5 * 60_000;
 const ACTING_STALE_MS = 60_000;
 /** The lock a check and an action's start take, so a check either sees the action or decides before it began. */
 const GATE = "ui-calling:abandon";
+/** The one `returned` recorded after `abandoned` outside the caps: whoever claims it first (the check or a return). */
+const BACK = "ui-calling:back-after-abandoned";
 
 type AbandonDeps = {
   claimKey(sessionId: string, key: string, o?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -175,6 +177,15 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     const late = idle - after > (opts.abandonWakeWithinMs ?? 24 * 60 * 60_000);
     // Another timer, instance or sweep may get here at the same moment: only the one that makes the move records it.
     if (!(await moveSession(sessionId, "opened", { status: "abandoned" }))) return;
+    // A return not recorded (the link keeps no more comings and goings) can land between the read above and the move:
+    // it moved `actingAt` while the screen was still opened (so can an action that started without the gate). Then
+    // they're back: don't wake the agent to say they left, and say so after `abandoned` (UIC-180). Nothing moves
+    // `actingAt` once the screen is abandoned, so one read right after the move tells.
+    const now = await store.getSession(sessionId).catch((err) => {
+      console.error("[ui-calling] couldn't check whether the user came back while abandon was recorded", err);
+      return undefined;
+    });
+    const back = !!now?.actingAt && now.actingAt !== session.actingAt;
     await record(session, {
       type: "abandoned",
       kind: "lifecycle",
@@ -183,9 +194,30 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
         (last ? `User stopped partway without finishing. Last step: ${last.description}` : LIFECYCLE_TEXT.abandoned) +
         (late ? ` (recorded late: idle since ${time(new Date(lastActive))})` : ""),
       state: last?.state,
-      wake: !late,
+      wake: !late && !back,
     });
+    // Recorded already: a failure from here on is logged, not reported as a failed check.
+    if (back) await backAfterAbandoned(now!, last?.state).catch((err) => console.error("[ui-calling] couldn't record the user's return after abandoned", err));
     return "abandoned";
+  }
+
+  /**
+   * Record that the user came back to a screen just called abandoned, past the link's caps as `abandoned` itself is:
+   * otherwise the agent's last word is that they left while they're back. Once per link, whoever claims it first (the
+   * check, or a return the caps would drop), so a burst of returns or a script can't flood the link. Undefined when
+   * another already did.
+   */
+  async function backAfterAbandoned(session: UiSession, state: string | undefined) {
+    const claim = await claimKey(session.id, BACK);
+    if (claim.status !== "claimed") return undefined;
+    try {
+      const event = await record(session, { type: "returned", kind: "lifecycle", payload: {}, description: LIFECYCLE_TEXT.returned, state, wake: false });
+      await claim.finish(event.id).catch((err) => console.error("[ui-calling] couldn't mark the return after abandoned done", err));
+      return event;
+    } catch (err) {
+      await claim.release();
+      throw err;
+    }
   }
 
   // One timer per screen: re-arming one (a restore retried, a check that ran again) replaces it, never adds another.
@@ -308,5 +340,5 @@ export function createAbandon({ opts, store, impls, time, moveSession, record, t
     return { abandoned };
   }
 
-  return { abandonMs, startAction, seen, complete, checkAbandon, watchAbandon, restore, sweep };
+  return { abandonMs, startAction, seen, backAfterAbandoned, complete, checkAbandon, watchAbandon, restore, sweep };
 }

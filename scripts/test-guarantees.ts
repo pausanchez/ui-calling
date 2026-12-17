@@ -2700,6 +2700,60 @@ async function churnScenarios(name: string, fresh: Fresh) {
     assert.ok((await s.ui.store.listEvents({ sessionId: id })).some((e) => e.type === "abandoned"), "abandoned once they stop coming back");
   });
 
+  await check(`${name}: a return that lands while abandon is being recorded is read after it, not lost before it (UIC-180)`, async () => {
+    const inner = (await fresh()).store;
+    // The check has decided and is moving the screen to abandoned: hold the move while the user comes back.
+    let comeBack: (() => Promise<unknown>) | undefined;
+    let back: Promise<unknown> | undefined;
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (prop === "updateSessionIf") {
+          return async (id: string, from: string, patch: Record<string, unknown>) => {
+            if (patch.status === "abandoned" && comeBack) {
+              back = comeBack();
+              comeBack = undefined;
+              await back;
+            }
+            return target.updateSessionIf!(id, from as never, patch);
+          };
+        }
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    }) as UiStore;
+    // A cap of 2 comings and goings: a left, then the first open, and it's reached. The next return isn't recorded.
+    const s = bootLimits([store], { maxEventsPerSession: 10, abandonAfterMs: 200, abandonTimers: false });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "left"), "ok");
+    assert.equal(await s.emit(t, "opened"), "ok");
+    await sleep(300);
+    comeBack = () => s.emit(t, "opened");
+    assert.equal((await s.ui.sweep()).abandoned, 1);
+    assert.ok(back, "the return came in while abandon was being recorded");
+    await back;
+    const lifecycle = (await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.kind === "lifecycle").map((e) => e.type);
+    assert.equal(lifecycle.at(-1), "returned", `the last thing the agent reads is that they're back (${lifecycle.join(", ")})`);
+    assert.equal(s.seen.wakes, 0, "nor is the agent woken to hear they left");
+  });
+
+  await check(`${name}: on a link with no events left, a return after abandoned is still recorded (UIC-180)`, async () => {
+    // A few ms per store call, so the burst below overlaps as it would over a network.
+    const s = bootLimits([slow((await fresh()).store)], { maxEventsPerSession: 10, abandonAfterMs: 200, abandonTimers: false });
+    const { t, id } = await s.link();
+    assert.equal(await s.emit(t, "opened"), "ok");
+    for (let i = 0; i < 9; i++) assert.equal(await s.emit(t, "step"), "ok");
+    await sleep(300);
+    assert.equal((await s.ui.sweep()).abandoned, 1);
+    // Many at once (tabs, or a script holding the link): one is recorded, the cap holds for the rest.
+    assert.deepEqual(await burst(20, () => s.emit(t, "opened")), { ok: 20 }, "not refused");
+    const lifecycle = (await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.kind === "lifecycle").map((e) => e.type);
+    assert.deepEqual(lifecycle.slice(-2), ["abandoned", "returned"], "the agent reads that they came back");
+    assert.equal(lifecycle.filter((x) => x === "returned").length, 1, `once (${lifecycle.join(", ")})`);
+    // Once: further comings and goings on the full link aren't recorded.
+    for (let i = 0; i < 3; i++) assert.deepEqual([await s.emit(t, "left"), await s.emit(t, "opened")], ["ok", "ok"]);
+    assert.equal((await s.ui.store.listEvents({ sessionId: id })).filter((e) => e.type === "returned").length, 1);
+  });
+
   await check(`${name}: on a link with no events left, coming back still keeps the user from being called abandoned`, async () => {
     // As above: 250 ms between returns, 2 s to abandon, for 1.5 times the abandon time.
     const s = bootLimits([(await fresh()).store], { maxEventsPerSession: 10, abandonAfterMs: 2000 });

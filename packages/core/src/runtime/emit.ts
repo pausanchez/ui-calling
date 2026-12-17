@@ -23,7 +23,7 @@ type EmitAnswer = { event: UiEvent | undefined; data: unknown; live?: ReturnType
 export type EmitDeps = Pick<Events, "takeEvent" | "recorded" | "giveBack" | "recordWaking" | "countEvents" | "recordError" | "toErrorInfo" | "deliver"> &
   Pick<Live, "liveFields" | "freshLive" | "shown" | "liveForScreen" | "writeLive"> &
   Pick<Files, "usableFile" | "withFileIds" | "eventFiles"> &
-  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "seen" | "complete"> &
+  Pick<ReturnType<typeof createAbandon>, "watchAbandon" | "startAction" | "seen" | "backAfterAbandoned" | "complete"> &
   Pick<ReturnType<typeof createVerify>, "verifiedSession"> & {
     hasClaims: boolean;
     claimKey(sessionId: string, key: string, options?: { staleMs?: number; renew?: boolean }): Promise<Claim>;
@@ -65,7 +65,7 @@ export function createEmit(
   { opts, store, impls, time, moveSession, record, trace }: RuntimeContext,
   {
     hasClaims, claimKey, maxEvents, verifiedSession, atSession, updateSession, takeEvent, recorded, giveBack, recordWaking, countEvents,
-    recordError, toErrorInfo, deliver, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, complete,
+    recordError, toErrorInfo, deliver, liveFields, freshLive, shown, liveForScreen, writeLive, usableFile, withFileIds, eventFiles, watchAbandon, startAction, seen: cameBack, backAfterAbandoned, complete,
   }: EmitDeps,
 ) {
   function ctxOf(session: UiSession, keys: { eventKey?: string; operationKey?: string } = {}, stored = true): SurfaceContext {
@@ -217,10 +217,19 @@ export function createEmit(
     const unrecorded = { event: undefined, data: undefined };
     if (step?.drop) return unrecorded;
     const stored = await countEvents({ sessionId: session.id });
-    // A full link: the return isn't recorded, and still counts as activity.
-    const notRecorded = async () => {
-      if (step?.step === "returned") await cameBack(session);
-      return unrecorded;
+    // A full link: the return isn't recorded, and still counts as activity. Unless the screen was just called
+    // abandoned (it can't count then): one return after `abandoned` is recorded past the cap, as `abandoned` itself
+    // is, so the agent's last word isn't that they left while they're back (UIC-180).
+    const notRecorded = async (): Promise<EmitAnswer> => {
+      if (step?.step !== "returned" || (await cameBack(session))) return unrecorded;
+      const last = await eventFinder(store, session.id)({ kind: "lifecycle", last: true });
+      if (last?.type !== "abandoned") return unrecorded;
+      // Coming back is never refused: if the store fails here, the return goes unrecorded, as before.
+      const event = await backAfterAbandoned(session, last.state).catch((err) => {
+        console.error("[ui-calling] couldn't record the user's return after abandoned", err);
+        return undefined;
+      });
+      return { event, data: undefined };
     };
     // A retry of the action that filled the link isn't refused: it's answered from the event it stored (below).
     const filledByThis = async () =>
