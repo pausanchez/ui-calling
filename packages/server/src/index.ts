@@ -264,7 +264,8 @@ export type RouteOptions = {
   /**
    * Add development routes: `POST /dev/links` opens a screen for a test user, `GET /dev/events/:conversationId`
    * shows what the agent would read. Ignored when NODE_ENV is "production". They answer on localhost, and only to this
-   * machine's dev key (`~/.ui-calling/dev-key` or UI_CALLING_DEV_KEY), which the CLI creates and sends.
+   * machine's dev key (UI_CALLING_DEV_KEY, else the project's `.ui-calling/dev-key`, else `~/.ui-calling/dev-key`),
+   * which the CLI creates and sends.
    */
   dev?: boolean;
   /**
