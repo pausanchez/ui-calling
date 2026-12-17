@@ -1319,6 +1319,57 @@ await check("agent text: no empty payloads, optional payloads, a short line afte
   assert.match(read, /never confirm an approval, refund, amount or decision/, "payload text can't grant anything");
 });
 
+await check("a woken turn with abandoned, then back on the same link and finishing, says that stop is behind them (UIC-181)", async () => {
+  const base = { conversationId: "c1", subject: "u1", surface: "order_return", at: "2026-11-26T20:00:04Z", kind: "lifecycle" as const, payload: {} };
+  const ev = (id: string, sessionId: string, type: string, wake = false): UiEvent => ({ ...base, id, sessionId, type, description: type, wake });
+  const step = (id: string, sessionId: string, wake = true): UiEvent => ({ ...ev(id, sessionId, "item_picked", wake), kind: "domain" });
+  const abandoned = ev("a", "s1", "abandoned", true);
+  const must = /reply to them this turn/;
+  const back = /They came back to \[order_return\] after it reported they stopped, and finished there: that stop is behind them/;
+  for (const channel of ["chat", "voice"] as const) {
+    const read = (events: UiEvent[], confirmSuccess = false) => formatEventsForAgent(events, { woken: true, channel, confirmSuccess });
+    for (const confirmSuccess of [false, true]) {
+      // Back and finishing: woken by what they did, not by having left.
+      const on = read([abandoned, ev("b", "s1", "returned"), step("c", "s1")], confirmSuccess);
+      assert.doesNotMatch(on, must, channel);
+      assert.match(on, back, channel);
+      // A late first open is coming back too, and so is finishing.
+      assert.doesNotMatch(read([abandoned, ev("b", "s1", "opened"), step("c", "s1")], confirmSuccess), must, channel);
+      assert.doesNotMatch(read([abandoned, ev("b", "s1", "returned"), ev("c", "s1", "completed", true)], confirmSuccess), must, channel);
+    }
+    // Back without finishing: a glance at the tab, or a quiet step. The follow-up stays: a screen stays abandoned, and
+    // nothing else would ever send it once they wander off again.
+    assert.match(read([abandoned, ev("b", "s1", "returned")]), must, channel);
+    assert.match(read([abandoned, ev("b", "s1", "returned"), step("c", "s1", false)]), must, channel);
+    // A finish counts whatever came before it, a `left` included.
+    assert.doesNotMatch(read([abandoned, ev("b", "s1", "returned"), ev("c", "s1", "left"), step("d", "s1")]), must, channel);
+    // Two screens: one stop is behind them, the other still needs its reply, and the line names which.
+    const two = read([abandoned, ev("b", "s1", "returned"), step("c", "s1"), { ...ev("d", "s2", "abandoned", true), surface: "booking" }]);
+    assert.match(two, must, channel);
+    assert.match(two, back, channel);
+    assert.doesNotMatch(two, /\[booking\] after/, channel);
+    // A late abandon is old news: no line about it.
+    const late = { ...abandoned, payload: { late: true } };
+    assert.doesNotMatch(read([late, ev("b", "s1", "returned"), step("c", "s1")]), back, channel);
+    // Back, a finish, then back to the chat: the finish settles it. A quiet step, then gone again: it doesn't.
+    assert.doesNotMatch(read([abandoned, ev("b", "s1", "returned"), step("c", "s1"), ev("d", "s1", "left")]), must, channel);
+    assert.match(read([abandoned, ev("b", "s1", "returned"), step("c", "s1", false), ev("d", "s1", "left")]), must, channel);
+    // A return and a step on another link say nothing about this one.
+    const other = read([abandoned, ev("b", "s2", "returned"), step("c", "s2")]);
+    assert.match(other, must, channel);
+    assert.doesNotMatch(other, back, channel);
+    // An action that failed after they came back still needs its reply.
+    assert.match(read([abandoned, ev("b", "s1", "returned"), step("c", "s1"), ev("d", "s1", "error", true)]), must, channel);
+    // Abandoned alone still asks for a reply.
+    assert.match(read([abandoned]), must, channel);
+    assert.doesNotMatch(read([abandoned]), back, channel);
+  }
+  // Default chat, back and a success the screen showed: silence is still on offer.
+  assert.match(formatEventsForAgent([abandoned, ev("b", "s1", "returned"), step("c", "s1")], { woken: true }), /Otherwise, if the screen already showed them a successful outcome, call stay_silent/);
+  // As UIC-180 records it: abandoned without a wake, the runtime's own return, then a step that wakes the agent.
+  assert.doesNotMatch(formatEventsForAgent([ev("a", "s1", "abandoned"), ev("b", "s1", "returned"), step("c", "s1")], { woken: true }), must);
+});
+
 await check("confirmSuccess: a woken chat turn confirms a finished success with its reference; the default stays silent", async () => {
   const base = { sessionId: "s1", conversationId: "c1", subject: "u1", surface: "job_application", at: "2026-11-26T20:00:04Z" };
   const opened: UiEvent = { ...base, id: "e1", type: "opened", kind: "lifecycle", payload: {}, description: "Opened the screen", wake: false };
