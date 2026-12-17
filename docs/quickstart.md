@@ -24,7 +24,7 @@ npx ui-calling init
 npx ui-calling add order-status
 ```
 
-`init` writes the runtime (`ui-calling/ui.ts`), the routes the screen talks to, and the page links open on (`/s/<token>`). It ends with a list of next steps: none of them is needed for this page. `add` copies a ready-made order screen into your app, with example data so it renders right away, and registers it. The screen's code is now yours to change; the runtime stays in the packages you installed.
+`init` writes the runtime (`ui-calling/ui.ts`), the routes the screen talks to, and the page links open on (`/s/<token>`), and installs any package it still needs (Tailwind, if your app has none) with your package manager; `--no-install` only prints the command. It ends with a list of next steps: none of them is needed for this page. `add` copies a ready-made order screen into your app, with example data so it renders right away, and registers it. The screen's code is now yours to change; the runtime stays in the packages you installed.
 
 Start the app and leave it running:
 
