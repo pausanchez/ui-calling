@@ -8,6 +8,10 @@ ui-calling lets an AI agent open a screen for a user the way it calls a function
 
 **Priority:** adoption by developers and coding agents. Prefer zero-config defaults, one-command setup, typed contracts that fail at typecheck, and docs an agent can follow without guessing.
 
+## Before you change anything
+
+Read [FEATURES.md](FEATURES.md): every capability, its files, its tests, and the capabilities it crosses. Find the ones your change touches, read their **Crosses**, and run their tests. In the same change, update the entries you changed: a new export, runtime method, `createUiCalling` option, source file or recipe needs one, and `scripts/test-cli.mjs` fails without it.
+
 ## Layout
 
 | Path | What |
