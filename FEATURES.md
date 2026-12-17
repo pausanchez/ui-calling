@@ -173,11 +173,11 @@ Each entry has, in this order:
 
 ## CLI, registry and templates
 
-- **Promise:** `init` sets up a project (Next.js, Vite, React Router; on Vite one `npm run dev` runs the API too, and stopping it stops the API, quietly), `new` scaffolds a surface (the `steps` template keeps drafts), `add` copies blocks and parts, `guide` prints the guide and recipes.
+- **Promise:** `init` sets up a project (Next.js, Vite, React Router) and installs what it needs with the project's package manager, in the app's own package (`--no-install` only prints the command); on Vite one `npm run dev` runs the API too, and stopping it stops the API, quietly. `new` scaffolds a surface (the `steps` template keeps drafts), `add` copies blocks and parts, `guide` prints the guide and recipes.
 - **Code:** [cli](packages/cli/bin/ui-calling.mjs), [registry](packages/cli/registry/registry.json), [parts](packages/cli/registry/parts/screen-kit.tsx), [templates](packages/cli/templates), [GUIDE.md](packages/cli/GUIDE.md), [recipes](packages/cli/recipes/README.md)
 - **API:** the `ui-calling` commands
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs), [test-parts.ts](scripts/test-parts.ts), [test-guide.ts](scripts/test-guide.ts), [typecheck-strict.mjs](scripts/typecheck-strict.mjs), [test-guarantees.ts](scripts/test-guarantees.ts) (`a stale draft`); a real app by hand (AGENTS.md, "Packages and builds")
-- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Demo and public try page](#demo-and-public-try-page)
+- **Crosses:** [Surfaces and contracts](#surfaces-and-contracts), [React screens](#react-screens), [Stores](#stores) (which store's package init installs), [Demo and public try page](#demo-and-public-try-page)
 
 ## The frozen API
 

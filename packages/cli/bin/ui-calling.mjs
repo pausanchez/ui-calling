@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -472,7 +473,7 @@ function addApiPlugin(config, serverEntry) {
     `      // Tests (Vitest) and Vite inside another server (middleware mode) don't serve the screens.`,
     `      const http = server.httpServer${semi}`,
     `      if (!http || process.env.VITEST) return${semi}`,
-    `      // Before the install init printed, Vite still serves the screens; the API waits for tsx.`,
+    `      // Until tsx is installed, Vite still serves the screens; the API waits for it.`,
     `      let tsx${ts ? ": string" : ""}${semi}`,
     `      try {`,
     `        tsx = createRequire(import.meta.url).resolve(${q}tsx/cli${q})${semi}`,
@@ -592,7 +593,7 @@ const IMPORTS_TAILWIND = /@import\s+["']tailwindcss["']/;
  * Router) or postcss.config.mjs (Next.js). Returns the packages to install. A project with Tailwind 3 is left alone:
  * its setup is another (tailwind.config.js, @tailwind directives), and upgrading it is the project's call.
  */
-function setUpTailwind({ framework, deps, pkg, done, todo }) {
+function setUpTailwind({ framework, deps, pkg, done, todo, installing }) {
   if (framework === "other") return [];
   const version = deps.tailwindcss;
   if (version && /^\D*3(\.|$)/.test(version)) {
@@ -602,9 +603,10 @@ function setUpTailwind({ framework, deps, pkg, done, todo }) {
   if (version) return [];
   const vite = framework === "vite" || framework === "react-router";
   const packages = ["tailwindcss", vite ? "@tailwindcss/vite" : "@tailwindcss/postcss"];
-  // Imported but not a dependency: an earlier init made the edits and printed the install, which hasn't run yet (or a
-  // workspace root provides it). Nothing to edit, and the packages stay on the install line.
-  if (globalCssFiles().some((f) => IMPORTS_TAILWIND.test(readFileSync(f, "utf8")))) return packages;
+  // Imported but not a dependency: a workspace root provides it (a second copy would be installed), or an earlier init
+  // made the edits and its install didn't run (--no-install, or it failed). Nothing to edit; what isn't found up the
+  // folders is installed. The plugin is v4 only, so a root's Tailwind 3 still gets it.
+  if (globalCssFiles().some((f) => IMPORTS_TAILWIND.test(readFileSync(f, "utf8")))) return packages.filter((p) => !installedUp(p));
 
   const changed = [];
   // The CSS: the one main.tsx imports (create-vite's index.css), Next's globals.css, React Router's app.css.
@@ -651,7 +653,7 @@ function setUpTailwind({ framework, deps, pkg, done, todo }) {
       changed.unshift("postcss.config.mjs");
     } else if (!text.includes("@tailwindcss/postcss")) todo.push(`Add "@tailwindcss/postcss" to the plugins in ${own === "package.json" ? 'package.json ("postcss")' : own}: the screens are styled with Tailwind.`);
   }
-  if (changed.length) done.push(`Tailwind CSS v4 set up for the screens (${changed.join(", ")}); the install below adds it`);
+  if (changed.length) done.push(`Tailwind CSS v4 set up for the screens (${changed.join(", ")})${installing ? "" : "; the install below adds it"}`);
   return packages;
 }
 
@@ -873,6 +875,8 @@ function init() {
   write(join(lib, "tokens.css"), readFileSync(join(registryDir, registry.tokens), "utf8"));
 
   const done = [];
+  const installFailed = [];
+  let installMissing = null;
   if (framework === "next") {
     const app = existsSync("src/app") ? "src/app" : existsSync("app") ? "app" : src ? "src/app" : "app";
     const route = join(app, "api/ui/[...path]/route.ts");
@@ -946,7 +950,12 @@ function init() {
   }
 
   // The screens are styled with Tailwind v4: a project without it gets it set up here (UIC-166).
-  const tailwindDeps = setUpTailwind({ framework, deps, pkg, done, todo });
+  // init installs what's missing (UIC-185), in this folder, the app's package. Not at a monorepo root that --force set
+  // up (npm would add them to the root, for every package), nor on CI unless --install says so: a pipeline that ran
+  // init before this didn't change package.json or need the network. --no-install only prints the commands.
+  const ci = !rest.includes("--install") && process.env.CI && !["false", "0"].includes(process.env.CI);
+  const notInstalling = rest.includes("--no-install") ? "" : isWorkspaceRoot(".") ? "this is a monorepo root, not an app's package: install them yourself in the app's folder" : ci ? "CI is set (--install installs anyway)" : null;
+  const tailwindDeps = setUpTailwind({ framework, deps, pkg, done, todo, installing: notInstalling === null });
 
   // Without the tokens, the screens' classes (bg-primary, text-muted-foreground...) style nothing.
   const tokensFile = join(lib, "tokens.css");
@@ -976,21 +985,50 @@ function init() {
     }
   }
 
-  const pm = existsSync("pnpm-lock.yaml") ? "pnpm add" : existsSync("yarn.lock") ? "yarn add" : existsSync("bun.lockb") || existsSync("bun.lock") ? "bun add" : "npm install";
+  const manager = packageManager(pkg);
+  // An app that is also its monorepo's root (vite or next at the root): pnpm and Yarn 1 refuse to add there without
+  // saying so, with -w and -W. Yarn 2+ (a .yarnrc.yml, or packageManager yarn@2+) has no such flag.
+  const yarnClassic = manager === "yarn" && !existsSync(".yarnrc.yml") && !/^yarn@[2-9]/.test(pkg.packageManager ?? "") && !(existsSync("yarn.lock") && readFileSync("yarn.lock", "utf8").includes("__metadata:"));
+  // Not at a root init won't install in (--force at a monorepo's root): the printed command is for the app's folder.
+  const appRoot = !isWorkspaceRoot(".");
+  const rootFlag = !appRoot ? "" : manager === "pnpm" && existsSync("pnpm-workspace.yaml") ? " -w" : yarnClassic && pkg.workspaces ? " -W" : "";
+  const pm = `${manager} ${manager === "npm" ? "install" : "add"}${rootFlag}`;
   // Only what's missing. zod must be a direct dependency: contracts import it.
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
   const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : tailwindDeps;
-  const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg", "@types/pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
+  const wanted = ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", ...(postgres ? ["@ui-calling/postgres", "pg"] : ["@ui-calling/sqlite"]), "zod", ...(framework === "vite" ? ["hono", "@hono/node-server", "tsx"] : []), ...screenDeps];
   const missing = wanted.filter((d) => !deps[d]).map((d) => (d === "hono" ? HONO : d));
-  const steps = [];
-  if (missing.length) {
-    steps.push(`${pm} ${missing.join(" ")}`);
-  }
   // A TypeScript project typechecks the server code (process.env) and the screens (React): it needs their types, for
   // development only. Unless something already provides them, like a workspace's root (npm may install react itself,
   // as a peer of @ui-calling/react, but never its types).
-  const typesMissing = ["@types/node", "@types/react", "@types/react-dom"].filter((d) => !deps[d] && !installedUp(d));
-  if (tsconfig && typesMissing.length) steps.push(`${pm} -D ${typesMissing.join(" ")}`);
+  const typesMissing = [...(tsconfig ? ["@types/node", "@types/react", "@types/react-dom"] : []), ...(postgres ? ["@types/pg"] : [])].filter((d) => !deps[d] && !installedUp(d));
+  const installs = [missing.length && missing, typesMissing.length && ["-D", ...typesMissing]].filter(Boolean);
+  const steps = [];
+  if (installs.length && notInstalling !== null) {
+    if (notInstalling) console.log(`\nNot installing: ${notInstalling}.`);
+    steps.push(...installs.map((args) => `${pm} ${args.join(" ")}`));
+  } else if (installs.length) {
+    for (const args of installs) {
+      const command = `${pm} ${args.join(" ")}`;
+      if (installFailed.length) {
+        steps.push(command);
+        installFailed.push(command);
+        continue;
+      }
+      console.log(`\nInstalling: ${command}`);
+      // On Windows npm is npm.cmd, which needs a shell: one command line (an argument list with a shell is deprecated),
+      // each word quoted so cmd leaves the ^ in hono@^5 alone.
+      const win = process.platform === "win32";
+      const [bin, ...words] = command.split(" ");
+      const result = win ? spawnSync(command.split(" ").map((w) => `"${w}"`).join(" "), { stdio: "inherit", shell: true }) : spawnSync(bin, words, { stdio: "inherit" });
+      if (result.status !== 0) {
+        // cmd says 9009 for a command it can't find.
+        if (result.error?.code === "ENOENT" || (win && result.status === 9009)) installMissing = manager;
+        installFailed.push(command);
+        steps.push(command);
+      } else done.push(`installed ${args.filter((a) => !a.startsWith("-")).join(", ")} with ${manager}`);
+    }
+  }
   // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
   // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
   const honoInstalled = deps.hono && (existsSync("node_modules/hono/package.json") ? JSON.parse(readFileSync("node_modules/hono/package.json", "utf8")).version : deps.hono);
@@ -1006,7 +1044,7 @@ function init() {
   }
   if (tokensStep) steps.push(tokensStep);
   steps.push(...todo);
-  if (framework === "vite" && !viteApi) steps.push(`Run the API next to Vite: npm run dev:api (and npm run dev). Vite proxies /api to it.`);
+  if (framework === "vite" && !viteApi) steps.push(`Run the API next to Vite: ${manager} run dev:api (and ${manager} run dev). Vite proxies /api to it.`);
   // The page reads its brand from env: without it, the link's preview in WhatsApp or iMessage has none (UIC-146).
   if (framework === "next" || framework === "react-router") {
     steps.push(
@@ -1035,6 +1073,35 @@ function init() {
     `Add your first screen: npx ui-calling new <name>`,
   );
   console.log(`\n${done.length ? `Done: ${done.join("; ")}.\n\n` : ""}Next:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}\n\nGuide: npx ui-calling guide`);
+  if (installFailed.length) {
+    // The files are written; only the install is left. Said last, on stderr, with an exit code a script or agent sees.
+    const why = installMissing ? `${installMissing} isn't installed here (corepack enable, or install it)` : `offline, or a registry or version problem (see ${manager}'s output above)`;
+    console.error(`\nThe install failed: ${why}. Run it yourself, then init's other steps:\n${installFailed.map((c) => `  ${c}`).join("\n")}`);
+    process.exitCode = 1;
+  }
+}
+
+/**
+ * The package manager this project uses: a lockfile or `packageManager` here, else those of the workspace root above
+ * (a pnpm monorepo's lockfile is at its root), else the one running this command (`pnpm dlx`), else npm.
+ */
+function packageManager(pkg) {
+  const lockfile = (dir) =>
+    existsSync(join(dir, "pnpm-lock.yaml")) ? "pnpm" : existsSync(join(dir, "yarn.lock")) ? "yarn" : existsSync(join(dir, "bun.lockb")) || existsSync(join(dir, "bun.lock")) ? "bun" : existsSync(join(dir, "package-lock.json")) ? "npm" : null;
+  const declared = (p) => p?.packageManager?.match(/^(npm|pnpm|yarn|bun)@/)?.[1] ?? null;
+  const here = lockfile(".") ?? declared(pkg);
+  if (here) return here;
+  // The first workspace up decides (an app at its root or not), with its lockfile or packageManager. A lockfile in a
+  // folder that isn't one (a repo this app was created inside, a stray one in ~) says nothing about this app.
+  for (let dir = dirname(resolve(".")); dir !== dirname(dir); dir = dirname(dir)) {
+    let up = null;
+    try {
+      up = existsSync(join(dir, "package.json")) ? JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) : null;
+    } catch {} // someone else's broken package.json says nothing about this project
+    const pnpmWorkspace = existsSync(join(dir, "pnpm-workspace.yaml"));
+    if (up?.workspaces || pnpmWorkspace) return lockfile(dir) ?? declared(up) ?? (pnpmWorkspace ? "pnpm" : "npm");
+  }
+  return process.env.npm_config_user_agent?.match(/^(npm|pnpm|yarn|bun)\//)?.[1] ?? "npm";
 }
 
 const LOCAL = ["localhost", "127.0.0.1", "[::1]"];
@@ -1485,6 +1552,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
                     http://localhost:5173), --time-zone (default: this machine's, e.g. Europe/Madrid),
                     --locale (screens' language when the agent passes none; default: this machine's if en or es, else en),
                     --store sqlite|postgres (default: postgres if @ui-calling/postgres is installed and @ui-calling/sqlite isn't; again later, switches store.ts)
+                    Installs what's missing with your package manager (from the lockfile or packageManager);
+                    --no-install only prints the command. Never at a monorepo root, nor on CI unless --install.
                     Again later: --base-url, --time-zone, --locale or --deliver change only their own line of ui.ts
                     (and ui-calling.json); existing files are skipped. --force writes them again: files you changed are copied to
                     .ui-calling/backup/ first, and listed
