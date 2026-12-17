@@ -38,6 +38,7 @@ npx ui-calling new shift-picker
 - Screens use Tailwind v4. `init` sets it up if your project doesn't have it.
 - `ui-calling.json` records where things live, so `new` and `add` register each surface by themselves.
 - `new` generates three files (contract, server, screen) that compile as-is, with TODOs where your product comes in.
+- **Node's SQLite warning:** on Node 22, 23, 24 before 24.15 and 25 before 25.7, your server prints `ExperimentalWarning: SQLite is an experimental feature and might change at any time` the first time it loads the store (on a Vite app, again each time the API restarts; also in `next build`). It's Node's notice about `node:sqlite`, which the SQLite store uses, not an error: ignore it. Node 24.15+, 25.7+ and 26 or later don't print it.
 - **Postgres instead of SQLite:** install `@ui-calling/postgres` and `pg`, then `npx ui-calling init --store postgres`: `store.ts` is the Postgres store on `DATABASE_URL`. For several instances or serverless hosts. Running `init --store sqlite` or `--store postgres` later switches `store.ts` and keeps your surfaces.
 - **When a stalled screen wakes the agent:** `abandonAfterMs`, on `createUiCalling` or on one contract. It's off until you set it; the demo uses 90 seconds.
 

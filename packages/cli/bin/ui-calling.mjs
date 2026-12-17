@@ -1062,6 +1062,11 @@ function init() {
     `Add your first screen: npx ui-calling new <name>`,
   );
   console.log(`\n${done.length ? `Done: ${done.join("; ")}.\n\n` : ""}Next:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}\n\nGuide: npx ui-calling guide`);
+  // node:sqlite warns that it's experimental until Node marked it a release candidate (25.7.0, backported to 24.15.0,
+  // not in 22.x as of 22.24): it looks like ui-calling failing, and it isn't ours to silence (UIC-189).
+  if (!postgres) {
+    console.log(`\nNote: on Node 22, 23, 24 before 24.15 and 25 before 25.7, node:sqlite prints "ExperimentalWarning: SQLite is an experimental feature and might change at any time" the first time your server loads the store (on a Vite app, again each time the API restarts; also in next build). It's Node's own notice, not an error: ignore it.`);
+  }
   if (installFailed.length) {
     // The files are written; only the install is left. Said last, on stderr, with an exit code a script or agent sees.
     const why = installMissing ? `${installMissing} isn't installed here (corepack enable, or install it)` : `offline, or a registry or version problem (see ${manager}'s output above)`;

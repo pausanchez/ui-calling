@@ -555,6 +555,9 @@ try {
     "tsconfig.json": '{\n  "files": [],\n  "references": [\n    { "path": "./tsconfig.app.json" },\n    { "path": "./tsconfig.node.json" }\n  ]\n}\n',
   });
   const viteOut = run(vite, "init");
+  // Node's own warning about node:sqlite isn't ui-calling's error (UIC-189): said with SQLite, not with Postgres.
+  const sqliteNote = /\nNote: on Node 22, 23, 24 before 24\.15 and 25 before 25\.7, node:sqlite prints "ExperimentalWarning: SQLite is an experimental feature and might change at any time" the first time your server loads the store[^\n]*Node's own notice, not an error: ignore it\./;
+  assert.match(viteOut, sqliteNote);
   // One `npm run dev` (UIC-167): a plugin in vite.config starts the API with Vite's dev server, and stops it with it.
   assert.match(viteOut, /npm run dev starts the API too \(uiCallingApi in vite\.config\.ts\)/);
   assert.doesNotMatch(viteOut, /Run the API next to Vite/);
@@ -783,6 +786,7 @@ try {
   // block that needs SQLite is refused with a reason.
   const pgApp = project("init-next-postgres", { dependencies: { next: "16", "@ui-calling/postgres": "0.0.1" } }, ["app"]);
   const pgOut = run(pgApp, "init");
+  assert.doesNotMatch(pgOut, /ExperimentalWarning/, "no SQLite note on Postgres");
   assert.match(pgOut, /UI_CALLING_PAGE_TITLE/, "the hint doesn't depend on the store");
   assert.match(read("init-next-postgres", "ui-calling/store.ts"), /export const store = postgresStore\(pool\)/);
   assert.match(pgOut, /DATABASE_URL/);
@@ -796,7 +800,9 @@ try {
   assert.match(fails(pgApp, "add", "link-account"), /needs the SQLite store/);
   assert.match(fails(pgApp, "init", "--store", "mysql"), /"sqlite" or "postgres"/);
   // Switching back to SQLite rewrites store.ts without --force, and the surface stays registered.
-  assert.match(run(pgApp, "init", "--store", "sqlite"), /store switched to sqlite/);
+  const backToSqlite = run(pgApp, "init", "--store", "sqlite");
+  assert.match(backToSqlite, /store switched to sqlite/);
+  assert.match(backToSqlite, sqliteNote, "the SQLite note once the store is SQLite again");
   assert.match(read("init-next-postgres", "ui-calling/store.ts"), /export const store = sqliteStore\(/);
   assert.match(read("init-next-postgres", "ui-calling/ui.ts"), /intakeImpl,/);
   assert.equal(JSON.parse(read("init-next-postgres", "ui-calling.json")).store, "sqlite");
