@@ -17,7 +17,7 @@
 
 <div align="center">
 
-**Preview** on npm as `0.1.0-preview`, **not ready for production**. The contract is [frozen](#whats-stable), the rest may still change. [What's tested and what isn't](docs/guarantees.md) (restarts, retries, crashes, link security, several instances). MIT licensed and self-hosted.
+**Preview** (`0.1.0-preview` on npm). The contract is frozen: until `1.0` it only changes by adding, and a rename or removal comes with a deprecation first ([what's stable](#whats-stable)). [What's guaranteed](docs/guarantees.md) (restarts, retries, crashes, link security, several instances) names the test behind each promise and what isn't covered yet. The rest (blocks, parts, templates, the files `init` writes, the CLI's messages, the experimental packages) may still change. No product runs it with real users yet, and stable waits for that: [what's left](ROADMAP.md#toward-010-stable) · [release notes](https://github.com/pausanchez/ui-calling/releases).
 
 </div>
 
