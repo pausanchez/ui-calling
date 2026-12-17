@@ -121,7 +121,7 @@ Each entry has, in this order:
 - **Code:** [server](packages/server/src/index.ts), [node.ts](packages/server/src/node.ts), [dev-key.ts](packages/server/src/dev-key.ts)
 - **API:** `uiCallingRoutes`, `uiCallingHandler`, `uiCallingNodeHandler`
 - **Tests:** [test-guarantees.ts](scripts/test-guarantees.ts) (`retried`), [test-runtime.ts](scripts/test-runtime.ts), the demo's [smoke.ts](apps/demo/server/smoke.ts)
-- **Crosses:** [Events from the screen](#events-from-the-screen), [File uploads](#file-uploads), [React screens](#react-screens)
+- **Crosses:** [Events from the screen](#events-from-the-screen), [File uploads](#file-uploads), [React screens](#react-screens), [Development links](#development-links) (the dev key)
 
 ## React screens
 
@@ -165,11 +165,11 @@ Each entry has, in this order:
 
 ## Development links
 
-- **Promise:** `ui-calling link` opens a screen without an agent, also in a forced state (`--fail`, `--state`) on development links only.
+- **Promise:** `ui-calling link` opens a screen without an agent, also in a forced state (`--fail`, `--state`) on development links only. The dev routes answer only to the dev key, which the CLI makes on its first run: in `~/.ui-calling/dev-key`, or in the project's `.ui-calling/dev-key` where `~` can't be written (never at a monorepo root); the server reads `UI_CALLING_DEV_KEY`, then `.ui-calling/dev-key` in the folder it runs in (one that isn't this user's alone, or is a link, opens nothing), then `~`'s. When no file can hold it, or the server reads another key, the CLI prints the two commands with one `UI_CALLING_DEV_KEY`.
 - **Code:** [dev.ts](packages/core/src/runtime/dev.ts), [dev-key.ts](packages/server/src/dev-key.ts), [cli](packages/cli/bin/ui-calling.mjs)
 - **API:** the `link` command
 - **Tests:** [test-cli.mjs](scripts/test-cli.mjs), [test-runtime.ts](scripts/test-runtime.ts)
-- **Crosses:** [Links: create, open, expire, who may see them](#links-create-open-expire-who-may-see-them), [CLI, registry and templates](#cli-registry-and-templates)
+- **Crosses:** [Links: create, open, expire, who may see them](#links-create-open-expire-who-may-see-them), [HTTP routes for the screen](#http-routes-for-the-screen) (`dev-key.ts` reads the key the CLI saves, in the same order), [CLI, registry and templates](#cli-registry-and-templates)
 
 ## CLI, registry and templates
 

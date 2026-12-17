@@ -2,7 +2,7 @@
 // Run: npx tsx -C ui-calling-source scripts/test-runtime.ts
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -827,8 +827,10 @@ await check("dev routes: Host: localhost isn't enough, only the key on this mach
   // What a proxy that rewrites Host (Vite's short form), or anyone on the network typing the header, sends.
   const dev = uiCallingHandler(withFiles, { dev: true });
   const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
-  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, cwd: process.cwd() };
   Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  // Not the repo's folder, whose own .ui-calling/dev-key (UIC-186) would come first.
+  process.chdir(home);
   const ask = async (key?: string) => {
     const headers = key === undefined ? undefined : { "X-UI-Calling-Dev-Key": key };
     const link = await dev(new Request("http://localhost:8787/api/ui/dev/links", { method: "POST", headers, body: JSON.stringify({ surface: "claim", subject: "victim" }) }));
@@ -857,15 +859,18 @@ await check("dev routes: Host: localhost isn't enough, only the key on this mach
     assert.equal((await ask("short")).status, 403, "a guessable key opens nothing");
   } finally {
     delete process.env.UI_CALLING_DEV_KEY;
-    for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    process.chdir(before.cwd);
+    for (const k of ["HOME", "USERPROFILE"] as const) before[k] === undefined ? delete process.env[k] : (process.env[k] = before[k]);
     rmSync(home, { recursive: true });
   }
 });
 
 await check("dev routes: `ui-calling link` and `events` open them with no setup, and keep the key on this machine", async () => {
   const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
-  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, cwd: process.cwd() };
   Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  // The server runs in ~ itself here, as the CLI does: its project file is ~'s, one file.
+  process.chdir(home);
   const sent: (string | undefined)[] = [];
   const handler = uiCallingNodeHandler(withFiles, { dev: true });
   const server = createServer((req, res) => {
@@ -970,14 +975,99 @@ await check("dev routes: `ui-calling link` and `events` open them with no setup,
     const other = await new Promise<string>((ok) =>
       execFile(process.execPath, [fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url)), "events", "--url", url], { cwd: home, env: { ...process.env, UI_CALLING_DEV_KEY: "" } }, (_e, _o, stderr) => ok(stderr)),
     );
-    assert.match(other, /UI_CALLING_DEV_KEY/);
+    // Both commands, with one key to paste in both (UIC-186).
+    const [, k1] = other.match(/^ *UI_CALLING_DEV_KEY="([^"]+)" npm run dev$/m) ?? [];
+    const [, k2] = other.match(/^ *UI_CALLING_DEV_KEY="([^"]+)" npx ui-calling events --url \S+$/m) ?? [];
+    assert.ok(k1 && k1 === k2 && k1.length >= 32, other);
+    // A key this run was given, it shows as it is: the server is the one that needs it.
+    const given = await new Promise<string>((ok) =>
+      execFile(process.execPath, [fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url)), "events", "--url", url], { cwd: home, env: { ...process.env, UI_CALLING_DEV_KEY: "not-the-servers-key-0" } }, (_e, _o, stderr) => ok(stderr)),
+    );
+    assert.match(given, /^ *UI_CALLING_DEV_KEY="not-the-servers-key-0" npm run dev$/m, given);
     // Both with the same variable: it works, container or not.
     assert.equal((await cli("events", "--url", url)).code, 0);
   } finally {
     server.close();
     delete process.env.UI_CALLING_DEV_KEY;
-    for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    process.chdir(before.cwd);
+    for (const k of ["HOME", "USERPROFILE"] as const) before[k] === undefined ? delete process.env[k] : (process.env[k] = before[k]);
     rmSync(home, { recursive: true });
+  }
+});
+
+await check("dev routes: where ~ can't be written, the key lives in the project, and the server reads it there (UIC-186)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+  const app = mkdtempSync(join(tmpdir(), "ui-calling-app-"));
+  writeFileSync(join(app, "package.json"), "{}");
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, cwd: process.cwd() };
+  const dev = uiCallingHandler(withFiles, { dev: true });
+  const status = async (key: string) => (await dev(new Request("http://localhost/api/ui/dev/events/c1", { headers: { "X-UI-Calling-Dev-Key": key } }))).status;
+  const handler = uiCallingNodeHandler(withFiles, { dev: true });
+  const server = createServer((req, res) => void handler(req, res));
+  try {
+    Object.assign(process.env, { HOME: home, USERPROFILE: home });
+    // Where `npm run dev` runs: the project's folder.
+    process.chdir(app);
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const [inHome, inProject, inEnv] = ["h", "p", "e"].map((c) => c.repeat(40));
+    mkdirSync(join(home, ".ui-calling"));
+    writeFileSync(join(home, ".ui-calling/dev-key"), inHome);
+    assert.equal(await status(inHome), 200, "~ alone, as before");
+    mkdirSync(join(app, ".ui-calling"));
+    writeFileSync(join(app, ".ui-calling/dev-key"), inProject + "\n", { mode: 0o600 });
+    assert.equal(await status(inProject), 200, "the project's key comes before ~");
+    assert.equal(await status(inHome), 403, "and replaces it");
+    if (process.platform !== "win32") {
+      // One that came with the project (a commit, a copy: 0644) or that others can read is no key, and not ~'s either.
+      chmodSync(join(app, ".ui-calling/dev-key"), 0o644);
+      assert.equal(await status(inProject), 403, "a project key others can read opens nothing");
+      assert.equal(await status(inHome), 403);
+      chmodSync(join(app, ".ui-calling/dev-key"), 0o600);
+      // A link the project ships, to a file of yours whose text is public (a public key): no key, on either side.
+      const known = join(home, "known.txt");
+      writeFileSync(known, "ssh-ed25519 AAAAC3Nza public@key", { mode: 0o600 });
+      rmSync(join(app, ".ui-calling/dev-key"));
+      symlinkSync(known, join(app, ".ui-calling/dev-key"));
+      assert.equal(await status("ssh-ed25519 AAAAC3Nza public@key"), 403, "a linked project key opens nothing");
+      writeFileSync(known, "l".repeat(40), { mode: 0o600 });
+      assert.equal(await status("l".repeat(40)), 403, "not even a well-formed one");
+      rmSync(join(app, ".ui-calling/dev-key"));
+      writeFileSync(join(app, ".ui-calling/dev-key"), inProject + "\n", { mode: 0o600 });
+    }
+    process.env.UI_CALLING_DEV_KEY = inEnv;
+    assert.equal(await status(inEnv), 200, "the variable comes before both");
+    assert.equal(await status(inProject), 403);
+    delete process.env.UI_CALLING_DEV_KEY;
+    writeFileSync(join(app, ".ui-calling/dev-key"), "", { mode: 0o600 });
+    assert.equal(await status(inHome), 403, "an empty project key opens nothing, not ~'s");
+    // A folder the server runs in that was deleted under it (a worktree removed and made again): ~'s key, no 500.
+    writeFileSync(join(app, ".ui-calling/dev-key"), inProject, { mode: 0o600 });
+    const gone = mkdtempSync(join(tmpdir(), "ui-calling-gone-"));
+    process.chdir(gone);
+    rmSync(gone, { recursive: true });
+    assert.equal(await status(inHome), 200, "a deleted folder falls back to ~");
+    process.chdir(app);
+    rmSync(join(app, ".ui-calling"), { recursive: true });
+    rmSync(join(home, ".ui-calling"), { recursive: true });
+    // The real thing: `link` with a home it can't write, against this server, with nothing set by hand.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      chmodSync(home, 0o500);
+      const link = await new Promise<{ code: number; out: string }>((ok) =>
+        execFile(process.execPath, [fileURLToPath(new URL("../packages/cli/bin/ui-calling.mjs", import.meta.url)), "link", "claim", "--url", url], { cwd: app, env: { ...process.env, UI_CALLING_DEV_KEY: "" } }, (err, stdout, stderr) => ok({ code: err ? 1 : 0, out: stdout + stderr })),
+      );
+      assert.equal(link.code, 0, link.out);
+      assert.match(link.out, /\/s\//);
+      assert.equal(statSync(join(app, ".ui-calling/dev-key")).mode & 0o777, 0o600, "only this user reads it");
+    }
+  } finally {
+    server.close();
+    process.chdir(before.cwd);
+    delete process.env.UI_CALLING_DEV_KEY;
+    for (const k of ["HOME", "USERPROFILE"] as const) before[k] === undefined ? delete process.env[k] : (process.env[k] = before[k]);
+    chmodSync(home, 0o700);
+    rmSync(home, { recursive: true });
+    rmSync(app, { recursive: true });
   }
 });
 
