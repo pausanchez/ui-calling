@@ -22,6 +22,15 @@ export async function keyedEventId(sessionId: string, key: string) {
   return btoa(String.fromCharCode(...digest.slice(0, 10))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/**
+ * A `once` action's operation key (`ctx.operationKey`): a hash of its link and action, so it's the same on every attempt
+ * at that action on that link, from any tab or instance, and unique across links. Doesn't give the session ID away.
+ */
+export async function operationKey(sessionId: string, key: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`ui-calling:operation:${sessionId}\n${key}`)));
+  return btoa(String.fromCharCode(...digest.slice(0, 16))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 export function randomId(bytes: number) {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
   return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

@@ -46,6 +46,12 @@ export type SurfaceContext<S extends AnySurface = AnySurface> = {
    */
   eventKey?: string;
   /**
+   * In the handler of a `once` event: a key for this action on this link, the same on every attempt (a retry after a
+   * throw, a reload, another tab or instance) and unique across links. Pass it to an API that charges or books as its
+   * idempotency key. `undefined` for other events.
+   */
+  operationKey?: string;
+  /**
    * A part of the screen couldn't load, but the rest can: tell the agent without failing the load. In `resolve`,
    * catch the third party's error, return data that says "not available" for that part, and pass the error here
    * (a `SurfaceError` for its code and `retryable`). The user keeps the screen (and their draft); the agent gets an

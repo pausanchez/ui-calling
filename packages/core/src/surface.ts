@@ -44,6 +44,16 @@ export type EventDef<P extends z.ZodType = z.ZodType, R extends string = string,
    * for them miss none. A code that isn't listed still works, and logs a warning.
    */
   reasons?: readonly R[];
+  /**
+   * Run this action once per link and options: the same type and payload sent again (a reload, another tab, a double
+   * tap, a retry after a lost answer) is answered with `repeat: true` and the screen's current data, and the handler
+   * doesn't run again. The server picks the action's key from its payload (fields in `redact`, and unknown top-level
+   * fields a plain `z.object` drops, left out), not the screen. The handler gets `ctx.operationKey`, the same on every attempt: pass it to a payments or booking API as its
+   * idempotency key, because a handler that threw runs again on the next send. For charges and bookings. Not for an
+   * action the user repeats on purpose with the same options ("add another one"), or a payload holding something that
+   * changes on every send (a timestamp, a random ID): that one runs every time.
+   */
+  once?: boolean;
 };
 
 export function event<P extends z.ZodType, const R extends string = never, const F extends string = never>(

@@ -5,8 +5,7 @@ import { __const__, __const__Steps } from "./__name__.surface";
 type Data = SurfaceData<typeof __const__>;
 type Step = Data["draft"]["step"];
 // `sentIn`: the link it was sent from. A sent draft is final there; a later link starts a new one.
-// `submittedBy`: the key of the tap that submitted it, so a retry of that tap is told apart from a second tap.
-type Saved = Pick<Data, "draft" | "submitted"> & { sentIn?: string; submittedBy?: string };
+type Saved = Pick<Data, "draft" | "submitted"> & { sentIn?: string };
 
 // Drafts live in init's store (SQLite or Postgres, whichever you set up), so a restart keeps them. Move them to your
 // own database when you have one.
@@ -45,7 +44,7 @@ async function load(id: string, subject: string, opts: { prefill?: string | unde
 async function save(id: string, subject: string, patch: Partial<Data["draft"]>, reached: Step) {
   const d = await load(id, subject);
   const step = __const__Steps.indexOf(reached) > __const__Steps.indexOf(d.draft.step) ? reached : d.draft.step;
-  // Spread first: a step saved from another tab after the submit keeps `sentIn` and `submittedBy`.
+  // Spread first: a step saved from another tab after the submit keeps `sentIn`.
   const saved = await drafts.get<Saved>(draftKey(subject, id));
   await drafts.set(draftKey(subject, id), { ...saved, draft: { ...d.draft, ...patch, step }, submitted: d.submitted });
   return load(id, subject);
@@ -78,21 +77,21 @@ export const __const__Impl = implement(__const__, {
       const id = ctx.input.id;
       const d = await load(id, ctx.subject);
       if (d.submitted) {
-        // The retry of the tap that submitted: its outcome was saved but its event wasn't stored (the instance died or
-        // the store failed). Answer as a submit, so the event is recorded now and the agent learns of it.
+        // `submitted` is `once`: after its event is stored, a second tap, a reload or another tab never gets here. So
+        // on this link it's a submit whose outcome was saved but whose event wasn't (the instance died or the store
+        // failed): answer as a submit, so the event is recorded now and the agent learns of it.
         const saved = await drafts.get<Saved>(draftKey(ctx.subject, id));
-        if (ctx.eventKey && saved?.submittedBy === ctx.eventKey) return d;
-        return ctx.unchanged(d); // a second tap, or another tab: no second event, no second wake
+        if (saved?.sentIn === ctx.session.id) return d;
+        return ctx.unchanged(d); // sent through another link: nothing new happened here
       }
       if (!d.draft.details || !d.draft.choice) throw new SurfaceError("incomplete", "Details or choice is missing", { refused: true });
-      // TODO: do the real thing here. For APIs that charge or book, write your own record first with a unique key (an
-      // atomic insert) and send its ID as the API's idempotency key: this handler can run again after a crash, a
-      // throw or a reload. Throw SurfaceError(code, message, { retryable: true }) if a system behind it fails.
+      // TODO: do the real thing here. For APIs that charge or book, send `ctx.operationKey` as the API's idempotency
+      // key: this handler runs again after a throw or a crash, with the same key. Throw SurfaceError(code, message,
+      // { retryable: true }) if a system behind it fails.
       await drafts.set(draftKey(ctx.subject, id), {
         draft: d.draft,
         submitted: { reference: `R-${Math.floor(1000 + Math.random() * 9000)}` },
         sentIn: ctx.session.id,
-        submittedBy: ctx.eventKey,
       });
       return load(id, ctx.subject);
     },

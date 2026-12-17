@@ -82,6 +82,8 @@ export const orderReturn = defineSurface({
       // On failure this reads as "Attempted: …", so it says what the user asked for.
       describe: () => "Step 5 of 5: submitted the return",
       wake: true,
+      // A reload, another tab or a retry sends it again: it runs once per link, and the agent hears it once.
+      once: true,
       reasons: ["return_incomplete", "photos_required", "pickup_slot_full", "carrier_unavailable"],
     }),
   },

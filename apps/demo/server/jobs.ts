@@ -12,13 +12,13 @@ export type StoredApplication = Omit<Application, "uploaded">;
 // Stand-in for the product's job board and applicant tracking system. Applications are keyed by the WhatsApp
 // subject: candidates aren't customers, so there's no account to hang them on until someone hires them.
 const jobs = new Map<string, Job>();
-// `submittedBy`: the key of the tap that sent it, so a retry of that tap is told apart from a second tap.
-const applications = new Map<string, { draft: Draft; submitted: Application["submitted"]; submittedBy?: string }>();
+// `sentIn`: the link it was sent through, so a send on that link whose event wasn't stored is told apart from another link's.
+const applications = new Map<string, { draft: Draft; submitted: Application["submitted"]; sentIn?: string }>();
 
 /** For the demo's persistence (app.ts). */
 export const jobsState = {
   save: () => ({ jobs: [...jobs], applications: [...applications] }),
-  load: (s: { jobs: [string, Job][]; applications: [string, { draft: Draft; submitted: Application["submitted"]; submittedBy?: string }][] }) => {
+  load: (s: { jobs: [string, Job][]; applications: [string, { draft: Draft; submitted: Application["submitted"]; sentIn?: string }][] }) => {
     jobs.clear();
     applications.clear();
     s.jobs.forEach(([k, v]) => jobs.set(k, v));
@@ -75,20 +75,20 @@ export function getApplication(jobId: string, subject: string, locale = "en"): S
 export function saveStep(jobId: string, subject: string, locale: string, patch: Partial<Draft>, reached: Step) {
   const a = getApplication(jobId, subject);
   const step = jobApplicationSteps.indexOf(reached) > jobApplicationSteps.indexOf(a.draft.step) ? reached : a.draft.step;
-  // Spread first: a step saved from another tab after the send keeps `submittedBy`.
+  // Spread first: a step saved from another tab after the send keeps `sentIn`.
   applications.set(key(jobId, subject), { ...applications.get(key(jobId, subject)), draft: { ...a.draft, ...patch, step }, submitted: a.submitted });
   return getApplication(jobId, subject, locale);
 }
 
-export function submitApplication(jobId: string, subject: string, locale: string, by?: string) {
+export function submitApplication(jobId: string, subject: string, locale: string, sessionId: string) {
   const a = getApplication(jobId, subject);
   const interviewBy = new Date(Date.now() + 3 * 86_400_000).toLocaleDateString("en-CA", { timeZone: "Europe/Madrid" });
   const submitted = { reference: `APP-${Math.floor(10000 + Math.random() * 90000)}`, interviewBy };
-  applications.set(key(jobId, subject), { draft: a.draft, submitted, submittedBy: by });
+  applications.set(key(jobId, subject), { draft: a.draft, submitted, sentIn: sessionId });
   return getApplication(jobId, subject, locale);
 }
 
-/** The key of the tap that sent this application, if it was sent. */
-export const applicationSentBy = (jobId: string, subject: string) => applications.get(key(jobId, subject))?.submittedBy;
+/** The link this application was sent through, if it was sent. */
+export const applicationSentIn = (jobId: string, subject: string) => applications.get(key(jobId, subject))?.sentIn;
 
 seedJobs();

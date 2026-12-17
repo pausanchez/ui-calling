@@ -1,7 +1,7 @@
 import { SurfaceError, implement, type SurfaceContext, type SurfaceData } from "@ui-calling/core";
 import { NEEDS_PHOTOS, RETURN_STEPS, orderReturn } from "../src/components/ui-calling/order-return.surface";
 import { failures } from "./failures";
-import { PickupFull, getReturn, returnSubmittedBy, saveDraft, submitReturn, type StoredReturn } from "./returns";
+import { PickupFull, getReturn, returnSentIn, saveDraft, submitReturn, type StoredReturn } from "./returns";
 
 type Return = SurfaceData<typeof orderReturn>;
 
@@ -89,9 +89,10 @@ export const orderReturnImpl = implement(orderReturn, {
       const orderId = ctx.input.order_id;
       const r = getReturn(orderId, ctx.subject);
       if (r.submitted) {
-        // The retry of the tap that submitted, whose event wasn't stored (a crash, a store failing): answer as a submit,
-        // so it's recorded now. Any other tap is a repeat: the agent hears one submission.
-        if (ctx.eventKey && returnSubmittedBy(orderId) === ctx.eventKey) return withUploads(r, ctx);
+        // `return_submitted` is `once`: after its event is stored, a second tap or a reload never gets here. So on this
+        // link it's a submit whose event wasn't stored (a crash, a store failing): answer as a submit, so it's recorded
+        // now. Submitted through another link: nothing new, the agent hears one submission.
+        if (returnSentIn(orderId) === ctx.session.id) return withUploads(r, ctx);
         return ctx.unchanged(await withUploads(r, ctx));
       }
       if (!r.draft.lines.length || r.draft.lines.some((l) => !l.reason) || !r.draft.refund || !r.draft.pickup) {
@@ -102,7 +103,7 @@ export const orderReturnImpl = implement(orderReturn, {
         throw new SurfaceError("carrier_unavailable", "Carrier API timed out while booking the pickup", { retryable: true });
       }
       try {
-        return withUploads(submitReturn(orderId, ctx.subject, ctx.eventKey), ctx);
+        return withUploads(submitReturn(orderId, ctx.subject, ctx.session.id), ctx);
       } catch (err) {
         if (err instanceof PickupFull) throw new SurfaceError("pickup_slot_full", err.message, { refused: true });
         throw err;

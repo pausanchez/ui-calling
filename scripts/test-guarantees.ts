@@ -2309,6 +2309,197 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
   });
 }
 
+/** A payment screen whose `paid` action runs once per link and options (UIC-174), and a `noted` action that doesn't. */
+const checkout = defineSurface({
+  name: "checkout",
+  description: "Pays for a slot.",
+  input: z.object({ order: z.string() }),
+  data: z.object({ paid: z.number() }),
+  events: {
+    paid: event(z.object({ slot: z.string(), pin: z.string().optional() }), { describe: (p) => `Paid for ${p.slot}`, wake: true, once: true, redact: ["pin"] }),
+    // A contract whose output isn't its input: its key is the whole payload as sent.
+    renamed: event(z.object({ slot: z.string() }).transform((p) => ({ slotId: p.slot })), { describe: (p) => `Renamed ${p.slotId}`, once: true }),
+    noted: event(z.object({ text: z.string() }), { describe: (p) => `Noted ${p.text}` }),
+  },
+});
+
+function bootOnce(store: UiStore, more: Partial<UiCallingOptions> = {}) {
+  // What each run of a handler was handed: the operation key it would send the payments API.
+  const charges: { slot: string; operationKey: string | undefined }[] = [];
+  const notes: (string | undefined)[] = [];
+  const behave = { fail: false, unchanged: false, hang: undefined as Promise<void> | undefined };
+  const ui = createUiCalling({
+    baseUrl: "https://ui.example.com",
+    store,
+    surfaces: [
+      implement(checkout, {
+        resolve: async () => ({ paid: charges.length }),
+        summarize: (d) => `${d.paid} payments.`,
+        on: {
+          paid: async ({ slot }, ctx) => {
+            if (behave.unchanged) return ctx.unchanged();
+            charges.push({ slot, operationKey: ctx.operationKey });
+            if (behave.hang) await behave.hang;
+            if (behave.fail) throw new SurfaceError("payments_down", "The payments API timed out", { retryable: true });
+            return ctx.resolve();
+          },
+          renamed: async ({ slotId }, ctx) => {
+            charges.push({ slot: slotId, operationKey: ctx.operationKey });
+            return ctx.resolve();
+          },
+          noted: async (_, ctx) => {
+            notes.push(ctx.operationKey);
+            return ctx.resolve();
+          },
+        },
+      }),
+    ],
+    ...more,
+  });
+  const handler = uiCallingHandler(ui);
+  const post = async (t: string, body: unknown) => {
+    const res = await handler(
+      new Request(`https://ui.example.com/api/ui/sessions/${t}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    );
+    return { status: res.status, json: (await res.json()) as any };
+  };
+  const open = async (order = "A-1") => {
+    const run = await ui.runTool("show_checkout", { order, locale: "en" }, who);
+    assert.ok(run.ok && !run.silent);
+    const t = run.link.url.split("/s/")[1];
+    await post(t, { type: "opened" });
+    return t;
+  };
+  const paid = async () => (await ui.events("c1")).filter((e) => e.kind === "domain" && e.type === "paid");
+  return { ui, post, open, charges, notes, behave, paid };
+}
+
+async function onceScenarios(name: string, fresh: Fresh) {
+  await check(`${name}: once: a reload or another tab sending the same action again runs it once, and is told it's a repeat`, async () => {
+    const s = bootOnce((await fresh()).store);
+    const t = await s.open();
+    const first = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "page-one-0001" });
+    assert.equal(first.status, 200);
+    assert.notEqual(first.json.repeat, true);
+    // A reload: a new key from the same page.
+    const reload = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "page-two-0001" });
+    // Another tab opens the link and pays without a key at all.
+    await s.post(t, { type: "opened" });
+    const tab = await s.post(t, { type: "paid", payload: { slot: "10:00" } });
+    for (const r of [reload, tab]) {
+      assert.equal(r.status, 200, `got ${r.json.error}`);
+      assert.equal(r.json.repeat, true);
+      assert.deepEqual(r.json.data, { paid: 1 }, "with the screen's current data");
+    }
+    assert.equal(s.charges.length, 1, "charged once");
+    assert.equal((await s.paid()).length, 1, "the agent reads one payment");
+  });
+
+  await check(`${name}: once: a send the handler says changed nothing doesn't lock the action; fields the contract drops don't make a new one`, async () => {
+    const s = bootOnce((await fresh()).store);
+    const t = await s.open();
+    s.behave.unchanged = true; // e.g. sent before the step it needs
+    const early = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-unch-0001" });
+    assert.equal(early.status, 200);
+    assert.notEqual(early.json.repeat, true);
+    s.behave.unchanged = false;
+    const later = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-unch-0002" });
+    assert.notEqual(later.json.repeat, true, "it runs once things changed");
+    assert.equal(s.charges.length, 1);
+    // An unknown field (stripped by the contract) is the same action.
+    const extra = await s.post(t, { type: "paid", payload: { slot: "10:00", sentAt: Date.now() }, key: "tap-unch-0003" });
+    assert.equal(extra.json.repeat, true);
+    assert.equal(s.charges.length, 1);
+    assert.equal((await s.paid()).length, 1);
+    // A contract that renames its fields: different slots are still different actions.
+    assert.equal((await s.post(t, { type: "renamed", payload: { slot: "10:00" } })).status, 200);
+    assert.notEqual((await s.post(t, { type: "renamed", payload: { slot: "11:00" } })).json.repeat, true);
+    assert.equal((await s.post(t, { type: "renamed", payload: { slot: "11:00" } })).json.repeat, true);
+    assert.deepEqual(s.charges.map((c) => c.slot), ["10:00", "10:00", "11:00"]);
+  });
+
+  await check(`${name}: once: the action that filled the link, sent again from a reload, is a repeat, not too_many_events`, async () => {
+    const s = bootOnce((await fresh()).store, { maxEventsPerSession: 2 });
+    const t = await s.open();
+    assert.equal((await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-full-0001" })).status, 200);
+    const reload = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-full-0002" });
+    assert.equal(reload.status, 200, `got ${reload.json.error}`);
+    assert.equal(reload.json.repeat, true);
+    assert.equal((await s.post(t, { type: "paid", payload: { slot: "11:00" } })).json.error, "too_many_events", "another action is still refused");
+  });
+
+  await check(`${name}: once: different options are different actions, and a redacted field doesn't make one`, async () => {
+    const s = bootOnce((await fresh()).store);
+    const t = await s.open();
+    assert.equal((await s.post(t, { type: "paid", payload: { slot: "10:00", pin: "1111" }, key: "tap-opts-0001" })).status, 200);
+    assert.equal((await s.post(t, { type: "paid", payload: { slot: "11:00" }, key: "tap-opts-0002" })).status, 200);
+    // Keys in another order are the same options.
+    const again = await s.post(t, { type: "paid", payload: { pin: "2222", slot: "10:00" }, key: "tap-opts-0003" });
+    assert.equal(again.json.repeat, true, "the PIN isn't part of what the action is");
+    assert.deepEqual(s.charges.map((c) => c.slot), ["10:00", "11:00"]);
+    assert.equal((await s.paid()).length, 2);
+    // An action without `once` still runs each time it's sent with a new key, and has no operation key.
+    assert.equal((await s.post(t, { type: "noted", payload: { text: "hi" }, key: "tap-note-0001" })).status, 200);
+    assert.equal((await s.post(t, { type: "noted", payload: { text: "hi" }, key: "tap-note-0002" })).status, 200);
+    assert.deepEqual(s.notes, [undefined, undefined]);
+  });
+
+  await check(`${name}: once: a handler that threw runs again on the next send, with the same operation key`, async () => {
+    const s = bootOnce((await fresh()).store);
+    const t = await s.open();
+    s.behave.fail = true;
+    const log = console.error;
+    console.error = () => {}; // the failure is logged: expected here
+    const failed = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-fail-0001" }).finally(() => (console.error = log));
+    assert.equal(failed.status, 502);
+    s.behave.fail = false;
+    // After a reload: a new key.
+    const retried = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-fail-0002" });
+    assert.equal(retried.status, 200);
+    assert.notEqual(retried.json.repeat, true);
+    assert.equal(s.charges.length, 2, "it ran again");
+    const [a, b] = s.charges.map((c) => c.operationKey);
+    assert.ok(a && /^[A-Za-z0-9_-]{22}$/.test(a), `an operation key the payments API takes, got ${a}`);
+    assert.equal(a, b, "the same operation key, so the payments API dedupes it");
+    assert.equal((await s.paid()).length, 1);
+    // Another link with the same options is another operation.
+    const other = await s.open("A-2");
+    assert.equal((await s.post(other, { type: "paid", payload: { slot: "10:00" } })).status, 200);
+    assert.notEqual(s.charges[2]!.operationKey, a, "operation keys are unique across links");
+    // The key doesn't give the session away.
+    assert.ok(!a.includes((await s.ui.events("c1"))[0]!.sessionId));
+  });
+
+  await check(`${name}: once: two instances paying at once run it once; the other is in progress, then a repeat`, async () => {
+    const { store, another } = await fresh();
+    const a = bootOnce(store);
+    const b = bootOnce(another());
+    const t = await a.open();
+    let go!: () => void;
+    a.behave.hang = b.behave.hang = new Promise((r) => (go = r));
+    const first = a.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-inst-0001" });
+    await until(() => a.charges.length === 1);
+    const second = await b.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-inst-0002" });
+    assert.equal(second.status, 409, "the other tab is told it's still being processed");
+    go();
+    assert.equal((await first).status, 200);
+    const later = await b.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-inst-0003" });
+    assert.equal(later.json.repeat, true);
+    assert.equal(a.charges.length + b.charges.length, 1, "charged once");
+    assert.equal((await a.paid()).length, 1);
+  });
+
+  await check(`${name}, store without claims: once: a send after the action finished runs nothing again`, async () => {
+    const s = bootOnce(without((await fresh()).store, "claimEventKey", "finishEventKey", "releaseEventKey"));
+    const t = await s.open();
+    assert.equal((await s.post(t, { type: "paid", payload: { slot: "10:00" } })).status, 200);
+    const again = await s.post(t, { type: "paid", payload: { slot: "10:00" }, key: "tap-nocl-0002" });
+    assert.equal(again.json.repeat, true);
+    assert.equal(s.charges.length, 1);
+    assert.equal((await s.paid()).length, 1);
+  });
+}
+
 /** A screen that takes one photo, on a store whose `putFile` can be made to fail or hang. */
 const photoSlot = defineSurface({
   name: "photo_slot",
@@ -3943,6 +4134,7 @@ if (!server) console.log("skip postgres server: TEST_DATABASE_URL not set");
 try {
   for (const [name, fresh] of stores) {
     await scenarios(name, async () => (await fresh()).store);
+    await onceScenarios(name, fresh);
     await uploadScenarios(name, async () => (await fresh()).store);
     await forgetScenarios(name, async () => (await fresh()).store);
     await liveScenarios(name, fresh);
@@ -3983,9 +4175,10 @@ await check("drafts: a stale draft starts over, and a choice that's no longer of
   assert.deepEqual((await read("R-2")).draft, { step: "choice", details: "Two boxes", choice: null });
 });
 
-// UIC-173: the submit saved its outcome, then storing the event failed. The retry of that tap finds the outcome
-// already saved: it must still record the event, or the agent never learns the user submitted.
-await check("drafts: a submit whose event failed to store is recorded on the retry of that tap", async () => {
+// UIC-173: the submit saved its outcome, then storing the event failed. The next submit finds the outcome already
+// saved: it must still record the event, or the agent never learns the user submitted. With `once` (UIC-174) that
+// holds after a reload too, which sends a new key.
+for (const [how, retryKey] of [["the retry of that tap", "tap-submit-01"], ["a reload", "tap-reload-01"]] as const) await check(`drafts: a submit whose event failed to store is recorded on ${how}`, async () => {
   const { store, state } = breakable(new MemoryStore());
   const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [__const__Impl], store, eventKeyStaleMs: 200 });
   const run = await ui.runTool("show___surface__", { id: "R-3", locale: "en" }, who);
@@ -4001,14 +4194,14 @@ await check("drafts: a submit whose event failed to store is recorded on the ret
   state.broken = false;
   // Until the claim is stale the retry is told it's still in progress; a slower runner only waits longer.
   for (const end = Date.now() + 10_000; ; await sleep(50)) {
-    const err = await ui.emit(token, "submitted", {}, { key: "tap-submit-01" }).then(() => undefined, (e: { code?: string }) => e);
+    const err = await ui.emit(token, "submitted", {}, { key: retryKey }).then(() => undefined, (e: { code?: string }) => e);
     if (!err) break;
     assert.ok(err.code === "in_progress" && Date.now() < end, `the retry failed: ${err.code}`);
   }
   const submitted = (await ui.events(who.conversationId)).filter((e) => e.kind === "domain" && e.type === "submitted");
   assert.equal(submitted.length, 1, "the agent reads that the user submitted");
   // A second tap from another tab (a new key) changes nothing and isn't recorded again.
-  await ui.emit(token, "submitted", {}, { key: "tap-submit-02" });
+  assert.equal((await ui.emit(token, "submitted", {}, { key: "tap-submit-02" })).repeat, true);
   assert.equal((await ui.events(who.conversationId)).filter((e) => e.kind === "domain" && e.type === "submitted").length, 1);
 });
 
