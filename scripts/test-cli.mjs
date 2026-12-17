@@ -1,10 +1,11 @@
 // Runs the CLI the way a developer (or coding agent) would, in throwaway projects, and typechecks the result.
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const tmp = join(root, ".tmp-cli-test");
@@ -1313,6 +1314,81 @@ try {
   assert.doesNotMatch(printed, /\]\(\.\.\//);
   assert.match(printed, /https:\/\/github\.com\/pausanchez\/ui-calling\/blob\/main\/scripts\/test-guarantees\.ts/);
   console.log(`ok         ${recipes.length} recipes listed, printed, and their links resolve`);
+
+  // The dev key where ~ can't be written (UIC-186): a sandbox, a container, CI. Root ignores file modes, Windows has none.
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const home = mkdtempSync(join(tmpdir(), "ui-calling-home-"));
+    const app = mkdtempSync(join(tmpdir(), "ui-calling-app-"));
+    writeFileSync(join(app, "package.json"), "{}");
+    mkdirSync(join(app, "src"));
+    const sent = [];
+    const server = createServer((req, res) => (sent.push(req.headers["x-ui-calling-dev-key"]), void res.end("[]")));
+    await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const env = { ...process.env, HOME: home, USERPROFILE: home, UI_CALLING_DEV_KEY: "" };
+    const read2 = (f) => readFileSync(f, "utf8");
+    const cliIn = (cwd, ...args) => new Promise((ok) => execFile("node", [cli, ...args], { cwd, env }, (err, stdout, stderr) => ok({ code: err ? 1 : 0, out: stdout + stderr })));
+    chmodSync(home, 0o500);
+    try {
+      const first = await cliIn(app, "events", "--url", url);
+      assert.equal(first.code, 0, first.out);
+      const key = readFileSync(join(app, ".ui-calling/dev-key"), "utf8").trim();
+      assert.ok(key.length >= 32);
+      assert.deepEqual(sent, [key]);
+      assert.match(first.out, /\.ui-calling\/dev-key/, "says where it kept the key");
+      assert.match(readFileSync(join(app, ".ui-calling/.gitignore"), "utf8"), /^dev-key/m, "never committed, even without init's .gitignore");
+      // Again, and from a folder inside the project: the same key, said once.
+      const again = await cliIn(join(app, "src"), "events", "--url", url);
+      assert.equal(again.code, 0, again.out);
+      assert.doesNotMatch(again.out, /dev-key/);
+      assert.deepEqual(sent, [key, key]);
+      // A key that came with the project (committed, copied: 0644) is refused, not closed and used.
+      chmodSync(join(app, ".ui-calling/dev-key"), 0o644);
+      const planted = await cliIn(app, "events", "--url", url);
+      assert.equal(planted.code, 1);
+      assert.match(planted.out, /isn't only yours/);
+      assert.match(planted.out, /UI_CALLING_DEV_KEY=".+" npm run dev/);
+      assert.equal(sent.length, 2, "a planted key is never sent");
+      // A link the project ships, to a file of yours with public text, is no key either.
+      rmSync(join(app, ".ui-calling/dev-key"));
+      writeFileSync(join(home, "..", `${basename(home)}-known`), "k".repeat(40), { mode: 0o600 });
+      symlinkSync(join(home, "..", `${basename(home)}-known`), join(app, ".ui-calling/dev-key"));
+      const linked = await cliIn(app, "events", "--url", url);
+      rmSync(join(home, "..", `${basename(home)}-known`));
+      assert.equal(linked.code, 1);
+      assert.match(linked.out, /isn't only yours/);
+      assert.equal(sent.length, 2, "a linked key is never sent");
+      // Deleted, a new one is made, and a .gitignore of the project's own gets dev-key added.
+      rmSync(join(app, ".ui-calling/dev-key"));
+      writeFileSync(join(app, ".ui-calling/.gitignore"), "dev.db");
+      assert.equal((await cliIn(app, "events", "--url", url)).code, 0);
+      assert.equal(read2(join(app, ".ui-calling/.gitignore")), "dev.db\ndev-key*\n");
+      // A monorepo's root runs no server of its own: no key there, but where to run it instead.
+      const mono = mkdtempSync(join(tmpdir(), "ui-calling-mono-"));
+      writeFileSync(join(mono, "package.json"), JSON.stringify({ workspaces: ["apps/*"] }));
+      const atRoot = await cliIn(mono, "events", "--url", url);
+      rmSync(mono, { recursive: true });
+      assert.equal(atRoot.code, 1);
+      assert.match(atRoot.out, /monorepo root: run this in the app's folder/);
+      assert.match(atRoot.out, /UI_CALLING_DEV_KEY=".+" npm run dev/);
+      // Nowhere to write: both commands, with one new key the user can paste.
+      rmSync(join(app, ".ui-calling"), { recursive: true });
+      chmodSync(app, 0o500);
+      const stuck = await cliIn(join(app, "src"), "events", "--url", url, "--all");
+      assert.equal(stuck.code, 1);
+      const [, k1] = stuck.out.match(/^ *UI_CALLING_DEV_KEY="([^"]+)" npm run dev$/m) ?? [];
+      const [, k2] = stuck.out.match(new RegExp(`^ *UI_CALLING_DEV_KEY="([^"]+)" npx ui-calling events --url ${url} --all$`, "m")) ?? [];
+      assert.ok(k1 && k1 === k2 && k1.length >= 32, stuck.out);
+      assert.equal(sent.length, 3, "nothing sent without a key");
+    } finally {
+      server.close();
+      chmodSync(home, 0o700);
+      chmodSync(app, 0o700);
+      rmSync(home, { recursive: true, force: true });
+      rmSync(app, { recursive: true, force: true });
+    }
+    console.log("ok         the dev key goes in the project where ~ can't be written, and the last resort shows both commands");
+  }
 
   writeFileSync(join(tmp, "tsconfig.json"), JSON.stringify({ extends: "../tsconfig.json", include: ["./**/*.ts", "./**/*.tsx"], exclude: nodeEsm }));
   execFileSync("npx", ["tsc", "-p", join(tmp, "tsconfig.json")], { cwd: root, stdio: "inherit" });

@@ -2,7 +2,7 @@
 // ui-calling: set up ui-calling in a project and copy surfaces into it. You own the code afterwards.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1101,9 +1101,31 @@ function packageManager(pkg) {
 const LOCAL = ["localhost", "127.0.0.1", "[::1]"];
 
 /**
- * What opens the dev routes of a server on this machine: a key only this user can read, made on the first run. The
- * server reads the same file (`dev-key.ts` in @ui-calling/server). UI_CALLING_DEV_KEY replaces it when the server
- * can't see this home: a container, another user.
+ * The way out when no file can hold the key, or the server reads another one: the same UI_CALLING_DEV_KEY on both
+ * sides, as commands to paste. A new key unless this run was given one (then the server is what lacks it).
+ */
+function sameKeyOnBoth(key = randomBytes(32).toString("hex")) {
+  const args = process.argv.slice(2);
+  let set, cli;
+  if (process.platform === "win32") {
+    // PowerShell, the default terminal there: `VAR=value command` is a POSIX shell's.
+    const q = (v) => (/^[\w%+=:,./\\-]+$/.test(v) ? v : `'${v.replace(/'/g, "''")}'`);
+    set = (cmd) => `$env:UI_CALLING_DEV_KEY='${key.replace(/'/g, "''")}'; ${cmd}`;
+    cli = args.map(q).join(" ");
+  } else {
+    const q = (v) => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
+    set = (cmd) => `UI_CALLING_DEV_KEY=${/^[\w-]+$/.test(key) ? `"${key}"` : q(key)} ${cmd}`;
+    cli = args.map(q).join(" ");
+  }
+  return `Give your dev server and this command the same key, then restart the server:\n\n  ${set("npm run dev")}\n  ${set(`npx ui-calling ${cli}`)}\n`;
+}
+
+/**
+ * What opens the dev routes of a server on this machine: a key only this user can read, made on the first run, in
+ * ~/.ui-calling/dev-key, or in the project's .ui-calling/dev-key where ~ can't be written (a sandbox, a container,
+ * CI). The server reads them in the same order (`dev-key.ts` in @ui-calling/server): UI_CALLING_DEV_KEY, the
+ * project's file (in the folder it runs in), then ~'s. The variable is for a server that sees neither: a container,
+ * another user.
  */
 function devKey() {
   // It travels in a header: printable characters, no spaces.
@@ -1111,33 +1133,48 @@ function devKey() {
   const fromEnv = process.env.UI_CALLING_DEV_KEY?.trim();
   if (fromEnv) {
     if (valid(fromEnv)) return fromEnv;
-    console.error("UI_CALLING_DEV_KEY needs 16 characters or more, without spaces or accents, the same value for your dev server and this command.");
+    console.error(`UI_CALLING_DEV_KEY needs 16 characters or more, without spaces or accents, the same value for your dev server and this command. ${sameKeyOnBoth()}`);
     process.exit(1);
   }
-  const file = join(homedir(), ".ui-calling", "dev-key");
   const stop = (why) => {
-    console.error(`${why} Or set UI_CALLING_DEV_KEY (16 characters or more) to the same value for your dev server and this command.`);
+    console.error(`${why}\n\n${sameKeyOnBoth()}`);
     process.exit(1);
   };
-  if (!isAbsolute(file)) stop("There's no home folder to keep this machine's dev key in (HOME is empty). Set it.");
-  const saved = () => {
+  const inHome = join(homedir(), ".ui-calling", "dev-key");
+  // Run in ~ itself (no package around it), the project's file is ~'s: one file, kept as ~'s. By real path: ~ can be
+  // a link (/var on macOS).
+  const real = (dir) => {
+    try {
+      return realpathSync(dir);
+    } catch {
+      return resolve(dir);
+    }
+  };
+  const inProject = isAbsolute(inHome) && real(root) === real(homedir()) ? undefined : join(root, ".ui-calling", "dev-key");
+  const saved = (file) => {
     let key;
     try {
       key = readFileSync(file, "utf8").trim();
     } catch (err) {
-      if (err.code === "ENOENT") return undefined;
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
       throw err;
     }
     // Never replaced here: another run may be using it, or writing it.
     if (!valid(key)) stop(`The dev key in ${file} is damaged. Delete that file and run this again.`);
+    if (process.platform === "win32") return key;
+    if (file === inProject) {
+      // A project's folder takes files from elsewhere (a commit, a copy, another user): only a file of its own (not a
+      // link to one, whose text may be public) that this user owns and alone can read is a key. The server checks too.
+      const st = lstatSync(file);
+      if (st.isSymbolicLink() || st.uid !== process.getuid() || st.mode & 0o077) stop(`The dev key in ${file} isn't only yours (it came with the project, or others can read it), so it opens nothing. Delete it and run this again.`);
+      return key;
+    }
     try {
-      if (process.platform !== "win32" && statSync(file).mode & 0o077) chmodSync(file, 0o600);
+      if (statSync(file).mode & 0o077) chmodSync(file, 0o600);
     } catch {} // not ours to change (a mount, another owner): the key still works
     return key;
   };
-  try {
-    const key = saved();
-    if (key) return key;
+  const create = (file) => {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     // Written aside, then linked into place, which fails if the file exists: of several first runs at once, one
     // wins, and all of them read its whole key.
@@ -1150,9 +1187,48 @@ function devKey() {
     } finally {
       rmSync(draft, { force: true });
     }
-    return saved() ?? stop(`This machine's dev key isn't in ${file} after saving it. Delete that file if it's a broken link.`);
+    return saved(file) ?? stop(`The dev key isn't in ${file} after saving it. Delete that file if it's a broken link.`);
+  };
+  // The project's key first, as on the server: once it's there, it's the one both use.
+  try {
+    const key = inProject && saved(inProject);
+    if (key) return key;
   } catch (err) {
-    stop(`Couldn't read or save this machine's dev key in ${file} (${err.code ?? err.message}). Check that folder and its permissions.`);
+    stop(`Couldn't read the dev key in ${inProject} (${err.code ?? err.message}). Check its permissions, or delete it.`);
+  }
+  let why = "HOME isn't set to a full path";
+  if (isAbsolute(inHome)) {
+    let key;
+    let readable = true;
+    try {
+      key = saved(inHome);
+    } catch (err) {
+      readable = false;
+      why = `${inHome} can't be read (${err.code ?? err.message})`;
+    }
+    if (key) return key;
+    if (readable) {
+      try {
+        return create(inHome);
+      } catch (err) {
+        why = `${inHome} can't be written (${err.code ?? err.message})`;
+      }
+    }
+  }
+  if (!inProject) stop(`Couldn't save a dev key: ${why}.`);
+  // A monorepo's root runs no server of its own: a key here would be read by none (each app reads its own folder).
+  if (isWorkspaceRoot(root)) stop(`Couldn't save a dev key: ${why}. ${shown(root)} is a monorepo root: run this in the app's folder, where its dev server runs, to keep the key there.`);
+  try {
+    // A key in the project must never be committed, even where init didn't write the .gitignore.
+    mkdirSync(dirname(inProject), { recursive: true, mode: 0o700 });
+    const ignore = join(dirname(inProject), ".gitignore");
+    const ignored = existsSync(ignore) ? readFileSync(ignore, "utf8") : "";
+    if (!/^(dev-key\*?|\*)$/m.test(ignored)) appendFileSync(ignore, `${ignored && !ignored.endsWith("\n") ? "\n" : ""}dev-key*\n`);
+    const key = create(inProject);
+    console.error(`Saved this project's dev key in ${shown(inProject)}: ${why}. Your dev server reads it there when it runs in ${root === process.cwd() ? "this folder" : shown(root)} (npm run dev does).`);
+    return key;
+  } catch (err) {
+    stop(`Couldn't save a dev key: ${why}, and ${inProject} can't be written either (${err.code ?? err.message}).`);
   }
 }
 
@@ -1197,7 +1273,8 @@ async function devCommand(which) {
     if (res.status === 403) {
       const { error } = await res.clone().json().catch(() => ({}));
       if (error === "dev_key_required") {
-        console.error(`Your dev server didn't accept this machine's dev key: it reads another one (it runs in a container or as another user, or it has UI_CALLING_DEV_KEY set). Set UI_CALLING_DEV_KEY (16 characters or more) to the same value for the server and this command, and restart the server.`);
+        // The key this run was given, if any: then it's the server that lacks it.
+        console.error(`Your dev server doesn't have this run's dev key: it reads another one, or none (it runs in a container, as another user or in another folder, it has UI_CALLING_DEV_KEY set, or the .ui-calling/dev-key where it runs isn't only yours). ${sameKeyOnBoth(process.env.UI_CALLING_DEV_KEY?.trim() || undefined)}`);
         process.exit(1);
       }
     }
