@@ -1,0 +1,118 @@
+# The adapters against the real providers and SDKs (UIC-176): scripts/test-live.ts, every night and by hand. Not on
+# PRs: it costs money and needs the keys, and a provider's bad night shouldn't block a merge. Twice per run: with the
+# lockfile's SDKs (what `npm test` uses) and with each SDK's @latest (what someone installing today gets).
+# A failed night opens a GitHub issue labelled live-adapters, or comments on the open one; a passing night closes it.
+name: Live adapters
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: live-adapters
+  cancel-in-progress: false
+
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        sdks: [lockfile, latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+        id: ci
+      # Every workspace's range moves to the latest version, so there's one copy of each SDK and the adapters run on it.
+      - name: Install each SDK's @latest
+        id: install
+        if: steps.ci.outcome == 'success' && matrix.sdks == 'latest'
+        run: |
+          set -o pipefail
+          { node scripts/latest-sdks.mjs && npm install --no-audit --no-fund; } 2>&1 | tee install.log
+      - name: Versions
+        if: ${{ !cancelled() }}
+        run: |
+          for p in @anthropic-ai/sdk ai @ai-sdk/anthropic openai @aws-sdk/client-bedrock-runtime @google/adk @modelcontextprotocol/sdk; do
+            echo "- \`$p@$(node -p "require('./node_modules/$p/package.json').version")\`"
+          done | tee versions.md >> "$GITHUB_STEP_SUMMARY"
+      # The adapters' types against these SDKs: the openai and bedrock adapters have no SDK dependency, so their
+      # shapes are checked here (scripts/test-live.ts passes them to the SDK's own types). Each step runs even when one
+      # before it failed, so one SDK's break doesn't hide the others' results.
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' && steps.install.outcome != 'failure' }}
+        run: |
+          set -o pipefail
+          npx tsc -p tsconfig.json 2>&1 | tee typecheck.log
+      - name: Adapters in process (adk, mcp, every adapter's shapes)
+        id: adapters
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' && steps.install.outcome != 'failure' }}
+        run: |
+          set -o pipefail
+          npx tsx -C ui-calling-source scripts/test-adapters.ts 2>&1 | tee adapters.log
+      - name: Live turns
+        id: live
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' && steps.install.outcome != 'failure' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # A repository variable picks another model without a change here.
+          ANTHROPIC_LIVE_MODEL: ${{ vars.ANTHROPIC_LIVE_MODEL }}
+          OPENAI_LIVE_MODEL: ${{ vars.OPENAI_LIVE_MODEL }}
+          # The scheduled run needs its keys: a secret that went missing fails, never reads as a passing night.
+          LIVE_REQUIRE: ${{ github.event_name == 'schedule' && 'ANTHROPIC_API_KEY,OPENAI_API_KEY' || '' }}
+          LIVE_REPORT: live-report.md
+        run: npx tsx -C ui-calling-source scripts/test-live.ts
+      - name: Report
+        if: always()
+        run: if [ -f live-report.md ]; then cat live-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Open or update the alert
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Live adapters failing (${{ matrix.sdks }} SDKs)"
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUTCOME_install: ${{ steps.install.outcome }}
+          OUTCOME_typecheck: ${{ steps.typecheck.outcome }}
+          OUTCOME_adapters: ${{ steps.adapters.outcome }}
+        run: |
+          {
+            echo "The nightly check with the **${{ matrix.sdks }}** SDKs failed. Run: $RUN"
+            echo
+            echo "**SDKs:**"
+            if [ -f versions.md ]; then cat versions.md; fi
+            echo
+            for step in install typecheck adapters; do
+              outcome_var="OUTCOME_$step"
+              if [ "${!outcome_var}" = "failure" ] && [ -f "$step.log" ]; then
+                echo "**$step** failed (last lines):"; echo '```'; tail -40 "$step.log"; echo '```'
+              fi
+            done
+            if [ -f live-report.md ]; then echo "**Live turns:**"; cat live-report.md; fi
+          } > alert.md
+          gh label create live-adapters --color d93f0b --description "The nightly live adapter check" --force --repo "$GITHUB_REPOSITORY"
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label live-adapters --state open --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number" | head -1)
+          if [ -n "$open" ]; then gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body-file alert.md
+          else gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label live-adapters --body-file alert.md; fi
+      - name: Close the alert
+        if: success() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Live adapters failing (${{ matrix.sdks }} SDKs)"
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label live-adapters --state open --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number" | head -1)
+          if [ -n "$open" ]; then gh issue close "$open" --repo "$GITHUB_REPOSITORY" --comment "Passing again: $RUN"; fi

@@ -1288,6 +1288,21 @@ Not frozen, and growing: blocks and parts (`ui-calling add`), the `new` template
 - **What you can rely on:** they build only on `@ui-calling/core`'s public methods and types, never its internals, so your surfaces and contracts don't change when an experimental package does. If you depend on one, pin its version exactly. They leave experimental once they've held still for a few releases and someone besides the maintainer uses them.
 - The npm packages carry the `experimental` keyword, and each README says so at the top.
 
+### Tested SDK versions
+
+Each adapter is tested with the SDK below. `npm test` runs every adapter in process with these versions. Every night `scripts/test-live.ts` runs what the last column says, and the night runs everything again with each SDK's `@latest`, so a release that breaks an adapter shows up before you upgrade. A failed night opens a GitHub issue labelled `live-adapters`, with the SDK versions, the step that failed and its error.
+
+<!-- sdk-versions: made by scripts/sdk-versions.ts --update -->
+| Adapter | SDK | Accepts | Tested with | How |
+|---|---|---|---|---|
+| `@ui-calling/anthropic` | `@anthropic-ai/sdk` | `>=1.0.0` | `1.13.0` | A real turn on the Anthropic API, nightly |
+| `@ui-calling/ai-sdk` | `ai` | `>=6.0.0` | `7.0.181` | A real turn on the Anthropic API (`@ai-sdk/anthropic`), nightly |
+| `@ui-calling/openai` | `openai` | Any: no SDK dependency | `7.77.0` | A real turn on the Responses API, nightly; the SDK's types at typecheck |
+| `@ui-calling/bedrock` | `@aws-sdk/client-bedrock-runtime` | Any: no SDK dependency | `3.1192.0` | The real SDK builds and serializes the Converse request (no AWS call); its types at typecheck |
+| `@ui-calling/adk` | `@google/adk` | `>=2.5.0` | `2.5.0` | The real runner, with a fake model |
+| `@ui-calling/mcp` | `@modelcontextprotocol/sdk` | `>=1.20.0` | `1.32.2` | A real client over stdio, in another process |
+<!-- /sdk-versions -->
+
 ## API reference
 
 ### `createUiCalling(options)`
