@@ -71,10 +71,12 @@ async function liveCall(cwd, env, port) {
  * IDE); `INT`, `TERM`, `KILL`: that signal to Vite alone (kill -INT, an IDE's stop button, kill -9).
  */
 async function stopVite(cwd, how, { restart = false } = {}) {
-  const vite = spawn(process.execPath, [join(root, "node_modules/vite/bin/vite.js"), "--port", "0", "--clearScreen", "false"], { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
-  let out = "";
-  vite.stdout.on("data", (d) => (out += d));
-  vite.stderr.on("data", (d) => (out += d));
+  const vite = spawn(process.execPath, [join(root, "node_modules/vite/bin/vite.js"), "--port", "0", "--clearScreen", "false"], { cwd, env: { ...process.env, NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  // Without colors: in CI, Vite colors its output anyway, and "Local:" comes with escape codes inside.
+  let raw = "";
+  vite.stdout.on("data", (d) => (raw += d));
+  vite.stderr.on("data", (d) => (raw += d));
+  const text = () => raw.replace(/\x1b\[[0-9;]*m/g, "");
   const exited = new Promise((resolve) => vite.on("exit", (code, signal) => resolve(code ?? signal)));
   const alive = (pid) => {
     try {
@@ -87,7 +89,7 @@ async function stopVite(cwd, how, { restart = false } = {}) {
   // Everything Vite started (the API and whatever runs it), while Vite is still their parent.
   const descendants = () => {
     const children = new Map();
-    for (const line of execFileSync("ps", ["-axo", "pid=,ppid="]).toString().trim().split("\n")) {
+    for (const line of execFileSync("ps", ["-A", "-o", "pid=,ppid="]).toString().trim().split("\n")) {
       const [pid, ppid] = line.trim().split(/\s+/).map(Number);
       children.set(ppid, [...(children.get(ppid) ?? []), pid]);
     }
@@ -97,14 +99,14 @@ async function stopVite(cwd, how, { restart = false } = {}) {
   };
   let pids = [];
   try {
-    for (const start = Date.now(); !/API pid \d+/.test(out) || !/Local:/.test(out); await new Promise((r) => setTimeout(r, 50))) {
+    for (const start = Date.now(); !/API pid \d+/.test(text()) || !/Local:/.test(text()); await new Promise((r) => setTimeout(r, 50))) {
       if (Date.now() - start > 20_000) {
         pids = descendants();
-        assert.fail(`vite (${how}): no API after 20 s\n${out}`);
+        assert.fail(`vite (${how}): no API after 20 s\n${text()}`);
       }
     }
     pids = descendants();
-    const server = Number(out.match(/API pid (\d+)/)[1]);
+    const server = Number(text().match(/API pid (\d+)/)[1]);
     assert.ok(pids.includes(server), `vite (${how}): the API runs under Vite`);
     if (restart) {
       // Two config changes in a row (a double save) restart Vite twice: the old API stops, then the last one starts
@@ -113,14 +115,14 @@ async function stopVite(cwd, how, { restart = false } = {}) {
         writeFileSync(join(cwd, "vite.config.ts"), `${readFileSync(join(cwd, "vite.config.ts"), "utf8")}\n`);
         await new Promise((r) => setTimeout(r, 100));
       }
-      for (const start = Date.now(); (out.match(/API pid \d+/g) ?? []).length < 2; await new Promise((r) => setTimeout(r, 50))) {
-        if (Date.now() - start > 20_000) assert.fail(`vite (${how}): no new API after a config change\n${out}`);
+      for (const start = Date.now(); (text().match(/API pid \d+/g) ?? []).length < 2; await new Promise((r) => setTimeout(r, 50))) {
+        if (Date.now() - start > 20_000) assert.fail(`vite (${how}): no new API after a config change\n${text()}`);
       }
       await new Promise((r) => setTimeout(r, 1_500)); // the second restart, if it waits for the first
-      assert.deepEqual(pids.filter(alive), [], `vite (${how}): the old API still runs after the restart\n${out}`);
-      assert.doesNotMatch(out, /EADDRINUSE/, `vite (${how}): a new API started before the old one let go of its port\n${out}`);
-      const port = out.match(/API pid \d+ under \d+ on (\d+)/)[1];
-      assert.equal(await fetch(`http://localhost:${port}`).then((r) => r.text(), (e) => e.message), "ok", `vite (${how}): no API after the restarts\n${out}`);
+      assert.deepEqual(pids.filter(alive), [], `vite (${how}): the old API still runs after the restart\n${text()}`);
+      assert.doesNotMatch(text(), /EADDRINUSE/, `vite (${how}): a new API started before the old one let go of its port\n${text()}`);
+      const port = text().match(/API pid \d+ under \d+ on (\d+)/)[1];
+      assert.equal(await fetch(`http://localhost:${port}`).then((r) => r.text(), (e) => e.message), "ok", `vite (${how}): no API after the restarts\n${text()}`);
       pids = descendants();
     }
     const [, group, sig] = how.match(/^(group-)?(\w+)$/);
@@ -129,7 +131,7 @@ async function stopVite(cwd, how, { restart = false } = {}) {
     // tsx watch waits up to 5 s for the server before it forces it.
     for (const start = Date.now(); pids.some(alive) && Date.now() - start < 7_000; ) await new Promise((r) => setTimeout(r, 50));
     await new Promise((r) => setTimeout(r, 100)); // the last lines still in the pipe
-    return { out, code, left: pids.filter(alive) };
+    return { out: text(), code, left: pids.filter(alive) };
   } finally {
     for (const pid of [-vite.pid, ...pids.filter(alive)]) {
       try {
