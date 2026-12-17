@@ -123,7 +123,7 @@ No API key? A scripted agent runs the same loop. Options, resets and running it 
 
 ## Get started
 
-Install the packages and the adapter for your agent SDK (here Anthropic's), then set it up in your app and generate your first screen. `init` prints anything else your framework needs.
+Install the packages and the adapter for your agent SDK (here Anthropic's), then set it up in your app and generate your first screen. `init` installs anything else your framework needs (`--no-install` only prints it).
 
 ```bash
 npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite @ui-calling/anthropic ui-calling zod

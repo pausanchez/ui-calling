@@ -2,9 +2,9 @@
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const tmp = join(root, ".tmp-cli-test");
@@ -145,6 +145,175 @@ for (const f of readdirSync(join(root, "packages/server/src"))) {
     }
   }
   console.log(`ok         FEATURES.md: ${sections.length} capabilities, ${want.length} exports, methods and options each listed once, every source file and recipe linked`);
+}
+
+// init installs what's missing (UIC-185) with the project's package manager. Every init here runs one of these
+// instead of the real one: it prints what it was asked to do, in which folder, and fails when FAKE_PM_FAIL is set.
+const fakePm = join(tmp, ".fake-pm");
+const lastInstall = () => readFileSync(join(fakePm, "log"), "utf8").trim().split("\n").at(-1);
+mkdirSync(fakePm, { recursive: true });
+for (const name of ["npm", "pnpm", "yarn", "bun"]) {
+  const file = join(fakePm, name);
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node\nconst args = process.argv.slice(2).join(" ");\nconsole.log("[fake ${name}] " + args);\nprocess.getBuiltinModule("node:fs").appendFileSync(${JSON.stringify(join(fakePm, "log"))}, "${name} " + args + " | " + process.cwd() + "\\n");\nif (process.env.FAKE_PM_FAIL) process.exit(1);\n`,
+  );
+  chmodSync(file, 0o755);
+}
+process.env.PATH = `${fakePm}${delimiter}${process.env.PATH}`;
+// On CI init doesn't install unless --install (UIC-185): these runs act as a laptop's, and the CI case is checked below.
+delete process.env.CI;
+{
+  const viteApp = (name, extra = {}) =>
+    project(name, { scripts: { dev: "vite" }, dependencies: { react: "19", "react-dom": "19" }, devDependencies: { vite: "7", "@vitejs/plugin-react": "5", tailwindcss: "4", "@tailwindcss/vite": "4", typescript: "5" }, ...extra }, ["src"], {
+      "tsconfig.json": "{}\n",
+      "src/index.css": '@import "tailwindcss";\n',
+    });
+  // A fresh app: one install of the dependencies, in this folder. npm here because the repo around these projects is an
+  // npm workspace; npm when nothing says otherwise is checked outside it, below.
+  const app = viteApp("install-npm");
+  const out = run(app, "init");
+  assert.match(out, /\[fake npm\] install @ui-calling\/core @ui-calling\/server @ui-calling\/react @ui-calling\/sqlite zod hono@\^5 @hono\/node-server tsx\n/);
+  assert.equal(lastInstall(), `npm install @ui-calling/core @ui-calling/server @ui-calling/react @ui-calling/sqlite zod hono@^5 @hono/node-server tsx | ${app}`);
+  assert.doesNotMatch(out, /Next:\n {2}1\. npm install/, "nothing left to install by hand");
+  assert.match(out, /Done: [^\n]*installed @ui-calling\/core/);
+  // Again with everything listed: nothing to install.
+  const pkg = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+  for (const d of ["@ui-calling/core", "@ui-calling/server", "@ui-calling/react", "@ui-calling/sqlite", "zod", "hono", "@hono/node-server", "tsx"]) pkg.dependencies[d] = "*";
+  writeFileSync(join(app, "package.json"), JSON.stringify(pkg));
+  assert.doesNotMatch(run(app, "init"), /\[fake /);
+
+  // --no-install: today's behaviour, the command printed and nothing run.
+  const printed = run(viteApp("install-no-install"), "init", "--no-install");
+  assert.doesNotMatch(printed, /\[fake /);
+  assert.match(printed, /Next:\n {2}1\. npm install @ui-calling\/core /);
+
+  // The lockfile names the manager, also a workspace's at its root; packageManager too. The install runs in the app.
+  const ws = project("install-pnpm-ws", { name: "root", private: true }, [], { "pnpm-workspace.yaml": "packages:\n  - apps/*\n", "pnpm-lock.yaml": "" });
+  mkdirSync(join(ws, "apps"));
+  const member = join(ws, "apps/web");
+  renameSync(viteApp("install-pnpm-member"), member);
+  assert.match(run(member, "init"), /\[fake pnpm\] add @ui-calling\/core /);
+  assert.match(lastInstall(), new RegExp(`^pnpm add @ui-calling/core .* \\| ${member}$`), "in the app, not the workspace root");
+  assert.match(run(viteApp("install-yarn", { packageManager: "yarn@4.5.0" }), "init"), /\[fake yarn\] add @ui-calling\/core /);
+  assert.match(run(viteApp("install-bun", {}), "init"), /\[fake npm\] install /);
+  writeFileSync(join(tmp, "install-bun", "bun.lock"), "");
+  assert.match(run(join(tmp, "install-bun"), "init"), /\[fake bun\] add @ui-calling\/core /);
+
+  // The manager fails (no network): the command to run by hand, and an exit code that says it.
+  let failed;
+  try {
+    execFileSync("node", [cli, "init"], { cwd: viteApp("install-fails"), stdio: "pipe", env: { ...process.env, FAKE_PM_FAIL: "1" } });
+  } catch (e) {
+    failed = e;
+  }
+  assert.ok(failed, "init exits with an error when the install fails");
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr.toString(), /The install failed[^\n]*\n\s*npm install @ui-calling\/core /);
+  assert.ok(existsSync(join(tmp, "install-fails", "ui-calling.json")), "the files are written before the install");
+
+  // A pnpm monorepo whose root has vite too (an app at the root): the member still installs with pnpm, in its folder.
+  const viteRoot = project("install-pnpm-vite-root", { private: true, devDependencies: { vite: "7" } }, ["apps"], { "pnpm-workspace.yaml": "packages:\n  - apps/*\n" });
+  const viteMember = join(viteRoot, "apps/web");
+  renameSync(viteApp("install-pnpm-vite-member"), viteMember);
+  run(viteMember, "init");
+  assert.match(lastInstall(), new RegExp(`^pnpm add @ui-calling/core .* \\| ${viteMember}$`));
+  // That root is the app: pnpm refuses to add to a workspace root without -w, Yarn 1 without -W.
+  writeFileSync(join(viteRoot, "pnpm-lock.yaml"), "");
+  writeFileSync(join(viteRoot, "package.json"), JSON.stringify({ private: true, scripts: { dev: "vite" }, devDependencies: { vite: "7", "@vitejs/plugin-react": "5", tailwindcss: "4", "@tailwindcss/vite": "4" } }));
+  assert.match(run(viteRoot, "init"), /\[fake pnpm\] add -w @ui-calling\/core /);
+  const yarnRoot = viteApp("install-yarn-root", { workspaces: ["packages/*"] });
+  writeFileSync(join(yarnRoot, "yarn.lock"), "");
+  assert.match(run(yarnRoot, "init"), /\[fake yarn\] add -W @ui-calling\/core /);
+  writeFileSync(join(yarnRoot, ".yarnrc.yml"), "nodeLinker: node-modules\n");
+  assert.match(run(yarnRoot, "init"), /\[fake yarn\] add @ui-calling\/core /, "Yarn 2+ has no -W");
+
+  // On CI (a pipeline that ran init before this changed nothing in package.json): printed, unless --install.
+  const onCi = (dir, ...args) => execFileSync("node", [cli, "init", ...args], { cwd: dir, stdio: "pipe", env: { ...process.env, CI: "true" } }).toString();
+  const ciOut = onCi(viteApp("install-ci"));
+  assert.doesNotMatch(ciOut, /\[fake /);
+  assert.match(ciOut, /Not installing: CI is set \(--install installs anyway\)\.[\s\S]*Next:\n {2}1\. npm install @ui-calling\/core /);
+  assert.match(onCi(viteApp("install-ci-forced"), "--install"), /\[fake npm\] install @ui-calling\/core /);
+
+  // The lockfile names a manager this machine doesn't have: said so, not "offline".
+  let missingPm;
+  const noPm = viteApp("install-no-pnpm");
+  writeFileSync(join(noPm, "pnpm-lock.yaml"), "");
+  try {
+    execFileSync(process.execPath, [cli, "init"], { cwd: noPm, stdio: "pipe", env: { ...process.env, PATH: join(tmp, "install-no-pnpm", "src") } });
+  } catch (e) {
+    missingPm = e;
+  }
+  assert.equal(missingPm?.status, 1);
+  assert.match(missingPm.stderr.toString(), /pnpm isn't installed here \(corepack enable, or install it\)\. Run it yourself[^\n]*\n {2}pnpm add @ui-calling\/core /);
+
+  // Outside any workspace and lockfile: the manager running the command (pnpm dlx), else npm.
+  const alone = mkdtempSync(join(tmpdir(), "ui-calling-install-"));
+  try {
+    writeFileSync(join(alone, "package.json"), JSON.stringify({ devDependencies: { vite: "7" } }));
+    const outside = (agent) => execFileSync("node", [cli, "init", "--force"], { cwd: alone, stdio: "pipe", env: { ...process.env, npm_config_user_agent: agent } }).toString();
+    assert.match(outside("pnpm/9.12.0 npm/? node/v24.6.0 darwin arm64"), /\[fake pnpm\] add @ui-calling\/core /);
+    assert.match(outside(""), /\[fake npm\] install @ui-calling\/core /);
+  } finally {
+    rmSync(alone, { recursive: true, force: true });
+  }
+  // Out of the repo, where nothing up the folders provides anything.
+  const away = mkdtempSync(join(tmpdir(), "ui-calling-install-"));
+  const npmAgent = { ...process.env, npm_config_user_agent: "npm/11.0.0 node/v24.6.0 darwin arm64" };
+  const initAway = (dir, args = [], env = {}) => execFileSync("node", [cli, "init", ...args], { cwd: dir, stdio: "pipe", env: { ...npmAgent, ...env } }).toString();
+  try {
+    // A lockfile in a folder that isn't a workspace (the repo this app was created in, a stray one in ~): not the app's.
+    writeFileSync(join(away, "yarn.lock"), "");
+    const nested = join(away, "examples", "app");
+    mkdirSync(join(nested, "src"), { recursive: true });
+    writeFileSync(join(nested, "package.json"), JSON.stringify({ scripts: { dev: "vite" }, devDependencies: { vite: "7" } }));
+    writeFileSync(join(nested, "src/index.css"), ":root {}\n");
+    assert.match(initAway(nested, ["--no-install"]), /Next:\n {2}1\. npm install @ui-calling\/core [^\n]*\btailwindcss @tailwindcss\/vite\b/);
+    // That init set Tailwind up and installed nothing: again, the install still has Tailwind (the CSS imports it now).
+    assert.match(initAway(nested), /\[fake npm\] install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
+    // A root above with Tailwind 3 only: the app still gets the v4 plugin, the one thing found nowhere.
+    const v3 = join(away, "v3");
+    mkdirSync(join(v3, "node_modules", "tailwindcss"), { recursive: true });
+    writeFileSync(join(v3, "node_modules", "tailwindcss", "package.json"), JSON.stringify({ name: "tailwindcss", version: "3.4.0" }));
+    const v3app = join(v3, "app");
+    mkdirSync(join(v3app, "src"), { recursive: true });
+    writeFileSync(join(v3app, "package.json"), JSON.stringify({ scripts: { dev: "vite" }, devDependencies: { vite: "7" } }));
+    writeFileSync(join(v3app, "src/index.css"), '@import "tailwindcss";\n');
+    assert.match(initAway(v3app), /\[fake npm\] install [^\n]* @tailwindcss\/vite\n/);
+    // After a failed install, the next one (the types) isn't tried: both are left to run by hand.
+    const typed = join(away, "typed");
+    mkdirSync(typed);
+    writeFileSync(join(typed, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(typed, "tsconfig.json"), "{}\n");
+    const before = readFileSync(join(fakePm, "log"), "utf8").split("\n").length;
+    let typedFail;
+    try {
+      initAway(typed, ["--framework", "other"], { FAKE_PM_FAIL: "1" });
+    } catch (e) {
+      typedFail = e;
+    }
+    assert.equal(typedFail?.status, 1);
+    assert.equal(readFileSync(join(fakePm, "log"), "utf8").split("\n").length, before + 1, "one install tried");
+    assert.match(typedFail.stderr.toString(), /\n {2}npm install @ui-calling\/core [^\n]*\n {2}npm install -D @types\/node @types\/react @types\/react-dom\n/);
+    // Postgres: pg with the dependencies, its types with the development ones.
+    const pgAway = join(away, "pg");
+    mkdirSync(pgAway);
+    writeFileSync(join(pgAway, "package.json"), JSON.stringify({ type: "module" }));
+    assert.match(initAway(pgAway, ["--framework", "other", "--store", "postgres"]), /\[fake npm\] install [^\n]* pg zod\n[\s\S]*\[fake npm\] install -D @types\/pg\n/);
+  } finally {
+    rmSync(away, { recursive: true, force: true });
+  }
+
+  // A monorepo root that init was forced into: not the app's package, so nothing is installed there.
+  const forcedRoot = project("install-forced-root", { private: true, workspaces: ["apps/*"], devDependencies: { typescript: "5" } }, [], { "tsconfig.json": "{}\n" });
+  const forcedOut = run(forcedRoot, "init", "--force", "--framework", "other");
+  assert.doesNotMatch(forcedOut, /\[fake /);
+  assert.match(forcedOut, /a monorepo root[^\n]*install them yourself/);
+  assert.match(forcedOut, /npm install @ui-calling\/core /);
+  // A forced pnpm root: the printed command is for the app's folder, so no -w.
+  const forcedPnpm = project("install-forced-pnpm-root", { private: true }, [], { "pnpm-workspace.yaml": "packages:\n  - apps/*\n", "pnpm-lock.yaml": "" });
+  assert.match(run(forcedPnpm, "init", "--force", "--framework", "other"), /Next:\n {2}1\. pnpm add @ui-calling\/core /);
+  console.log("ok         init installs what's missing with the project's package manager; --no-install prints it");
 }
 
 try {
@@ -420,8 +589,9 @@ try {
     assert.match(out, /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
     assert.match(out, /Tailwind CSS v4 set up for the screens \(vite\.config\.ts, src\/index\.css\)/);
     assert.doesNotMatch(out, /Import the design tokens after Tailwind/, "no manual step left");
-    // Again, before installing: nothing twice, and the install line still has Tailwind (the CSS imports it already).
-    assert.match(run(bare, "init"), /npm install [^\n]*\btailwindcss @tailwindcss\/vite\b/);
+    // Again: nothing twice. The CSS imports Tailwind already and this repo's root provides it, as a workspace root
+    // would: no second copy in the app (UIC-185).
+    assert.doesNotMatch(run(bare, "init"), /install [^\n]*\btailwindcss\b/);
     assert.equal(read("init-vite-no-tailwind", "vite.config.ts").match(/tailwindcss\(\)/g).length, 1);
     assert.equal(read("init-vite-no-tailwind", "src/index.css").match(/@import "tailwindcss"/g).length, 1);
 
@@ -616,7 +786,9 @@ try {
   assert.match(pgOut, /UI_CALLING_PAGE_TITLE/, "the hint doesn't depend on the store");
   assert.match(read("init-next-postgres", "ui-calling/store.ts"), /export const store = postgresStore\(pool\)/);
   assert.match(pgOut, /DATABASE_URL/);
-  assert.match(pgOut, /npm install [^\n]* pg @types\/pg/);
+  // pg's types are for development, and here the repo's node_modules has them, as a workspace root would.
+  assert.match(pgOut, /npm install [^\n]* pg\b(?![^\n]*@types)/);
+  assert.doesNotMatch(pgOut, /@types\/pg/);
   assert.doesNotMatch(pgOut, /@ui-calling\/sqlite/);
   assert.equal(JSON.parse(read("init-next-postgres", "ui-calling.json")).store, "postgres");
   run(pgApp, "new", "intake", "--template", "steps");
@@ -859,7 +1031,9 @@ try {
   try {
     writeFileSync(join(outside, "package.json"), JSON.stringify({ type: "module", dependencies: { react: "19" } }));
     writeFileSync(join(outside, "tsconfig.json"), '{\n  "compilerOptions": {\n    "module": "nodenext",\n    "types": [],\n    "jsx": "react-jsx"\n  }\n}\n');
-    assert.match(run(outside, "init", "--framework", "other"), /npm install -D @types\/node @types\/react @types\/react-dom\n/);
+    // npm_config_user_agent pinned: run by \`pnpm test\`, init would rightly say pnpm here.
+    const outsideOut = execFileSync("node", [cli, "init", "--framework", "other"], { cwd: outside, stdio: "pipe", env: { ...process.env, npm_config_user_agent: "npm/11.0.0" } }).toString();
+    assert.match(outsideOut, /npm install -D @types\/node @types\/react @types\/react-dom\n/);
   } finally {
     rmSync(outside, { recursive: true, force: true });
   }
