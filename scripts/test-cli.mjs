@@ -955,7 +955,22 @@ try {
     const notes = (dir) => readFileSync(join(root, "packages", dir, "README.md"), "utf8").match(/^## Before production\n[\s\S]*?(?=\n\*\*Preview\*\*)/m)?.[0];
     assert.ok(notes("core"), "packages/core/README.md has a ## Before production section");
     assert.equal(notes("cli"), notes("core"), "packages/cli/README.md and packages/core/README.md have the same ## Before production section");
-    console.log("checked    npm READMEs: cli and core, absolute links to the GIF, demo, quickstart, guarantees and repo");
+    // The preview notice (UIC-184): the same words on GitHub and on both npm pages, starting with what's already firm,
+    // and from npm one click to what's left before stable and to the release notes.
+    const notice = (file) => readFileSync(join(root, file), "utf8").match(/^\*\*Preview\b.*$/m)?.[0];
+    const words = (line) => line?.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+    for (const file of ["README.md", "packages/core/README.md", "packages/cli/README.md"]) {
+      assert.ok(notice(file), `${file} has a **Preview** notice`);
+      assert.equal(words(notice(file)), words(notice("README.md")), `${file}'s preview notice says what README.md's does`);
+      assert.doesNotMatch(notice(file), /not ready for production/i, `${file}'s preview notice leads with what's firm`);
+    }
+    for (const dir of ["cli", "core"]) {
+      const line = notice(`packages/${dir}/README.md`);
+      assert.ok(line.includes(`${repo}/blob/main/ROADMAP.md#toward-010-stable`), `packages/${dir}/README.md links to what's left before stable`);
+      assert.ok(line.includes(`${repo}/releases`), `packages/${dir}/README.md links to the release notes`);
+    }
+    assert.match(readFileSync(join(root, "ROADMAP.md"), "utf8"), /^## Toward 0\.1\.0 \(stable\)$/m, "ROADMAP.md keeps the heading the notice links to");
+    console.log("checked    npm READMEs: cli and core, absolute links to the GIF, demo, quickstart, guarantees and repo; one preview notice");
   }
 
   // Docs landing (UIC-77): the site builds, the home page has the landing and its script, and the SDK tabs (each
