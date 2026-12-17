@@ -192,5 +192,5 @@ Each entry has, in this order:
 - **Promise:** the demo runs every pattern end to end (simulated WhatsApp, scripted or real agent); the try page is the public demo on the published packages.
 - **Code:** [demo server](apps/demo/server/app.ts), [agent.ts](apps/demo/server/agent.ts), [examples/try](examples/try/package.json)
 - **API:** none
-- **Tests:** the demo's [smoke.ts](apps/demo/server/smoke.ts) and [plan-check.ts](apps/demo/server/plan-check.ts), [e2e](e2e/demo.ts), CI's `try-demo` job
-- **Crosses:** [CLI, registry and templates](#cli-registry-and-templates) (blocks copied into the demo), [Waking the agent and what it reads](#waking-the-agent-and-what-it-reads)
+- **Tests:** the demo's [smoke.ts](apps/demo/server/smoke.ts), [plan-check.ts](apps/demo/server/plan-check.ts) and [claude-check.ts](apps/demo/server/claude-check.ts) (the Claude loop on a simulated model: every link it opened reaches the chat, UIC-111), [e2e](e2e/demo.ts), CI's `try-demo` job
+- **Crosses:** [CLI, registry and templates](#cli-registry-and-templates) (blocks copied into the demo), [Waking the agent and what it reads](#waking-the-agent-and-what-it-reads), [Agent SDK adapters](#agent-sdk-adapters) (the Claude loop reads `run.link` and `run.silent` from `anthropicToolResult`), [WhatsApp](#whatsapp) (one button per message: a turn that opened two screens sends two, in order)
