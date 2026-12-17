@@ -1057,9 +1057,10 @@ export function userText(text: string): string {
  * What a woken turn adds after the events. Without it many models stayed silent even when an action had failed;
  * with it, they reply to failures, problems and stopped flows and stay quiet after a success the screen showed.
  * Errors and abandons are the runtime's own events, so for those it says outright to reply: the general rule
- * alone still left some models silent. With `confirmSuccess` (chat only), a finished success gets a one-sentence
- * confirmation with its reference instead of silence: where the chat is the user's record (WhatsApp), a screen they
- * closed leaves them no proof otherwise.
+ * alone still left some models silent. Not for an abandon they came back from and finished after in the
+ * same batch: then it says the stop is behind them. With `confirmSuccess` (chat only), a finished success gets a
+ * one-sentence confirmation with its reference instead of silence: where the chat is the user's record (WhatsApp),
+ * a screen they closed leaves them no proof otherwise.
  */
 function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; confirmSuccess?: boolean }, seesImages = false) {
   const channel = opts.channel ?? "chat";
@@ -1071,9 +1072,26 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
     return e.type === "error" && !e.wake && (action === "upload" || action?.startsWith("upload:") === true);
   };
   // An abandon found long after it happened (`late`, recorded without waking) is old news: it doesn't call for a reply.
-  const abandonedNow = (e: UiEvent) => e.type === "abandoned" && !(e.payload as { late?: boolean }).late;
+  // Nor one they came back from and finished in the same batch: an event that wakes the agent, or the screen closing,
+  // on that link after it (UIC-181). Leaving afterwards changes nothing: that's going back to the chat. Only a finish:
+  // a glance at the tab or a quiet step don't wake anyone once they wander off again, and a screen stays abandoned,
+  // so this reply would be the abandon's only follow-up. A finish recorded quietly past `maxWakesPerMinute` doesn't
+  // count either: the reply stays, the safe side.
+  const carriedOn = (abandoned: UiEvent) =>
+    events
+      .slice(events.indexOf(abandoned) + 1)
+      .some((e) => e.sessionId === abandoned.sessionId && ((e.kind === "domain" && e.wake) || e.type === "completed"));
+  const abandonedLater = (e: UiEvent) => e.type === "abandoned" && !(e.payload as { late?: boolean }).late;
+  const abandonedNow = (e: UiEvent) => abandonedLater(e) && !carriedOn(e);
   const mustReply = events.some((e) => (e.type === "error" && !quietUpload(e)) || abandonedNow(e));
   const must = mustReply ? `An action failed or they stopped before finishing: reply to them this turn, don't call ${STAY_SILENT}. ` : "";
+  // The `abandoned` line is still above: say outright that it's behind them, or the rule on stopping still applies.
+  // Neutral on replying: the rules after it decide that from what they did since. Named by surface, as the event
+  // lines are, when another screen's stop in the same batch still needs its reply.
+  const behind = [...new Set(events.filter((e) => abandonedLater(e) && carriedOn(e)).map((e) => e.surface))];
+  const back = behind.length
+    ? `They came back to ${behind.map((s) => `[${s}]`).join(", ")} after it reported they stopped, and finished there: that stop is behind them. Go by what they did since, with the rules below. `
+    : "";
   // Woken by the link opening (`wakeOnOpen`), and they haven't done anything on it yet: no step taken while the turn
   // waited, nor a submit recorded quietly past `maxWakesPerMinute`. Nor when they left it again ("opened, left" isn't
   // "you have it open") or it closed (`completed`). Judged per link: a quiet step or a `left` from another link in
@@ -1104,6 +1122,7 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
         ? "what you write is spoken aloud once they're quiet and you've finished what you're saying now: it doesn't replace any of it. "
         : "what you write is spoken aloud as soon as they're quiet, and replaces what you hadn't finished saying. ") +
       must +
+      back +
       // The open is for the agent to know they have it: an acknowledgement, not a walk through the screen, which
       // would repeat what it's saying or land when the caller should be answering.
       (justOpened
@@ -1149,6 +1168,7 @@ function wokenGuidance(events: UiEvent[], opts: { channel?: "chat" | "voice"; co
   return (
     "The user hasn't written anything new; the screens reported the events above. " +
     must +
+    back +
     reply +
     // A reply is already required when `must` is set: no stay_silent sentence to contradict it.
     (opts.confirmSuccess ? (must ? confirm : confirmOrSilent) : `Otherwise, if the screen already showed them a successful outcome, call ${STAY_SILENT}. `) +
