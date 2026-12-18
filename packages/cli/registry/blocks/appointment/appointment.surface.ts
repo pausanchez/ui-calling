@@ -22,6 +22,8 @@ export const appointment = defineSurface({
     timeZone: z.string(),
     days: z.array(z.object({ date: z.string(), slots: z.array(z.object({ id: slotId, time: z.string() })) })),
     booking: z.object({ reference: z.string(), slotId, date: z.string(), time: z.string() }).nullable(),
+    /** Made-up data, like the block's example server: the screen says so, and so does what the agent reads. Leave it out for a real calendar. */
+    sample: z.boolean().optional(),
   }),
   events: {
     book: event(z.object({ slot_id: slotId }), {
