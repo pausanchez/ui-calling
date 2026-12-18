@@ -2,7 +2,7 @@
 // Layouts deliberately differ in depth: an import path that's only right by accident fails here.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
@@ -392,6 +392,107 @@ delete process.env.CI;
   const forcedPnpm = project("install-forced-pnpm-root", { private: true }, [], { "pnpm-workspace.yaml": "packages:\n  - apps/*\n", "pnpm-lock.yaml": "" });
   assert.match(run(forcedPnpm, "init", "--force", "--framework", "other"), /Next:\n {2}1\. pnpm add @ui-calling\/core /);
   console.log("ok         init installs what's missing with the project's package manager; --no-install prints it");
+}
+
+// add installs what a block needs and the app lacks (UIC-191), the way init does: nothing at all when it's all there.
+// Out of the repo, whose node_modules would provide every @ui-calling package.
+{
+  const away = realpathSync(mkdtempSync(join(tmpdir(), "ui-calling-add-")));
+  const npmAgent = { ...process.env, npm_config_user_agent: "npm/11.0.0 node/v24.6.0 darwin arm64" };
+  const addThese = (dir, names, args = [], env = {}) => execFileSync("node", [cli, "add", ...names, ...args], { cwd: dir, stdio: "pipe", env: { ...npmAgent, ...env } }).toString();
+  const addIn = (dir, args = [], env = {}) => addThese(dir, ["appointment"], args, env);
+  const addFails = (dir, args = [], env = {}) => {
+    try {
+      addIn(dir, args, env);
+    } catch (e) {
+      return e;
+    }
+    assert.fail("expected add to fail");
+  };
+  const app = (name, pkg, files = {}) => {
+    const dir = join(away, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    for (const [f, s] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), s);
+    }
+    return dir;
+  };
+  const logLines = () => readFileSync(join(fakePm, "log"), "utf8").split("\n").length;
+  try {
+    // What init leaves: everything listed. Nothing said about dependencies, nothing run.
+    const full = app("full", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } });
+    const before = logLines();
+    const fullOut = addIn(full);
+    assert.doesNotMatch(fullOut, /Make sure|install/i, "nothing to install, nothing said");
+    assert.equal(logLines(), before, "no install run");
+    // In node_modules without being listed (a zod some other package hoisted, maybe zod 3): the contracts import it, so
+    // like init, add wants it in the app's package.json.
+    const hoisted = app("hoisted", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }, { "node_modules/zod/package.json": '{"name":"zod","version":"3.23.0"}' });
+    assert.match(addIn(hoisted), /\[fake npm\] install zod\n[\s\S]*Installed zod with npm\./);
+    // Listed by the workspace root above: how a monorepo shares them, installed or not yet (a fresh clone). Nothing to install.
+    const shared = app("shared", { private: true, workspaces: ["apps/*"], dependencies: { zod: "*" } }, { "apps/web/package.json": JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }) });
+    assert.doesNotMatch(addIn(join(shared, "apps/web")), /install/i);
+    // Several blocks and parts: what they need, once.
+    const empty = app("empty", { private: true });
+    assert.match(addThese(empty, ["appointment", "order-status", "photo-picker", "step-bar"]), /\[fake npm\] install @ui-calling\/core @ui-calling\/react zod\n/);
+    // No package.json at all, or --dir to a folder no package is above: nothing to add them to (not the app add ran
+    // in, whose node_modules those files would never see), so the command.
+    const bare = join(away, "bare");
+    mkdirSync(bare);
+    const noPackage = /Not installing: there's no package\.json above the files to add them to\.\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod\n/;
+    assert.match(addIn(bare), noPackage);
+    assert.match(addIn(empty, ["--dir", "../bare/ui"]), noPackage);
+    // One missing: only it, with the project's manager, in the app's folder (also when add runs in a subfolder).
+    const lacks = app("lacks", { dependencies: { "@ui-calling/core": "*", zod: "*" } }, { "pnpm-lock.yaml": "", "src/.keep": "" });
+    const lacksOut = addIn(lacks);
+    assert.match(lacksOut, /Installing: pnpm add @ui-calling\/react\n/);
+    assert.match(lacksOut, /\[fake pnpm\] add @ui-calling\/react\n/);
+    assert.equal(lastInstall(), `pnpm add @ui-calling/react | ${lacks}`);
+    const beforeSub = logLines();
+    assert.match(addIn(join(lacks, "src"), ["--force"]), /\[fake pnpm\] add @ui-calling\/react\n/);
+    assert.equal(logLines(), beforeSub + 1);
+    assert.equal(lastInstall(), `pnpm add @ui-calling/react | ${lacks}`, "in the app's folder, not the subfolder");
+    // --no-install, and CI unless --install: the command, printed.
+    const printed = addIn(lacks, ["--force", "--no-install"]);
+    assert.doesNotMatch(printed, /\[fake /);
+    assert.match(printed, /Install the missing dependencies: pnpm add @ui-calling\/react\n/);
+    const ciOut = addIn(lacks, ["--force"], { CI: "true" });
+    assert.doesNotMatch(ciOut, /\[fake /);
+    assert.match(ciOut, /Not installing: CI is set \(--install installs anyway\)\.\nInstall the missing dependencies: pnpm add @ui-calling\/react\n/);
+    assert.match(addIn(lacks, ["--force", "--install"], { CI: "true" }), /\[fake pnpm\] add @ui-calling\/react\n/);
+    // The manager fails: the command to run by hand, on stderr, and an exit code that says it.
+    const failed = addFails(lacks, ["--force"], { FAKE_PM_FAIL: "1" });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr.toString(), /The install failed: [^\n]*\. Run it yourself:\n {2}pnpm add @ui-calling\/react\n/);
+    assert.ok(existsSync(join(lacks, "src/components/ui-calling/appointment.tsx")), "the files are written before the install");
+    // An app at its pnpm monorepo's root: -w, as init adds it.
+    const viteRoot = app("vite-root", { private: true, devDependencies: { vite: "7", "@ui-calling/core": "*", zod: "*" } }, { "pnpm-workspace.yaml": "packages:\n  - apps/*\n", "pnpm-lock.yaml": "" });
+    assert.match(addIn(viteRoot), /\[fake pnpm\] add -w @ui-calling\/react\n/);
+    const yarnRoot = app("yarn-root", { workspaces: ["packages/*"], devDependencies: { vite: "7", "@ui-calling/core": "*", zod: "*" } }, { "yarn.lock": "" });
+    assert.match(addIn(yarnRoot), /\[fake yarn\] add -W @ui-calling\/react\n/);
+    // A monorepo root with --dir: not the app's package, so printed, not installed there.
+    const mono = app("mono", { private: true, workspaces: ["apps/*"] });
+    const monoOut = addIn(mono, ["--dir", "apps/web/src/ui-calling"]);
+    assert.doesNotMatch(monoOut, /\[fake /);
+    assert.match(monoOut, /Not installing: this is a monorepo root[^\n]*\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod\n/);
+    // --dir from the root into an app: that app's package.json is the one that counts, and it installs there.
+    const web = join(mono, "apps/web");
+    mkdirSync(web, { recursive: true });
+    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } }));
+    assert.doesNotMatch(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /install/i);
+    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", zod: "*" } }));
+    assert.match(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /\[fake npm\] install @ui-calling\/react\n/);
+    assert.equal(lastInstall(), `npm install @ui-calling/react | ${web}`);
+    // Printed or failed from the root, the command says where it goes: run as printed at the root, it'd add to the root.
+    assert.match(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force", "--no-install"]), /Install the missing dependencies: cd apps\/web && npm install @ui-calling\/react\n/);
+    const monoFailed = addFails(mono, ["--dir", "apps/web/src/ui-calling", "--force"], { FAKE_PM_FAIL: "1" });
+    assert.match(monoFailed.stderr.toString(), /Run it yourself:\n {2}cd apps\/web && npm install @ui-calling\/react\n/);
+  } finally {
+    rmSync(away, { recursive: true, force: true });
+  }
+  console.log("ok         add installs only what a block needs and the app lacks, like init; nothing when it's all there");
 }
 
 try {
