@@ -1683,7 +1683,7 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
     const store = await fresh();
     // Keys go stale after 1 s and are renewed every 333 ms. Both instances share this process, so a CI runner that
     // stalls a few hundred ms holds back a's renewal too: with 300 ms, a stall of 350 ms in b's retry made the key look
-    // stale (UIC-194). The action still runs well past eventKeyStaleMs.
+    // stale (UIC-194). The action still runs 2.5 times eventKeyStaleMs.
     const staleMs = 1000;
     const [a, b] = [boot(store, { eventKeyStaleMs: staleMs }), boot(store, { eventKeyStaleMs: staleMs })];
     const t = await a.open();
@@ -1693,12 +1693,15 @@ async function scenarios(name: string, fresh: () => Promise<UiStore>) {
       a.behave.hang = g.opened;
       a.behave.fail = fail;
       a.runs.length = b.runs.length = 0;
-      const started = Date.now();
       const first = a.post(t, body);
-      while (Date.now() - started < 1.6 * staleMs) {
+      // From when a holds the key and its handler runs, not from when its request left.
+      await until(() => a.runs.length === 1);
+      const started = Date.now();
+      // Long enough that a renewal stopping after its first two would let a retry run.
+      while (Date.now() - started < 2.5 * staleMs) {
         await sleep(400);
         const retry = await b.post(t, body);
-        assert.equal(retry.status, 409, `${Date.now() - started} ms in, the retry got ${retry.status} and ran ${b.runs.length} times`);
+        assert.equal(retry.status, 409, `${Date.now() - started} ms in, the retry got ${retry.status}; runs: a ${a.runs.length}, b ${b.runs.length}`);
       }
       g.open();
       assert.equal((await first).status, fail ? 502 : 200);
