@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/otel",
-  "version": "0.1.0-preview.15",
+  "version": "0.1.0-preview.16",
   "description": "Send ui-calling's onTrace steps to OpenTelemetry, in the same trace as the agent's turn.",
   "license": "MIT",
   "repository": {
@@ -51,7 +51,7 @@
     "removeNodeProtocol": false
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.15"
+    "@ui-calling/core": "^0.1.0-preview.16"
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.4.0"
