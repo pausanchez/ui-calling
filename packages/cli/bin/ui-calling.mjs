@@ -130,9 +130,9 @@ function addPart(name) {
 /** Path for messages: relative to where the command runs. */
 const shown = (p) => relative(process.cwd(), p) || ".";
 
-/** Whether `name` is in node_modules here or up the folders, as Node and tsc would find it. */
-function installedUp(name) {
-  for (let dir = root; ; dir = dirname(dir)) {
+/** Whether `name` is in node_modules in `from` or up the folders, as Node and tsc would find it. */
+function installedUp(name, from = root) {
+  for (let dir = from; ; dir = dirname(dir)) {
     if (existsSync(join(dir, "node_modules", name, "package.json"))) return true;
     if (dir === dirname(dir)) return false;
   }
@@ -950,11 +950,8 @@ function init() {
   }
 
   // The screens are styled with Tailwind v4: a project without it gets it set up here (UIC-166).
-  // init installs what's missing (UIC-185), in this folder, the app's package. Not at a monorepo root that --force set
-  // up (npm would add them to the root, for every package), nor on CI unless --install says so: a pipeline that ran
-  // init before this didn't change package.json or need the network. --no-install only prints the commands.
-  const ci = !rest.includes("--install") && process.env.CI && !["false", "0"].includes(process.env.CI);
-  const notInstalling = rest.includes("--no-install") ? "" : isWorkspaceRoot(".") ? "this is a monorepo root, not an app's package: install them yourself in the app's folder" : ci ? "CI is set (--install installs anyway)" : null;
+  // init installs what's missing (UIC-185), in this folder, the app's package (see notInstallingReason).
+  const notInstalling = notInstallingReason(".");
   const tailwindDeps = setUpTailwind({ framework, deps, pkg, done, todo, installing: notInstalling === null });
 
   // Without the tokens, the screens' classes (bg-primary, text-muted-foreground...) style nothing.
@@ -985,14 +982,7 @@ function init() {
     }
   }
 
-  const manager = packageManager(pkg);
-  // An app that is also its monorepo's root (vite or next at the root): pnpm and Yarn 1 refuse to add there without
-  // saying so, with -w and -W. Yarn 2+ (a .yarnrc.yml, or packageManager yarn@2+) has no such flag.
-  const yarnClassic = manager === "yarn" && !existsSync(".yarnrc.yml") && !/^yarn@[2-9]/.test(pkg.packageManager ?? "") && !(existsSync("yarn.lock") && readFileSync("yarn.lock", "utf8").includes("__metadata:"));
-  // Not at a root init won't install in (--force at a monorepo's root): the printed command is for the app's folder.
-  const appRoot = !isWorkspaceRoot(".");
-  const rootFlag = !appRoot ? "" : manager === "pnpm" && existsSync("pnpm-workspace.yaml") ? " -w" : yarnClassic && pkg.workspaces ? " -W" : "";
-  const pm = `${manager} ${manager === "npm" ? "install" : "add"}${rootFlag}`;
+  const { manager, pm } = installCommand(".", pkg);
   // Only what's missing. zod must be a direct dependency: contracts import it.
   // A Node server has no React yet: the screens' page needs it, Tailwind and a bundler (Vite, see the guide).
   const screenDeps = nodeServer && framework === "other" ? ["react", "react-dom", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"] : tailwindDeps;
@@ -1008,26 +998,11 @@ function init() {
     if (notInstalling) console.log(`\nNot installing: ${notInstalling}.`);
     steps.push(...installs.map((args) => `${pm} ${args.join(" ")}`));
   } else if (installs.length) {
-    for (const args of installs) {
-      const command = `${pm} ${args.join(" ")}`;
-      if (installFailed.length) {
-        steps.push(command);
-        installFailed.push(command);
-        continue;
-      }
-      console.log(`\nInstalling: ${command}`);
-      // On Windows npm is npm.cmd, which needs a shell: one command line (an argument list with a shell is deprecated),
-      // each word quoted so cmd leaves the ^ in hono@^5 alone.
-      const win = process.platform === "win32";
-      const [bin, ...words] = command.split(" ");
-      const result = win ? spawnSync(command.split(" ").map((w) => `"${w}"`).join(" "), { stdio: "inherit", shell: true }) : spawnSync(bin, words, { stdio: "inherit" });
-      if (result.status !== 0) {
-        // cmd says 9009 for a command it can't find.
-        if (result.error?.code === "ENOENT" || (win && result.status === 9009)) installMissing = manager;
-        installFailed.push(command);
-        steps.push(command);
-      } else done.push(`installed ${args.filter((a) => !a.startsWith("-")).join(", ")} with ${manager}`);
-    }
+    const result = runInstalls(".", pm, installs);
+    for (const args of result.installed) done.push(`installed ${args.filter((a) => !a.startsWith("-")).join(", ")} with ${manager}`);
+    steps.push(...result.failed);
+    installFailed.push(...result.failed);
+    if (result.managerMissing) installMissing = manager;
   }
   // Only an app that lists hono mounts a Hono app on it; a transitive copy can live next to the server's. Its installed
   // version if there is one (a lockfile can hold 4.6 under "^4.6"), else the lowest the range allows.
@@ -1080,31 +1055,86 @@ function init() {
   }
   if (installFailed.length) {
     // The files are written; only the install is left. Said last, on stderr, with an exit code a script or agent sees.
-    const why = installMissing ? `${installMissing} isn't installed here (corepack enable, or install it)` : `offline, or a registry or version problem (see ${manager}'s output above)`;
-    console.error(`\nThe install failed: ${why}. Run it yourself, then init's other steps:\n${installFailed.map((c) => `  ${c}`).join("\n")}`);
+    console.error(`\nThe install failed: ${whyInstallFailed(manager, Boolean(installMissing))}. Run it yourself, then init's other steps:\n${installFailed.map((c) => `  ${c}`).join("\n")}`);
     process.exitCode = 1;
   }
 }
 
 /**
- * The package manager this project uses: a lockfile or `packageManager` here, else those of the workspace root above
- * (a pnpm monorepo's lockfile is at its root), else the one running this command (`pnpm dlx`), else npm.
+ * Why init and add don't install what's missing in `dir` (UIC-185, UIC-191): "" for --no-install (only print the
+ * commands), a reason to print, or null: they install. Not at a monorepo root that --force or --dir set up (npm would
+ * add them to the root, for every package), nor on CI unless --install says so: a pipeline that ran init before this
+ * didn't change package.json or need the network.
  */
-function packageManager(pkg) {
+function notInstallingReason(dir) {
+  const ci = !rest.includes("--install") && process.env.CI && !["false", "0"].includes(process.env.CI);
+  return rest.includes("--no-install") ? "" : isWorkspaceRoot(dir) ? "this is a monorepo root, not an app's package: install them yourself in the app's folder" : ci ? "CI is set (--install installs anyway)" : null;
+}
+
+/** The package in `dir`'s manager and the start of its install command: `npm install`, `pnpm add -w`... */
+function installCommand(dir, pkg) {
+  const manager = packageManager(pkg, dir);
+  // An app that is also its monorepo's root (vite or next at the root): pnpm and Yarn 1 refuse to add there without
+  // saying so, with -w and -W. Yarn 2+ (a .yarnrc.yml, or packageManager yarn@2+) has no such flag.
+  const yarnLock = join(dir, "yarn.lock");
+  const yarnClassic = manager === "yarn" && !existsSync(join(dir, ".yarnrc.yml")) && !/^yarn@[2-9]/.test(pkg.packageManager ?? "") && !(existsSync(yarnLock) && readFileSync(yarnLock, "utf8").includes("__metadata:"));
+  // Not at a root nothing is installed in (--force or --dir at a monorepo's root): the printed command is for the app's folder.
+  const appRoot = !isWorkspaceRoot(dir);
+  const rootFlag = !appRoot ? "" : manager === "pnpm" && existsSync(join(dir, "pnpm-workspace.yaml")) ? " -w" : yarnClassic && pkg.workspaces ? " -W" : "";
+  return { manager, pm: `${manager} ${manager === "npm" ? "install" : "add"}${rootFlag}` };
+}
+
+/**
+ * Runs `pm` with each argument list in `installs`, in `dir`, in order. After one fails the rest aren't tried: they're
+ * returned with it, to run by hand. `managerMissing`: the manager itself isn't on this machine.
+ */
+function runInstalls(dir, pm, installs) {
+  const installed = [];
+  const failed = [];
+  let managerMissing = false;
+  for (const args of installs) {
+    const command = `${pm} ${args.join(" ")}`;
+    if (failed.length) {
+      failed.push(command);
+      continue;
+    }
+    console.log(`\nInstalling: ${command}`);
+    // On Windows npm is npm.cmd, which needs a shell: one command line (an argument list with a shell is deprecated),
+    // each word quoted so cmd leaves the ^ in hono@^5 alone.
+    const win = process.platform === "win32";
+    const [bin, ...words] = command.split(" ");
+    const result = win ? spawnSync(command.split(" ").map((w) => `"${w}"`).join(" "), { stdio: "inherit", shell: true, cwd: dir }) : spawnSync(bin, words, { stdio: "inherit", cwd: dir });
+    if (result.status !== 0) {
+      // cmd says 9009 for a command it can't find.
+      if (result.error?.code === "ENOENT" || (win && result.status === 9009)) managerMissing = true;
+      failed.push(command);
+    } else installed.push(args);
+  }
+  return { installed, failed, managerMissing };
+}
+
+const whyInstallFailed = (manager, managerMissing) =>
+  managerMissing ? `${manager} isn't installed here (corepack enable, or install it)` : `offline, or a registry or version problem (see ${manager}'s output above)`;
+
+/**
+ * The package manager this project uses: a lockfile or `packageManager` in `dir`, else those of the workspace root
+ * above (a pnpm monorepo's lockfile is at its root), else the one running this command (`pnpm dlx`), else npm.
+ */
+function packageManager(pkg, dir = ".") {
   const lockfile = (dir) =>
     existsSync(join(dir, "pnpm-lock.yaml")) ? "pnpm" : existsSync(join(dir, "yarn.lock")) ? "yarn" : existsSync(join(dir, "bun.lockb")) || existsSync(join(dir, "bun.lock")) ? "bun" : existsSync(join(dir, "package-lock.json")) ? "npm" : null;
   const declared = (p) => p?.packageManager?.match(/^(npm|pnpm|yarn|bun)@/)?.[1] ?? null;
-  const here = lockfile(".") ?? declared(pkg);
+  const here = lockfile(dir) ?? declared(pkg);
   if (here) return here;
   // The first workspace up decides (an app at its root or not), with its lockfile or packageManager. A lockfile in a
   // folder that isn't one (a repo this app was created inside, a stray one in ~) says nothing about this app.
-  for (let dir = dirname(resolve(".")); dir !== dirname(dir); dir = dirname(dir)) {
+  for (let d = dirname(resolve(dir)); d !== dirname(d); d = dirname(d)) {
     let up = null;
     try {
-      up = existsSync(join(dir, "package.json")) ? JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) : null;
+      up = existsSync(join(d, "package.json")) ? JSON.parse(readFileSync(join(d, "package.json"), "utf8")) : null;
     } catch {} // someone else's broken package.json says nothing about this project
-    const pnpmWorkspace = existsSync(join(dir, "pnpm-workspace.yaml"));
-    if (up?.workspaces || pnpmWorkspace) return lockfile(dir) ?? declared(up) ?? (pnpmWorkspace ? "pnpm" : "npm");
+    const pnpmWorkspace = existsSync(join(d, "pnpm-workspace.yaml"));
+    if (up?.workspaces || pnpmWorkspace) return lockfile(d) ?? declared(up) ?? (pnpmWorkspace ? "pnpm" : "npm");
   }
   return process.env.npm_config_user_agent?.match(/^(npm|pnpm|yarn|bun)\//)?.[1] ?? "npm";
 }
@@ -1465,7 +1495,7 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
     break;
   case "add": {
     if (!names.length) {
-      console.error("Usage: ui-calling add <block or part...> [--dir path] [--server-dir path] [--force]");
+      console.error("Usage: ui-calling add <block or part...> [--dir path] [--server-dir path] [--force] [--no-install]");
       process.exit(1);
     }
     refuseWorkspaceRoot("add");
@@ -1525,11 +1555,55 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
       }
       if (!registerSurface(block.register, serverFile, screenFile, identifier && identifier !== "email" ? ` identifier="${identifier}"` : "")) unregistered.push(block);
     }
-    if (deps.size) console.log(`\nMake sure these are installed: ${[...deps].join(" ")}`);
+    // Only what the app lacks (UIC-191), installed the way init installs it. The app is the package the files went
+    // into (--dir from a monorepo's root reaches into one). The copied files import these, so like init it wants them
+    // in the app's package.json: a copy something else hoisted can be another major (zod 3 for core's zod 4), and goes
+    // when that goes. Listed by the workspace root above is fine too: that's how a monorepo shares them.
+    let appDir = resolve(outDir);
+    while (!existsSync(join(appDir, "package.json")) && appDir !== dirname(appDir)) appDir = dirname(appDir);
+    const readPkg = (dir) => {
+      try {
+        return JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      } catch {
+        return null;
+      }
+    };
+    const appPkg = existsSync(join(appDir, "package.json")) ? readPkg(appDir) : null;
+    const lists = (p, d) => Boolean(p?.dependencies?.[d] || p?.devDependencies?.[d] || p?.peerDependencies?.[d]);
+    const byWorkspaceRoot = (d) => {
+      for (let dir = dirname(appDir); dir !== dirname(dir); dir = dirname(dir)) {
+        const up = existsSync(join(dir, "package.json")) ? readPkg(dir) : null;
+        // The first workspace up decides, as in packageManager.
+        if (up?.workspaces || existsSync(join(dir, "pnpm-workspace.yaml"))) return lists(up, d);
+      }
+      return false;
+    };
+    const missing = [...deps].filter((d) => !lists(appPkg, d) && !byWorkspaceRoot(d));
+    let failedInstall = null;
+    if (missing.length) {
+      const { manager, pm } = installCommand(appDir, appPkg ?? {});
+      // Run from another folder (--dir into an app), a command printed to copy says where it goes.
+      const where = appPkg && appDir !== process.cwd() ? `cd ${shown(appDir)} && ` : "";
+      const notInstalling = appPkg ? notInstallingReason(appDir) : "there's no package.json above the files to add them to";
+      if (notInstalling !== null) {
+        if (notInstalling) console.log(`\nNot installing: ${notInstalling}.`);
+        console.log(`${notInstalling ? "" : "\n"}Install the missing dependencies: ${where}${pm} ${missing.join(" ")}`);
+      } else {
+        const result = runInstalls(appDir, pm, [missing]);
+        if (result.failed.length) failedInstall = { manager, ...result, failed: result.failed.map((c) => `${where}${c}`) };
+        else console.log(`\nInstalled ${missing.join(", ")} with ${manager}${where ? ` in ${shown(appDir)}` : ""}.`);
+      }
+    }
+    if (unregistered.length || wroteServer) console.log("");
     for (const { register: r } of unregistered) {
       console.log(`Register it: createUiCalling({ surfaces: [${r.impl}, ...] }), and render <${r.component} /> for "${r.surface}" on your surface route.`);
     }
     if (wroteServer) console.log(`Then load real data in the .server.ts file: it ships with an example so the screen renders.`);
+    if (failedInstall) {
+      // The files are written; only the install is left. Said last, on stderr, with an exit code a script or agent sees.
+      console.error(`\nThe install failed: ${whyInstallFailed(failedInstall.manager, failedInstall.managerMissing)}. Run it yourself:\n${failedInstall.failed.map((c) => `  ${c}`).join("\n")}`);
+      process.exitCode = 1;
+    }
     break;
   }
   case "new":
@@ -1647,7 +1721,8 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
   add <block...>    copy ready-made blocks and register them; their .server.ts is written once,
                     never overwritten (--dir, --server-dir, --force; --replace rewrites everything,
                     server file included, to swap your own screen for the block; changed files are
-                    copied to .ui-calling/backup/ first).
+                    copied to .ui-calling/backup/ first). Installs what they need and your app's
+                    package.json doesn't list, like init (--no-install only prints the command).
                     link-account: --identifier email|tel|text, what users type to be found
   list              show available blocks and parts
   tokens            copy the design tokens only

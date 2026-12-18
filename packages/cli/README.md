@@ -16,7 +16,7 @@ This package is the CLI. It sets ui-calling up in your app, scaffolds screens an
 npx ui-calling init                     # Next.js, Vite or React Router: runtime, store, API routes, screen route,
                                         # and installs what's missing (--no-install only prints it)
 npx ui-calling new shift-picker         # contract, screen and server half, registered
-npx ui-calling add link-account         # a ready-made block (npx ui-calling list)
+npx ui-calling add link-account         # a ready-made block (npx ui-calling list), and what it needs that's missing
 npx ui-calling link shift-picker id=1   # open it for a test user on your dev server
 npx ui-calling guide                    # the guide; guide toc for its sections and the recipes
 ```
