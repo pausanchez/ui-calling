@@ -10,10 +10,10 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.15",
-    "@ui-calling/postgres": "^0.1.0-preview.15",
-    "@ui-calling/react": "^0.1.0-preview.15",
-    "@ui-calling/server": "^0.1.0-preview.15",
+    "@ui-calling/core": "^0.1.0-preview.16",
+    "@ui-calling/postgres": "^0.1.0-preview.16",
+    "@ui-calling/react": "^0.1.0-preview.16",
+    "@ui-calling/server": "^0.1.0-preview.16",
     "@vercel/functions": "^4.0.0",
     "next": "16.5.1",
     "pg": "^8.23.1",
@@ -31,7 +31,7 @@
     "tailwindcss": "4.3.3",
     "tsx": "^4.23.16",
     "typescript": "^5",
-    "ui-calling": "^0.1.0-preview.15"
+    "ui-calling": "^0.1.0-preview.16"
   },
   "engines": {
     "node": ">=22.13"
