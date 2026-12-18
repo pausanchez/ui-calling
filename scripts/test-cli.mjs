@@ -409,10 +409,13 @@ delete process.env.CI;
     }
     assert.fail("expected add to fail");
   };
+  // Each app lists the store's package, as init leaves it: appointment books in init's store.ts, which add writes
+  // when there's none (UIC-193), and then wants @ui-calling/sqlite too.
+  const withStore = (pkg) => ({ ...pkg, dependencies: { ...pkg.dependencies, "@ui-calling/sqlite": "*" } });
   const app = (name, pkg, files = {}) => {
     const dir = join(away, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    writeFileSync(join(dir, "package.json"), JSON.stringify(withStore(pkg)));
     for (const [f, s] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, f)), { recursive: true });
       writeFileSync(join(dir, f), s);
@@ -421,7 +424,8 @@ delete process.env.CI;
   };
   const logLines = () => readFileSync(join(fakePm, "log"), "utf8").split("\n").length;
   try {
-    // What init leaves: everything listed. Nothing said about dependencies, nothing run.
+    // What init leaves: everything listed. Nothing said about dependencies, nothing run. Without a store.ts yet, add
+    // writes init's.
     const full = app("full", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } });
     const before = logLines();
     const fullOut = addIn(full);
@@ -432,7 +436,7 @@ delete process.env.CI;
     const hoisted = app("hoisted", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }, { "node_modules/zod/package.json": '{"name":"zod","version":"3.23.0"}' });
     assert.match(addIn(hoisted), /\[fake npm\] install zod\n[\s\S]*Installed zod with npm\./);
     // Listed by the workspace root above: how a monorepo shares them, installed or not yet (a fresh clone). Nothing to install.
-    const shared = app("shared", { private: true, workspaces: ["apps/*"], dependencies: { zod: "*" } }, { "apps/web/package.json": JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }) });
+    const shared = app("shared", { private: true, workspaces: ["apps/*"], dependencies: { zod: "*" } }, { "apps/web/package.json": JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } })) });
     assert.doesNotMatch(addIn(join(shared, "apps/web")), /install/i);
     // Several blocks and parts: what they need, once.
     const empty = app("empty", { private: true });
@@ -441,7 +445,7 @@ delete process.env.CI;
     // in, whose node_modules those files would never see), so the command.
     const bare = join(away, "bare");
     mkdirSync(bare);
-    const noPackage = /Not installing: there's no package\.json above the files to add them to\.\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod\n/;
+    const noPackage = /Not installing: there's no package\.json above the files to add them to\.\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod @ui-calling\/sqlite\n/;
     assert.match(addIn(bare), noPackage);
     assert.match(addIn(empty, ["--dir", "../bare/ui"]), noPackage);
     // One missing: only it, with the project's manager, in the app's folder (also when add runs in a subfolder).
@@ -480,9 +484,9 @@ delete process.env.CI;
     // --dir from the root into an app: that app's package.json is the one that counts, and it installs there.
     const web = join(mono, "apps/web");
     mkdirSync(web, { recursive: true });
-    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } }));
+    writeFileSync(join(web, "package.json"), JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } })));
     assert.doesNotMatch(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /install/i);
-    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", zod: "*" } }));
+    writeFileSync(join(web, "package.json"), JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", zod: "*" } })));
     assert.match(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /\[fake npm\] install @ui-calling\/react\n/);
     assert.equal(lastInstall(), `npm install @ui-calling/react | ${web}`);
     // Printed or failed from the root, the command says where it goes: run as printed at the root, it'd add to the root.
