@@ -4,7 +4,7 @@ Use it when the user chooses one of a few things that can run out: shifts, appoi
 
 Full example: the demo's `shift_picker`.
 
-For appointments, start from the `appointment` block: `npx ui-calling add appointment` gives you a screen that books a made-up appointment end to end, with free times in its `appointment.server.ts`, the choice checked on the server, one booking per link (`once: true`) and its reference in what the agent reads. `npx ui-calling link appointment` opens it; after you book, `npx ui-calling events` shows the reference. The screen and what the agent reads say the data is a sample while its `appointment.server.ts` returns `sample: true`: replace the made-up diary with your calendar and remove that line, and the note goes with it.
+For appointments, start from the `appointment` block: `npx ui-calling add appointment` gives you a screen that books a made-up appointment end to end, with free times in its `appointment.server.ts`, the choice checked on the server, one booking per link (`once: true`) and its reference in what the agent reads. Its bookings are kept in your project's `store.ts`, and each time is taken with `drafts.claim`, so a restart keeps them and two instances never book the same time ([what it holds](../../../docs/guarantees.md#a-real-case-the-appointment-block)). `npx ui-calling link appointment` opens it; after you book, `npx ui-calling events` shows the reference. The screen and what the agent reads say the data is a sample while its `appointment.server.ts` returns `sample: true`: replace the made-up diary with your calendar and remove that line, and the note goes with it.
 
 ## Contract
 

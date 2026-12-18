@@ -13,8 +13,9 @@ import { sqliteStore } from "@ui-calling/sqlite";
 export const store = sqliteStore();
 
 /**
- * Small JSON records your screens keep between steps (drafts), by key, in the same database. Async, so code that uses
- * it works unchanged on the Postgres store. The table is made on first use: opening the database on import would
+ * Small JSON records your screens keep between steps (drafts), by key, in the same database: also what a block
+ * books (claim takes a key once, for bookings that mustn't happen twice). Async, so code that uses it works unchanged
+ * on the Postgres store. The table is made on first use: opening the database on import would
  * create it during a production build.
  */
 let draftsReady = false;
@@ -30,5 +31,14 @@ export const drafts = {
   },
   async set(key: string, value: unknown) {
     draftsDb().prepare("INSERT INTO ui_drafts (key, json) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET json = excluded.json").run(key, JSON.stringify(value));
+  },
+  /** Keep `value` only if no record has this key yet: true for the one caller that got it, also across processes. */
+  async claim(key: string, value: unknown): Promise<boolean> {
+    return Number(draftsDb().prepare("INSERT INTO ui_drafts (key, json) VALUES (?, ?) ON CONFLICT (key) DO NOTHING").run(key, JSON.stringify(value)).changes) === 1;
+  },
+  /** With `onlyIf`, only while the record is still that value: a claim someone else made since stays. */
+  async delete(key: string, onlyIf?: unknown) {
+    if (onlyIf === undefined) draftsDb().prepare("DELETE FROM ui_drafts WHERE key = ?").run(key);
+    else draftsDb().prepare("DELETE FROM ui_drafts WHERE key = ? AND json = ?").run(key, JSON.stringify(onlyIf));
   },
 };

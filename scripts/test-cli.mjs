@@ -409,10 +409,13 @@ delete process.env.CI;
     }
     assert.fail("expected add to fail");
   };
+  // Each app lists the store's package, as init leaves it: appointment books in init's store.ts, which add writes
+  // when there's none (UIC-193), and then wants @ui-calling/sqlite too.
+  const withStore = (pkg) => ({ ...pkg, dependencies: { ...pkg.dependencies, "@ui-calling/sqlite": "*" } });
   const app = (name, pkg, files = {}) => {
     const dir = join(away, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    writeFileSync(join(dir, "package.json"), JSON.stringify(withStore(pkg)));
     for (const [f, s] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, f)), { recursive: true });
       writeFileSync(join(dir, f), s);
@@ -421,7 +424,8 @@ delete process.env.CI;
   };
   const logLines = () => readFileSync(join(fakePm, "log"), "utf8").split("\n").length;
   try {
-    // What init leaves: everything listed. Nothing said about dependencies, nothing run.
+    // What init leaves: everything listed. Nothing said about dependencies, nothing run. Without a store.ts yet, add
+    // writes init's.
     const full = app("full", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } });
     const before = logLines();
     const fullOut = addIn(full);
@@ -432,7 +436,7 @@ delete process.env.CI;
     const hoisted = app("hoisted", { dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }, { "node_modules/zod/package.json": '{"name":"zod","version":"3.23.0"}' });
     assert.match(addIn(hoisted), /\[fake npm\] install zod\n[\s\S]*Installed zod with npm\./);
     // Listed by the workspace root above: how a monorepo shares them, installed or not yet (a fresh clone). Nothing to install.
-    const shared = app("shared", { private: true, workspaces: ["apps/*"], dependencies: { zod: "*" } }, { "apps/web/package.json": JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } }) });
+    const shared = app("shared", { private: true, workspaces: ["apps/*"], dependencies: { zod: "*" } }, { "apps/web/package.json": JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*" } })) });
     assert.doesNotMatch(addIn(join(shared, "apps/web")), /install/i);
     // Several blocks and parts: what they need, once.
     const empty = app("empty", { private: true });
@@ -441,7 +445,7 @@ delete process.env.CI;
     // in, whose node_modules those files would never see), so the command.
     const bare = join(away, "bare");
     mkdirSync(bare);
-    const noPackage = /Not installing: there's no package\.json above the files to add them to\.\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod\n/;
+    const noPackage = /Not installing: there's no package\.json above the files to add them to\.\nInstall the missing dependencies: npm install @ui-calling\/core @ui-calling\/react zod @ui-calling\/sqlite\n/;
     assert.match(addIn(bare), noPackage);
     assert.match(addIn(empty, ["--dir", "../bare/ui"]), noPackage);
     // One missing: only it, with the project's manager, in the app's folder (also when add runs in a subfolder).
@@ -480,9 +484,9 @@ delete process.env.CI;
     // --dir from the root into an app: that app's package.json is the one that counts, and it installs there.
     const web = join(mono, "apps/web");
     mkdirSync(web, { recursive: true });
-    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } }));
+    writeFileSync(join(web, "package.json"), JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", "@ui-calling/react": "*", zod: "*" } })));
     assert.doesNotMatch(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /install/i);
-    writeFileSync(join(web, "package.json"), JSON.stringify({ dependencies: { "@ui-calling/core": "*", zod: "*" } }));
+    writeFileSync(join(web, "package.json"), JSON.stringify(withStore({ dependencies: { "@ui-calling/core": "*", zod: "*" } })));
     assert.match(addIn(mono, ["--dir", "apps/web/src/ui-calling", "--force"]), /\[fake npm\] install @ui-calling\/react\n/);
     assert.equal(lastInstall(), `npm install @ui-calling/react | ${web}`);
     // Printed or failed from the root, the command says where it goes: run as printed at the root, it'd add to the root.
@@ -1193,7 +1197,45 @@ try {
   {
     const appt = project("appointment", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
     run(appt, "init");
-    assert.match(run(appt, "add", "appointment"), /appointment/);
+    // A store.ts from an init before drafts.claim (UIC-193): add puts claim and delete in, and leaves the rest alone.
+    const storePath = join(appt, "server/store.ts");
+    const older = readFileSync(storePath, "utf8").replace(/\n  \/\*\* Keep `value` only[\s\S]*?\n(?=};)/, "\n");
+    assert.doesNotMatch(older, /async claim\(/, "the store.ts of an older init");
+    writeFileSync(storePath, older);
+    const added = run(appt, "add", "appointment");
+    assert.match(added, /appointment/);
+    assert.match(added, /update +server\/store\.ts \(drafts\.claim and drafts\.delete, which appointment books with; before: \.ui-calling\/backup\/[^)]*store\.ts\.bak\)/);
+    assert.doesNotMatch(added, /files you had changed/, "completing store.ts isn't rewriting a file of yours");
+    const upgraded = readFileSync(storePath, "utf8");
+    assert.match(upgraded, /async claim\(key: string, value: unknown\)/);
+    assert.equal(upgraded.replace(/\n  \/\*\* Keep `value` only[\s\S]*?\n(?=};)/, "\n"), older, "nothing else in it changed");
+    assert.doesNotMatch(run(appt, "add", "appointment", "--force"), /store\.ts/, "once it has claim, add leaves it");
+    // From before init wrote drafts (only the store), on SQLite and Postgres: add appends init's whole drafts.
+    for (const [name, deps] of [["appointment-nodrafts", {}], ["appointment-nodrafts-pg", { "@ui-calling/postgres": "*", pg: "8" }]]) {
+      const dir = project(name, { type: "module", dependencies: { express: "5", ...deps } }, ["ui-calling"]);
+      run(dir, "init");
+      const file = join(dir, "server/store.ts");
+      const full = readFileSync(file, "utf8");
+      const bare = full.slice(0, full.lastIndexOf("\n/**", full.indexOf("export const drafts")) + 1);
+      assert.doesNotMatch(bare, /export const drafts/);
+      assert.match(bare, name.endsWith("-pg") ? /export const store = postgresStore\(/ : /export const store = sqliteStore\(/);
+      writeFileSync(file, bare);
+      assert.match(run(dir, "add", "appointment"), /update +server\/store\.ts/);
+      const now = readFileSync(file, "utf8");
+      assert.ok(now.startsWith(bare.trimEnd()), "what it had is kept");
+      assert.match(now, /export const drafts = \{[^]*async claim\(/);
+      nodeEsm.push(name); // typechecked with the rest: the drafts add appended must compile
+    }
+    // A store.ts add can't read: it says what to do and changes nothing.
+    {
+      const dir = project("appointment-ownstore", { type: "module", dependencies: { express: "5" } }, ["ui-calling"]);
+      run(dir, "init");
+      const mine = 'export const drafts = { get: async () => undefined, set: async () => {} };\n';
+      writeFileSync(join(dir, "server/store.ts"), mine);
+      assert.match(run(dir, "add", "appointment"), /todo +server\/store\.ts: appointment books with drafts\.claim/);
+      assert.equal(readFileSync(join(dir, "server/store.ts"), "utf8"), mine);
+      rmSync(dir, { recursive: true, force: true }); // left without claim on purpose: it wouldn't typecheck
+    }
     assert.match(read("appointment", "server/ui.ts"), /appointmentImpl,/);
     assert.match(read("appointment", "ui-calling/surface-screen.tsx"), /Appointment/);
     assert.match(read("appointment", "server/appointment.server.ts"), /Acme Clinic/, "made-up data, ready to replace");
@@ -1202,64 +1244,129 @@ try {
       'import { createServer } from "node:http";\nimport { uiCallingNodeHandler } from "@ui-calling/server/node";\nimport { ui } from "./ui.ts";\n\n' +
         'const server = createServer(uiCallingNodeHandler(ui, { dev: true }));\nserver.listen(0, "127.0.0.1", () => console.log(`listening on ${(server.address() as { port: number }).port}`));\n',
     );
-    const env = { ...process.env, UI_CALLING_DEV_KEY: "appointment-check-0123456789" };
-    const child = spawn(join(root, "node_modules/.bin/tsx"), ["-C", "ui-calling-source", "server/serve.ts"], { cwd: appt, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    child.on("error", (err) => (out += `\nspawn failed: ${err.message}`));
-    try {
-      for (const start = Date.now(); !/listening on \d+/.test(out); await new Promise((r) => setTimeout(r, 20))) {
-        if (Date.now() - start > 30_000) assert.fail(`appointment server didn't start\n${out}`);
+    // One database for every instance started here: the runtime's sessions and events, and the block's bookings.
+    const env = { ...process.env, UI_CALLING_DEV_KEY: "appointment-check-0123456789", UI_CALLING_DB: join(appt, ".ui-calling/check.db") };
+    const servers = [];
+    /** Start an instance of the app's server: a restart, or a second instance next to the first. */
+    const start = async () => {
+      const child = spawn(join(root, "node_modules/.bin/tsx"), ["-C", "ui-calling-source", "server/serve.ts"], { cwd: appt, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      const server = { child, out: "" };
+      servers.push(server);
+      child.stdout.on("data", (d) => (server.out += d));
+      child.stderr.on("data", (d) => (server.out += d));
+      child.on("error", (err) => (server.out += `\nspawn failed: ${err.message}`));
+      for (const t = Date.now(); !/listening on \d+/.test(server.out); await new Promise((r) => setTimeout(r, 20))) {
+        if (Date.now() - t > 30_000) assert.fail(`appointment server didn't start\n${server.out}`);
       }
-      const url = `http://127.0.0.1:${out.match(/listening on (\d+)/)[1]}`;
-      const cmd = (...args) => execFileSync("node", [cli, ...args, "--url", url], { cwd: appt, env, stdio: "pipe" }).toString();
+      server.url = `http://127.0.0.1:${server.out.match(/listening on (\d+)/)[1]}`;
+      return server;
+    };
+    const stop = async (server) => {
+      if (server.child.exitCode !== null || server.child.signalCode !== null) return;
+      const gone = new Promise((r) => server.child.once("exit", r));
+      try {
+        process.kill(-server.child.pid, "SIGKILL");
+      } catch {} // already gone
+      await gone;
+    };
+    const logs = () => servers.map((s) => s.out).join("\n---\n");
+    try {
+      let server = await start();
+      const cmd = (...args) => execFileSync("node", [cli, ...args, "--url", server.url], { cwd: appt, env, stdio: "pipe" }).toString();
       // No input needed: `link appointment` opens it, and what the agent is told lists free times, not a TODO.
       const linked = cmd("link", "appointment");
       assert.doesNotMatch(linked, /TODO/);
       assert.match(linked, /Free times/);
       // Made-up data says so (UIC-192): the server file marks it, so the agent doesn't confirm it as a real booking.
       assert.match(linked, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
-      const token = linked.match(/\/s\/([\w-]+)/)[1];
-      const api = `${url}/api/ui/sessions/${token}`;
-      const post = async (type, payload = {}) => {
-        const r = await fetch(`${api}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
+      const tokenOf = (printed) => printed.match(/\/s\/([\w-]+)/)[1];
+      const token = tokenOf(linked);
+      const api = (t, at = server) => `${at.url}/api/ui/sessions/${t}`;
+      const post = async (t, type, payload = {}, at = server) => {
+        const r = await fetch(`${api(t, at)}/events`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) });
         const answer = { status: r.status, body: await r.json() };
-        if (answer.status >= 500) assert.fail(`${type}: ${JSON.stringify(answer)}\n${out}`);
+        if (answer.status >= 500 && !answer.body.retryable) assert.fail(`${type}: ${JSON.stringify(answer)}\n${logs()}`);
         return answer;
       };
-      const { data } = await (await fetch(api)).json();
+      const open = async (t, at = server) => (await fetch(api(t, at))).json();
+      const offered = (data) => data.days.flatMap((d) => d.slots.map((s) => s.id));
+      const { data } = await open(token);
       assert.equal(data.booking, null);
       assert.equal(data.sample, true, "the server file decides the screen's sample note");
       // From the last day: today's times run out as the clock moves, and the test mustn't race it.
-      const [first, second] = data.days.at(-1).slots;
-      assert.ok(first && second, "at least two free times");
-      assert.equal((await post("opened")).status, 200);
+      const [first, second, third] = data.days.at(-1).slots;
+      assert.ok(first && second && third, "at least three free times");
+      assert.equal((await post(token, "opened")).status, 200);
       // The choice is checked on the server: a time that isn't offered is refused with a reason the screen explains.
-      const gone = await post("book", { slot_id: "2000-01-01T09:00" });
+      const gone = await post(token, "book", { slot_id: "2000-01-01T09:00" });
       assert.equal(gone.body.reason, "slot_unavailable", JSON.stringify(gone));
-      const booked = await post("book", { slot_id: first.id });
+      const booked = await post(token, "book", { slot_id: first.id });
       assert.equal(booked.status, 200, JSON.stringify(booked));
       const reference = booked.body.data.booking?.reference;
       assert.match(reference ?? "", /^APT-[A-Z0-9]{6}$/);
       assert.equal(booked.body.data.booking.slotId, first.id);
       // once: true: the same tap again (a reload, a double tap) is the same booking, and another time is refused.
-      const again = await post("book", { slot_id: first.id });
+      const again = await post(token, "book", { slot_id: first.id });
       assert.equal(again.body.repeat, true);
       assert.equal(again.body.data.booking.reference, reference);
-      assert.equal((await post("book", { slot_id: second.id })).body.reason, "already_booked");
+      assert.equal((await post(token, "book", { slot_id: second.id })).body.reason, "already_booked");
       // What the agent reads: the booking and its reference, as the final event's outcome.
       const events = cmd("events");
       assert.match(events, new RegExp(`User asked to book ${first.id.replace("T", " at ")}`));
       assert.match(events, new RegExp(`Reference ${reference}`));
       assert.match(events, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
+
+      // UIC-193: a restart after booking, before the user taps Finish. The link still shows the booking, its time
+      // isn't offered again, and nothing reaches the agent as a second booking.
+      await stop(server);
+      server = await start();
+      const reopened = await open(token);
+      assert.equal(reopened.data?.booking?.reference, reference, `after a restart the link shows its booking: ${JSON.stringify(reopened)}`);
+      assert.ok(!offered(reopened.data).includes(first.id), "a booked time isn't offered again after a restart");
+      assert.equal((await post(token, "book", { slot_id: first.id })).body.data?.booking?.reference, reference, "the same tap after a restart: the same booking");
+      assert.equal((await post(token, "book", { slot_id: third.id })).body.reason, "already_booked", "another time after a restart: refused");
+      const fresh = await open(tokenOf(cmd("link", "appointment")));
+      assert.ok(!offered(fresh.data).includes(first.id), "nor on another link");
+      assert.deepEqual([...new Set(cmd("events").match(/Reference APT-\w+/g))], [`Reference ${reference}`], "the agent read one booking, never a second");
+
+      // Two instances, two links, the same free time at once: one books it, the other is refused with
+      // slot_unavailable, and that link no longer offers it. In memory, each instance had its own diary: both booked.
+      const other = await start();
+      const [one, two] = [tokenOf(cmd("link", "appointment")), tokenOf(cmd("link", "appointment"))];
+      for (const t of [one, two]) assert.equal((await post(t, "opened")).status, 200);
+      const last = offered((await open(one)).data).at(-1);
+      const raced = await Promise.all([post(one, "book", { slot_id: last }, server), post(two, "book", { slot_id: last }, other)]);
+      assert.deepEqual(raced.map((r) => r.status).sort(), [200, 422], `one booking for one time: ${JSON.stringify(raced)}`);
+      const loser = raced[0].status === 422 ? one : two;
+      assert.equal(raced.find((r) => r.status === 422).body.reason, "slot_unavailable");
+      assert.ok(!offered((await open(loser, other)).data).includes(last), "the refused link no longer offers the time");
+      assert.equal((await open(loser, other)).data.booking, null, "and booked nothing");
+
+      // Forced states (UIC-165), on this block: each link answers as the screen expects, and the agent reads it.
+      const forced = (...args) => tokenOf(cmd("link", "appointment", ...args));
+      const expired = await fetch(api(forced("--state", "expired")));
+      assert.equal(expired.status, 410);
+      assert.equal((await expired.json()).error, "expired");
+      const done = await fetch(api(forced("--state", "completed")));
+      assert.equal(done.status, 410, "a link already done is gone, like an expired one");
+      assert.equal((await done.json()).error, "completed");
+      const refused = await fetch(api(forced("--fail", "slot_unavailable", "--refused")));
+      assert.equal(refused.status, 422);
+      assert.deepEqual(await refused.json().then((b) => [b.error, b.reason]), ["refused", "slot_unavailable"]);
+      const down = forced("--fail", "book:calendar_unavailable", "--retryable");
+      const slot = offered((await open(down)).data).at(-1); // the last day: no time crosses the notice period mid-test
+      const failed = await post(down, "book", { slot_id: slot });
+      assert.equal(failed.status, 502);
+      assert.equal(failed.body.retryable, true, "the screen offers to try again");
+      assert.ok(offered((await open(down)).data).includes(slot), "a failed booking holds no time");
+      const read = cmd("events");
+      assert.match(read, /The screen couldn't load its data\. slot_unavailable/);
+      assert.match(read, /The user's action did NOT go through\. Attempted: User asked to book .* calendar_unavailable, retryable/);
     } finally {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {} // already gone
+      for (const s of servers) await stop(s).catch(() => {});
     }
     nodeEsm.push("appointment");
-    console.log("ok         appointment block: add, link, book (checked, once), events shows the reference, and both say the data is made up");
+    console.log("ok         appointment block: add, link, book (checked, once), events shows the reference, the data says it's made up; bookings survive a restart, one instance of two wins the same time, forced states");
   }
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.

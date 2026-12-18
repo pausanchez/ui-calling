@@ -656,4 +656,75 @@ await check("appointment block: without `sample` (a real calendar), no note", as
   }
 });
 
+// --- The appointment block's other states (UIC-193): what each forced or failed answer shows ---
+const apptData = { service: "Consultation", location: "Acme Clinic, 1 Example Street", durationMinutes: 30, timeZone: "Europe/Madrid", days: [{ date: "2030-01-07", slots: [{ id: "2030-01-07T09:00", time: "09:00" }, { id: "2030-01-07T09:30", time: "09:30" }] }], booking: null, sample: true };
+/** Render the block on a link whose first load answers `first` (or the data above), and give back its text and a way to tap. */
+async function appointmentScreen(locale: string, first?: readonly [number, Readonly<Record<string, unknown>>]) {
+  calls = [];
+  reloads = [];
+  // An error answer names the link's language too, as the server's does.
+  loadAnswers = first ? [[first[0], { ...first[1], surface: "appointment", locale }]] : [];
+  session = { surface: "appointment", locale, data: apptData };
+  const host = win.document.createElement("div");
+  const root = createRoot(host as unknown as HTMLElement);
+  await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Appointment /></SurfaceProvider>));
+  await settle();
+  const tap = async (label: string) => {
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.textContent?.startsWith(label));
+    assert.ok(button, `a button "${label}" in: ${host.textContent}`);
+    await act(async () => void (button as unknown as HTMLElement).click());
+    await settle();
+  };
+  const close = async () => {
+    await act(async () => root.unmount());
+    await settle();
+  };
+  return { text: () => host.textContent ?? "", tap, close };
+}
+/** Answer the screen's `book` with `status` and `body` (every other event: 200). */
+async function answeringBook<T>(status: number, body: unknown, run: () => Promise<T>) {
+  const send = g.fetch as typeof fetch;
+  g.fetch = (input: string, init?: RequestInit) =>
+    String(input).endsWith("/events") && String(init?.body).includes('"type":"book"') ? Promise.resolve(json(status, body)) : send(input, init);
+  try {
+    return await run();
+  } finally {
+    g.fetch = send;
+  }
+}
+await check("appointment block: an expired link, a link already done and a refused one each say so, in en and es", async () => {
+  for (const [locale, expired, done, refused] of [
+    ["en", /This link has expired/, /You're done here/, /We couldn't load this page/],
+    ["es", /Este enlace ha caducado/, /Ya has terminado aquí/, /No hemos podido cargar esta página/],
+  ] as const) {
+    for (const [answer, shows] of [
+      [[410, { error: "expired" }], expired],
+      [[410, { error: "completed" }], done],
+      [[422, { error: "refused", reason: "slot_unavailable" }], refused],
+    ] as const) {
+      const screen = await appointmentScreen(locale, answer);
+      assert.match(screen.text(), shows);
+      await screen.close();
+    }
+  }
+});
+await check("appointment block: the calendar down says so and offers to try again; a taken time reloads the free times", async () => {
+  for (const [locale, down, again, taken] of [
+    ["en", /The calendar isn't answering right now/, "Try again", /That time isn't free any more/],
+    ["es", /La agenda no responde ahora mismo/, "Reintentar", /Esa hora ya no está libre/],
+  ] as const) {
+    const screen = await appointmentScreen(locale);
+    await screen.tap("09:00");
+    await answeringBook(502, { error: "upstream_error", retryable: true, reason: "calendar_unavailable" }, () => screen.tap(locale === "en" ? "Book" : "Reservar"));
+    assert.match(screen.text(), down);
+    // Tried again, and the time was taken meanwhile: the screen says so and asks the server for the free times again.
+    reloads.push({ surface: "appointment", locale, data: { ...apptData, days: [{ date: "2030-01-07", slots: [{ id: "2030-01-07T09:30", time: "09:30" }] }] } });
+    await answeringBook(422, { error: "refused", reason: "slot_unavailable" }, () => screen.tap(again));
+    assert.match(screen.text(), taken);
+    assert.equal(reloads.length, 0, "the free times were loaded again");
+    assert.doesNotMatch(screen.text(), /09:00/, "the taken time is gone from the screen");
+    await screen.close();
+  }
+});
+
 await win.happyDOM.close();

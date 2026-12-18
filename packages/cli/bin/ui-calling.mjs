@@ -104,6 +104,45 @@ function writeOver(target, content, { backup = true } = {}) {
   return true;
 }
 
+/**
+ * drafts.claim (and delete) in the project's store.ts, for a block that books. Without a store.ts, init's is written
+ * (its package joins `deps`). One an older init wrote gets what it lacks: the two methods in its drafts, or the whole
+ * drafts from before init wrote one. Anything else in it is left as it is.
+ */
+function ensureDraftsClaim(storeFile, block, deps) {
+  if (!existsSync(storeFile)) {
+    const postgres = raw?.store === "postgres";
+    (postgres ? ["@ui-calling/postgres", "pg"] : ["@ui-calling/sqlite"]).forEach((d) => deps.add(d));
+    return write(storeFile, fill(postgres ? "store.postgres.ts" : "store.ts", {}));
+  }
+  const current = readFileSync(storeFile, "utf8");
+  if (/\b(async claim\(|claim\s*[:=]\s*async\b)/.test(current)) return;
+  const postgres = current.includes("postgresStore(");
+  const template = fill(postgres ? "store.postgres.ts" : "store.ts", {});
+  const todo = (what) => console.log(`  todo   ${shown(storeFile)}: ${block} books with drafts.claim, and ${what}. Copy it from the store.ts \`npx ui-calling init\` writes in a new folder.`);
+  let next;
+  const at = current.indexOf("export const drafts = {");
+  if (at === -1) {
+    // From before init wrote drafts: only the store. Add init's drafts after it.
+    const shape = postgres ? /^export const pool\b[^]*^export const store = postgresStore\(pool\)/m : /^export const store = sqliteStore\(/m;
+    if (/export const drafts\b/.test(current) || !shape.test(current)) return todo("this file has no drafts init wrote");
+    const drafts = template.slice(template.lastIndexOf("\n/**", template.indexOf("export const drafts = {")));
+    next = current.trimEnd() + "\n" + drafts;
+  } else {
+    const end = current.indexOf("\n};", at);
+    // The methods go after the last one, which init's drafts ends with a comma.
+    if (end === -1 || !current.slice(0, end).trimEnd().endsWith("},")) return todo("its drafts has no claim");
+    // A delete of its own: adding init's would be a second one.
+    if (/\n\s+(async\s+)?delete\s*[(:]/.test(current.slice(at, end))) return todo("its drafts has a delete of its own");
+    next = current.slice(0, end + 1) + template.slice(template.indexOf("  /** Keep `value` only if no record has this key yet"), template.lastIndexOf("};")) + current.slice(end + 1);
+  }
+  // A copy of the one you had, quietly: this isn't a file add rewrites, only one it completes.
+  const copyTo = backUp(storeFile, current);
+  backedUp.splice(backedUp.findIndex(([, c]) => c === copyTo), 1);
+  writeFileSync(storeFile, next);
+  console.log(`  update ${shown(storeFile)} (drafts.claim and drafts.delete, which ${block} books with; before: ${shown(copyTo)})`);
+}
+
 function write(target, content, options) {
   if (existsSync(target) && !force && !replace) {
     console.log(`  skip   ${shown(target)} (exists; --force replaces it, keeping a copy of yours)`);
@@ -1543,6 +1582,9 @@ switch (rest.includes("--help") || rest.includes("-h") ? "help" : cmd) {
           .replaceAll(`"./${basename(contract, ".ts")}"`, `"${importPath(serverFile, join(outDir, basename(contract)))}"`)
           .replaceAll(`"../../../templates/init/store"`, `"${importPath(serverFile, storeFile)}"`);
         for (const { rel, target } of support) s = s.replaceAll(`"./${basename(rel, ".ts")}"`, `"${importPath(serverFile, target)}"`);
+        // A block that books (appointment) takes each time once with drafts.claim, in the project's store.ts. Only when
+        // its server file is written: one you kept doesn't call it.
+        if (s.includes("drafts.claim(")) ensureDraftsClaim(storeFile, name, deps);
         wroteServer = writeOver(serverFile, s);
       }
       const screenFile = join(outDir, basename(block.files.find((f) => f.endsWith(".tsx"))));
