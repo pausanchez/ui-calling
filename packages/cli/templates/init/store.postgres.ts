@@ -29,7 +29,7 @@ if (process.env.NODE_ENV !== "production") g.uiCallingPool = pool;
 
 export const store = postgresStore(pool);
 
-/** Small JSON records your screens keep between steps (drafts), by key. The table is made on first use. */
+/** Small JSON records your screens keep between steps (drafts), by key; claim takes a key once. The table is made on first use. */
 let draftsReady: Promise<unknown> | undefined;
 const ready = () => (draftsReady ??= pool.query("CREATE TABLE IF NOT EXISTS ui_drafts (key text PRIMARY KEY, value jsonb NOT NULL)"));
 export const drafts = {
@@ -40,5 +40,16 @@ export const drafts = {
   async set(key: string, value: unknown) {
     await ready();
     await pool.query("INSERT INTO ui_drafts (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [key, JSON.stringify(value)]);
+  },
+  /** Keep `value` only if no record has this key yet: true for the one caller that got it, on every instance. */
+  async claim(key: string, value: unknown): Promise<boolean> {
+    await ready();
+    return (await pool.query("INSERT INTO ui_drafts (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", [key, JSON.stringify(value)])).rowCount === 1;
+  },
+  /** With `onlyIf`, only while the record is still that value: a claim someone else made since stays. */
+  async delete(key: string, onlyIf?: unknown) {
+    await ready();
+    if (onlyIf === undefined) await pool.query("DELETE FROM ui_drafts WHERE key = $1", [key]);
+    else await pool.query("DELETE FROM ui_drafts WHERE key = $1 AND value = $2::jsonb", [key, JSON.stringify(onlyIf)]);
   },
 };

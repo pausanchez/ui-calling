@@ -24,12 +24,15 @@ const APPOINTMENT_MESSAGES = {
     errors: {
       slot_unavailable: "That time isn't free any more. Pick another one.",
       already_booked: "You already booked an appointment with this link.",
+      calendar_unavailable: "The calendar isn't answering right now. Try again in a moment.",
     } as Record<string, string>,
     offline: "We couldn't reach the server. Check your connection and try again.",
     failed: "That didn't go through. Try again in a moment.",
     tryAgain: "Try again",
     timeZoneNote: (tz: string) => `Times are ${tz.split("/").pop()?.replace(/_/g, " ")} time.`,
     expired: "This link has expired",
+    done: "You're done here",
+    doneBody: "You can go back to the chat.",
     otherDevice: "This link was already opened on another device",
     loadError: "We couldn't load this page",
     askNewLink: "Ask your assistant for a new link.",
@@ -54,12 +57,15 @@ const APPOINTMENT_MESSAGES = {
     errors: {
       slot_unavailable: "Esa hora ya no está libre. Elige otra.",
       already_booked: "Ya has reservado una cita con este enlace.",
+      calendar_unavailable: "La agenda no responde ahora mismo. Inténtalo de nuevo en un momento.",
     } as Record<string, string>,
     offline: "No hemos podido conectar. Comprueba tu conexión e inténtalo de nuevo.",
     failed: "No se ha podido completar. Inténtalo de nuevo en un momento.",
     tryAgain: "Reintentar",
     timeZoneNote: (tz: string) => `Horas de ${tz.split("/").pop()?.replace(/_/g, " ")}.`,
     expired: "Este enlace ha caducado",
+    done: "Ya has terminado aquí",
+    doneBody: "Puedes volver al chat.",
     otherDevice: "Este enlace ya se abrió en otro dispositivo",
     loadError: "No hemos podido cargar esta página",
     askNewLink: "Pídele un enlace nuevo a tu asistente.",
@@ -83,12 +89,14 @@ export function Appointment({ messages }: { messages?: Partial<AppointmentMessag
   if (status !== "ready" || !data) {
     // upstream_error: the calendar failed and the agent was told, so don't send the user hunting for a new link.
     const upstream = errorCode === "upstream_error";
+    // completed: the user finished here (Finish, or a link already used up): nothing went wrong.
+    const done = status === "completed";
     return (
       <Shell>
         <Card>
-          <p className="font-medium">{status === "expired" ? t.expired : errorCode === "other_device" ? t.otherDevice : upstream ? t.unavailable : t.loadError}</p>
-          <p className="mt-1 text-sm text-muted-foreground">{upstream ? t.unavailableBody : t.askNewLink}</p>
-          {upstream && returnUrl && <a href={returnUrl} className={btn("outline", "mt-3 w-full")}>{t.backToChat}</a>}
+          <p className="font-medium">{done ? t.done : status === "expired" ? t.expired : errorCode === "other_device" ? t.otherDevice : upstream ? t.unavailable : t.loadError}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{done ? t.doneBody : upstream ? t.unavailableBody : t.askNewLink}</p>
+          {(upstream || done) && returnUrl && <a href={returnUrl} className={btn("outline", "mt-3 w-full")}>{t.backToChat}</a>}
         </Card>
       </Shell>
     );
@@ -140,9 +148,11 @@ export function Appointment({ messages }: { messages?: Partial<AppointmentMessag
       const e = err instanceof SurfaceActionError ? err : null;
       const reason = e?.reason && t.errors[e.reason];
       const offline = !e || e.code === "network";
-      setProblem({ text: reason || (offline ? t.offline : t.failed), retry: !reason && (offline || !!e?.retryable) });
+      // A retryable reason (calendar_unavailable) says what failed and still offers to try again; a refusal doesn't.
+      const retry = offline || !!e?.retryable;
+      setProblem({ text: reason || (offline ? t.offline : t.failed), retry });
       // A taken time or a booking made elsewhere: show what's true now.
-      if (reason) {
+      if (reason && !retry) {
         setPicked(null);
         void reload().catch(() => {});
       }

@@ -4307,5 +4307,195 @@ for (const [how, retryKey] of [["the retry of that tap", "tap-submit-01"], ["a r
   assert.equal((await ui.events(who.conversationId)).filter((e) => e.kind === "domain" && e.type === "submitted").length, 1);
 });
 
+// drafts.claim (UIC-193), in both store.ts templates init writes: many callers at once, one gets the key. The Postgres
+// one on a real server when TEST_DATABASE_URL is set (CI: several connections at once), else on PGlite. The template
+// takes the pool it finds on globalThis (as it keeps one across hot reloads).
+const lite = testDatabaseUrl ? undefined : new PGlite();
+const draftsServer = testDatabaseUrl ? pgServer(testDatabaseUrl) : undefined;
+(globalThis as { uiCallingPool?: unknown }).uiCallingPool = draftsServer
+  ? (await draftsServer.database()).pool()
+  : {
+      async query(text: string, params?: unknown[]) {
+        const r = await lite!.query(text, params);
+        return { rows: r.rows, rowCount: r.affectedRows ?? 0 };
+      },
+    };
+const { drafts: pgDrafts } = await import("../packages/cli/templates/init/store.postgres");
+for (const [name, d] of [["sqlite", drafts], [draftsServer ? "postgres server" : "postgres", pgDrafts]] as const) {
+  await check(`${name}: drafts.claim: twenty callers at once, one gets the key; after delete, the next one; delete with onlyIf`, async () => {
+    const key = `claim-check:${crypto.randomUUID()}`;
+    assert.deepEqual(await burst(20, async (i) => String(await d.claim(key, { i }))), { true: 1, false: 19 });
+    const kept = await d.get<{ i: number }>(key);
+    assert.equal(typeof kept?.i, "number", "the winner's value is the one kept");
+    assert.equal(await d.claim(key, { i: 99 }), false);
+    await d.delete(key);
+    assert.equal(await d.get(key), undefined);
+    assert.equal(await d.claim(key, { i: 100 }), true);
+    await d.delete(key);
+    // delete with onlyIf: only while the record is still that value (on Postgres, get returns jsonb's key order).
+    assert.equal(await d.claim(key, { a: 1, b: 2 }), true);
+    await d.delete(key, { a: 1, b: 3 });
+    assert.deepEqual(await d.get(key), { a: 1, b: 2 }, "another value: kept");
+    await d.delete(key, await d.get(key));
+    assert.equal(await d.get(key), undefined, "the value as read: removed");
+  });
+}
+await lite?.close();
+await draftsServer?.close();
+
+// The appointment block (UIC-193): its bookings in init's store, each time taken once with drafts.claim. The store's
+// drafts answer after an uneven wait here, as a database a few ms away does: requests sent at once interleave between
+// the block's reads and its claims (node:sqlite alone answers at once, and they never would).
+const { appointmentImpl } = await import("../packages/cli/registry/blocks/appointment/appointment.server");
+const { store: initStore } = await import("../packages/cli/templates/init/store");
+type Slot = { id: string };
+type AppointmentData = { days: { slots: Slot[] }[]; booking: { reference: string; slotId: string } | null };
+const realDrafts = { ...drafts };
+/** The drafts the block uses, `ms` away; with `atomic: false`, a claim that reads then writes, as a check-then-insert would. */
+function distantDrafts(seed: number, { atomic = true } = {}) {
+  let n = seed * 7919 + 1;
+  const away = () => sleep(1 + ((n = (n * 48271) % 2147483647) % 6));
+  const far = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => async (...a: A) => {
+    await away();
+    try {
+      return await fn(...a);
+    } finally {
+      await away();
+    }
+  };
+  Object.assign(drafts, {
+    get: far(realDrafts.get),
+    set: far(realDrafts.set),
+    delete: far(realDrafts.delete),
+    claim: atomic ? far(realDrafts.claim) : far(async (key: string, value: unknown) => {
+      if (await drafts.get(key)) return false;
+      await sleep(30); // wide enough that every request sent at once has read before the first writes
+      await realDrafts.set(key, value);
+      return true;
+    }),
+  });
+}
+async function appointmentLinks(n: number, seed = 1, opts?: { atomic?: boolean }) {
+  // Every check starts with no bookings: the store's records outlive a check (GUARANTEES_REPEAT runs it again).
+  Object.assign(drafts, realDrafts);
+  await drafts.get("appointment:none");
+  initStore.db.exec("DELETE FROM ui_drafts WHERE key LIKE 'appointment:%'");
+  distantDrafts(seed, opts);
+  const ui = createUiCalling({ baseUrl: "https://ui.example.com", surfaces: [appointmentImpl], store: slow(new MemoryStore()) });
+  const tokens: string[] = [];
+  const sessions: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const run = await ui.runTool("show_appointment", { locale: "en" }, { conversationId: `appt-${i}`, subject: `user-${i}` });
+    assert.ok(run.ok && !run.silent);
+    tokens.push(run.link.url.split("/s/")[1]!);
+    sessions.push(run.link.sessionId);
+  }
+  const open = async (t: string) => (await ui.open(t)).data as AppointmentData;
+  const offered = async (t: string) => (await open(t)).days.flatMap((d) => d.slots.map((s) => s.id));
+  const book = (t: string, slot: string, key: string) =>
+    ui.emit(t, "book", { slot_id: slot }, { key: `appointment-${key}-0000` }).then(
+      (r) => (r.repeat ? "repeat" : "booked"),
+      (e: { reason?: string; code?: string }) => e.reason ?? e.code ?? "failed",
+    );
+  return { tokens, sessions, open, offered, book };
+}
+const quiet = async <T,>(fn: () => Promise<T>) => {
+  const log = console.error;
+  console.error = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.error = log;
+    Object.assign(drafts, realDrafts);
+  }
+};
+await check("appointment: eight links race for one free time: one books it, the others get slot_unavailable and no longer see it", () => quiet(async () => {
+  for (const seed of [1, 2, 3]) {
+    const { tokens, open, offered, book } = await appointmentLinks(8, seed);
+    const last = (await offered(tokens[0]!)).at(-1)!;
+    const ended = await burst(8, (i) => book(tokens[i]!, last, `race-${i}`));
+    assert.deepEqual(ended, { booked: 1, slot_unavailable: 7 }, `seed ${seed}`);
+    for (const t of tokens) assert.ok(!(await offered(t)).includes(last));
+    assert.equal((await Promise.all(tokens.map(open))).filter((d) => d.booking).length, 1);
+  }
+  // The same race with a claim that reads then writes books the time more than once: the check can see it.
+  const { tokens, book, offered } = await appointmentLinks(8, 1, { atomic: false });
+  const last = (await offered(tokens[0]!)).at(-1)!;
+  const loose = await burst(8, (i) => book(tokens[i]!, last, `loose-${i}`));
+  assert.ok((loose.booked ?? 0) > 1, `a claim that isn't atomic double-books: ${JSON.stringify(loose)}`);
+}));
+await check("appointment: one link taps several times at once: one booking, the same one for the same time, and no other time held", () => quiet(async () => {
+  const { tokens, open, offered, book } = await appointmentLinks(2);
+  const [t, watcher] = tokens as [string, string];
+  const times = (await offered(t)).slice(-4);
+  const ended = await burst(8, (i) => book(t, times[i % 4]!, `tap-${i}`));
+  const booked = (await open(t)).booking!;
+  // The same time again while its first tap runs is in_progress (once); after it, a repeat.
+  assert.equal((ended.booked ?? 0) + (ended.repeat ?? 0) + (ended.in_progress ?? 0) + (ended.already_booked ?? 0), 8, JSON.stringify(ended));
+  assert.equal(ended.booked, 1, `one booking: ${JSON.stringify(ended)}`);
+  // The times that lost on this link are offered again: only the booked one is taken.
+  const left = await offered(watcher);
+  assert.deepEqual(times.filter((s) => !left.includes(s)), [booked.slotId]);
+}));
+await check("appointment: a booking that stopped after taking its time: the link still offers it and the next tap finishes it; another time frees it", () => quiet(async () => {
+  for (const next of ["same", "another"] as const) {
+    const { tokens, sessions, open, offered, book } = await appointmentLinks(2);
+    const [t, other] = tokens as [string, string];
+    const [slot, instead] = (await offered(t)).slice(-2) as [string, string];
+    // What the handler wrote before it stopped: the time's record, naming this link's session, and no link record.
+    assert.ok(await drafts.claim(`appointment:slot:${slot}`, { reference: "APT-HALF22", slotId: slot, date: slot.slice(0, 10), time: slot.slice(11), sessionId: sessions[0]! }));
+    assert.ok(!(await offered(other)).includes(slot), "another link doesn't see it");
+    assert.equal(await book(other, slot, "other-1"), "slot_unavailable", "nor can take it");
+    assert.ok((await offered(t)).includes(slot), "this link, reloaded, still sees it");
+    if (next === "same") {
+      assert.equal(await book(t, slot, "retry-1"), "booked");
+      assert.equal((await open(t)).booking?.reference, "APT-HALF22", "the booking it started, not a second one");
+    } else {
+      assert.equal(await book(t, instead, "instead-1"), "booked");
+      assert.equal((await open(t)).booking?.slotId, instead);
+      assert.ok((await offered(other)).includes(slot), "the time it left halfway is free again");
+    }
+  }
+}));
+
+await check("appointment: a time given back by a tap that lost on its own link never removes another link's claim made since", () => quiet(async () => {
+  const { tokens, sessions, open, offered, book } = await appointmentLinks(4);
+  const [s, t, u] = tokens as [string, string, string];
+  const [x, y] = (await offered(s)).slice(-2) as [string, string];
+  // The tap on y waits after it took y, before it claims the link's record: the moment the others act in.
+  const claim = drafts.claim;
+  let reached!: () => void;
+  let go!: () => void;
+  const waiting = new Promise<void>((r) => (reached = r));
+  const gate = new Promise<void>((r) => (go = r));
+  drafts.claim = async (key: string, value: unknown) => {
+    if (key === `appointment:link:${sessions[0]}` && (value as { slotId: string }).slotId === y) {
+      reached();
+      await gate;
+    }
+    return claim(key, value);
+  };
+  const late = book(s, y, "late-y");
+  await waiting;
+  assert.equal(await book(s, x, "first-x"), "booked", "x wins the link and gives y back");
+  assert.equal(await book(t, y, "other-y"), "booked", "another link takes y");
+  go();
+  assert.equal(await late, "already_booked");
+  assert.equal((await open(t)).booking?.slotId, y);
+  assert.ok(!(await offered(u)).includes(y), "y is still the other link's");
+  assert.equal(await book(u, y, "third-y"), "slot_unavailable", "so a third link can't book it too");
+}));
+await check("appointment: a time left held by a link that booked another one is free for anyone", () => quiet(async () => {
+  const { tokens, sessions, offered, open, book } = await appointmentLinks(2);
+  const [s, t] = tokens as [string, string];
+  const [x, y] = (await offered(s)).slice(-2) as [string, string];
+  assert.equal(await book(s, x, "booked-x"), "booked");
+  // What a tap on y that was cut off after losing the link's record leaves: y, held in s's name.
+  assert.ok(await drafts.claim(`appointment:slot:${y}`, { reference: "APT-LEFT22", slotId: y, date: y.slice(0, 10), time: y.slice(11), sessionId: sessions[0]! }));
+  assert.ok((await offered(t)).includes(y));
+  assert.equal(await book(t, y, "takes-y"), "booked");
+  assert.equal((await open(t)).booking?.slotId, y);
+}));
+
 if (only && !passed) throw new Error(`No check matches GUARANTEES_CHECK="${only}"`);
 console.log(`\n${passed} guarantees hold`);

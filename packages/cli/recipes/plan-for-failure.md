@@ -160,6 +160,7 @@ Given a plan in the template above:
 - **On a screen with a PIN, `opened` comes after the PIN.** The screen sends it once the data loads, so the abandon timer starts there: a user who never types the PIN is never "stopped partway". A test sends `opened` after verifying, or gets a 403.
 - **A screen people only read needs no nudge.** Set `abandonAfterMs: false` on its contract (a rota, an order's status), whatever the runtime's value.
 - **A woken turn without `stay_silent` always writes.** Offer it (`woken` on every turn), or every wake costs a message the user may not want.
+- **Try each state on the real screen before launch.** `npx ui-calling link <screen> --state expired`, `--state completed`, `--fail <reason> --refused` and `--fail <event>:<reason> --retryable` open the screen in each state without changing your code; the `appointment` block's check in `test-cli.mjs` runs all four.
 - **A refusal isn't a failure.** A full pickup slot (`refused: true`) is the user's to fix on the screen: it doesn't wake the agent and doesn't count against the switch-off threshold.
 
 ## In the ui-calling repo

@@ -33,7 +33,8 @@ export const appointment = defineSurface({
       wake: true,
       // A booking: a reload, a double tap or a lost answer on this link gets the same booking back, never a second one.
       once: true,
-      reasons: ["slot_unavailable", "already_booked"],
+      // calendar_unavailable: your calendar didn't answer. Throw it with { retryable: true }: the screen offers to try again.
+      reasons: ["slot_unavailable", "already_booked", "calendar_unavailable"],
     }),
   },
 });
