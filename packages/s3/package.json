@@ -1,6 +1,6 @@
 {
   "name": "@ui-calling/s3",
-  "version": "0.1.0-preview.16",
+  "version": "0.1.0-preview.17",
   "description": "Keep the files people upload on ui-calling screens in an S3-compatible bucket (S3, R2, MinIO, Supabase Storage), with your own @aws-sdk/client-s3 client.",
   "license": "MIT",
   "repository": {
@@ -50,7 +50,7 @@
     "platform": "node"
   },
   "dependencies": {
-    "@ui-calling/core": "^0.1.0-preview.16"
+    "@ui-calling/core": "^0.1.0-preview.17"
   },
   "publishConfig": {
     "access": "public"
