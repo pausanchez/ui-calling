@@ -6,6 +6,7 @@ import { act, type RefObject } from "react";
 import { z } from "zod";
 import { defineSurface, event } from "@ui-calling/core";
 import { SurfaceProvider, useSurface, type SurfaceActionError } from "@ui-calling/react";
+import { Appointment } from "../packages/cli/registry/blocks/appointment/appointment";
 
 // --- A DOM, set up before react-dom loads (it checks for one on import) ---
 const win = new Window({ url: "https://screens.example.com/s/tok" });
@@ -624,5 +625,35 @@ for (const [error, status, shows] of [
     await close();
   });
 }
+
+// --- The appointment block's sample note (UIC-192): the server's data decides it, not the screen ---
+async function appointmentText(locale: string, extra: Record<string, unknown>, booked = false) {
+  calls = [];
+  reloads = [];
+  const booking = booked ? { reference: "APT-ABC234", slotId: "2030-01-07T09:00", date: "2030-01-07", time: "09:00" } : null;
+  const data = { service: "Consultation", location: "Acme Clinic, 1 Example Street", durationMinutes: 30, timeZone: "Europe/Madrid", days: [{ date: "2030-01-07", slots: [{ id: "2030-01-07T09:00", time: "09:00" }] }], booking, ...extra };
+  session = { surface: "appointment", locale, data };
+  const host = win.document.createElement("div");
+  const root = createRoot(host as unknown as HTMLElement);
+  await act(async () => root.render(<SurfaceProvider token="tok" endpoint="/api/ui"><Appointment /></SurfaceProvider>));
+  await settle();
+  const text = host.textContent ?? "";
+  await act(async () => root.unmount());
+  await settle();
+  assert.match(text, booked ? /APT-ABC234/ : /09:00/, "the screen rendered");
+  return text;
+}
+await check("appointment block: `sample: true` shows the sample note in en and es, while picking and once booked", async () => {
+  for (const booked of [false, true]) {
+    assert.match(await appointmentText("en", { sample: true }, booked), /Sample data: bookings here aren't saved in any calendar/);
+    assert.match(await appointmentText("es", { sample: true }, booked), /Datos de ejemplo: las reservas no se guardan en ninguna agenda/);
+  }
+});
+await check("appointment block: without `sample` (a real calendar), no note", async () => {
+  for (const booked of [false, true]) {
+    for (const locale of ["en", "es"]) assert.doesNotMatch(await appointmentText(locale, {}, booked), /Sample data|Datos de ejemplo/);
+    assert.doesNotMatch(await appointmentText("en", { sample: false }, booked), /Sample data/);
+  }
+});
 
 await win.happyDOM.close();

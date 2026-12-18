@@ -62,6 +62,8 @@ function state(service: string | undefined, locale: string, sessionId: string): 
     timeZone: CLINIC.timeZone,
     days: freeDays(),
     booking: byLink.get(sessionId) ?? null,
+    // TODO: remove with the made-up data above. It shows the screen's "sample data" note and tells the agent.
+    sample: true,
   };
 }
 
@@ -79,11 +81,13 @@ export const appointmentImpl = implement(appointment, {
   resolve: async ({ service }, ctx) => state(service, ctx.locale, ctx.session.id),
   // Everything the screen shows, in one line: this is the agent's view of the screen.
   summarize: (d) =>
-    d.booking
+    (d.booking
       ? `Booked: ${JSON.stringify(d.service)} on ${weekday(d.booking.date)} ${d.booking.date} at ${d.booking.time} (${d.durationMinutes} min, ${d.timeZone}) at ${d.location}. Reference ${d.booking.reference}.`
       : `Booking ${JSON.stringify(d.service)} at ${d.location}, ${d.durationMinutes} min. Free times (${d.timeZone}): ` +
         (d.days.map((day) => `${weekday(day.date)} ${day.date} ${day.slots.map((s) => s.time).join(", ") || "none"}`).join("; ") || "none") +
-        ". Nothing booked yet.",
+        ". Nothing booked yet.") +
+    // So the agent doesn't confirm a made-up booking as a real one.
+    (d.sample ? " Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar." : ""),
   on: {
     book: async ({ slot_id }, ctx) => {
       // A retry of this same booking (the answer was lost, the handler threw after booking): the same one, not another.

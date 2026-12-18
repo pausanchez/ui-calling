@@ -20,6 +20,7 @@ const APPOINTMENT_MESSAGES = {
     assistantKnows: "Your assistant already knows. You can go back to the chat.",
     backToChat: "Back to chat",
     finish: "Finish",
+    sample: "Sample data: bookings here aren't saved in any calendar.",
     errors: {
       slot_unavailable: "That time isn't free any more. Pick another one.",
       already_booked: "You already booked an appointment with this link.",
@@ -49,6 +50,7 @@ const APPOINTMENT_MESSAGES = {
     assistantKnows: "Tu asistente ya lo sabe. Puedes volver al chat.",
     backToChat: "Volver al chat",
     finish: "Terminar",
+    sample: "Datos de ejemplo: las reservas no se guardan en ninguna agenda.",
     errors: {
       slot_unavailable: "Esa hora ya no está libre. Elige otra.",
       already_booked: "Ya has reservado una cita con este enlace.",
@@ -96,6 +98,8 @@ export function Appointment({ messages }: { messages?: Partial<AppointmentMessag
   const onDay = (date: string, parts: Intl.DateTimeFormatOptions) => new Date(`${date}T12:00:00Z`).toLocaleDateString(locale, { ...parts, timeZone: "UTC" });
   const longDay = (date: string) => onDay(date, { weekday: "long", day: "numeric", month: "long" });
   const when = (date: string, time: string) => t.at(longDay(date), time);
+  // The server's data decides it (`sample: true` in appointment.server.ts): wiring a real calendar removes it there.
+  const sampleNote = data.sample ? <p role="note" className="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">{t.sample}</p> : null;
 
   if (data.booking) {
     const b = data.booking;
@@ -108,6 +112,7 @@ export function Appointment({ messages }: { messages?: Partial<AppointmentMessag
           <p className="text-sm text-muted-foreground">{t.details(data.durationMinutes, data.location)}</p>
           <p className="mt-4 text-sm text-muted-foreground">{t.reference}</p>
           <p className="font-mono text-xl font-semibold tracking-wider">{b.reference}</p>
+          {sampleNote && <div className="mt-4">{sampleNote}</div>}
           <p className="mt-4 text-sm text-muted-foreground">{t.assistantKnows}</p>
           {/* complete() tells the agent the user is done here, and closes the link. */}
           {returnUrl ? (
@@ -153,6 +158,7 @@ export function Appointment({ messages }: { messages?: Partial<AppointmentMessag
         <h1 className="text-2xl font-semibold tracking-tight">{t.title}</h1>
         <p className="mt-1 text-sm text-muted-foreground">{t.details(data.durationMinutes, data.location)}</p>
       </header>
+      {sampleNote}
 
       {days.every((d) => !d.slots.length) ? (
         <Card><p className="text-sm">{t.noTimesAtAll}</p></Card>

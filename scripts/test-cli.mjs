@@ -1218,6 +1218,8 @@ try {
       const linked = cmd("link", "appointment");
       assert.doesNotMatch(linked, /TODO/);
       assert.match(linked, /Free times/);
+      // Made-up data says so (UIC-192): the server file marks it, so the agent doesn't confirm it as a real booking.
+      assert.match(linked, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
       const token = linked.match(/\/s\/([\w-]+)/)[1];
       const api = `${url}/api/ui/sessions/${token}`;
       const post = async (type, payload = {}) => {
@@ -1228,6 +1230,7 @@ try {
       };
       const { data } = await (await fetch(api)).json();
       assert.equal(data.booking, null);
+      assert.equal(data.sample, true, "the server file decides the screen's sample note");
       // From the last day: today's times run out as the clock moves, and the test mustn't race it.
       const [first, second] = data.days.at(-1).slots;
       assert.ok(first && second, "at least two free times");
@@ -1249,13 +1252,14 @@ try {
       const events = cmd("events");
       assert.match(events, new RegExp(`User asked to book ${first.id.replace("T", " at ")}`));
       assert.match(events, new RegExp(`Reference ${reference}`));
+      assert.match(events, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
     } finally {
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {} // already gone
     }
     nodeEsm.push("appointment");
-    console.log("ok         appointment block: add, link, book (checked, once), events shows the reference");
+    console.log("ok         appointment block: add, link, book (checked, once), events shows the reference, and both say the data is made up");
   }
   // A bundler's tsconfig with allowImportingTsExtensions (create-vite sets it): still no extensions, so the server
   // tsconfig init adds (bundler, without the flag) passes `tsc -b`.
