@@ -1118,7 +1118,7 @@ try {
       assert.doesNotMatch(linked, /TODO/);
       assert.match(linked, /Free times/);
       // Made-up data says so (UIC-192): the server file marks it, so the agent doesn't confirm it as a real booking.
-      assert.match(linked, /Sample data: not a real booking/);
+      assert.match(linked, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
       const token = linked.match(/\/s\/([\w-]+)/)[1];
       const api = `${url}/api/ui/sessions/${token}`;
       const post = async (type, payload = {}) => {
@@ -1151,7 +1151,7 @@ try {
       const events = cmd("events");
       assert.match(events, new RegExp(`User asked to book ${first.id.replace("T", " at ")}`));
       assert.match(events, new RegExp(`Reference ${reference}`));
-      assert.match(events, /Sample data: not a real booking/);
+      assert.match(events, /Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar/);
     } finally {
       try {
         process.kill(-child.pid, "SIGKILL");

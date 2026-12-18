@@ -87,7 +87,7 @@ export const appointmentImpl = implement(appointment, {
         (d.days.map((day) => `${weekday(day.date)} ${day.date} ${day.slots.map((s) => s.time).join(", ") || "none"}`).join("; ") || "none") +
         ". Nothing booked yet.") +
     // So the agent doesn't confirm a made-up booking as a real one.
-    (d.sample ? " Sample data: not a real booking, no calendar has it." : ""),
+    (d.sample ? " Sample data: the clinic and its times are made up, and a booking here isn't saved in any calendar." : ""),
   on: {
     book: async ({ slot_id }, ctx) => {
       // A retry of this same booking (the answer was lost, the handler threw after booking): the same one, not another.

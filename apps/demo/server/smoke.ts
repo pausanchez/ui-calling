@@ -575,6 +575,8 @@ await check("appointment: the choice is checked, booking wakes the agent with th
   const open = (await call("GET", `/api/ui/sessions/${t}`)).json;
   assert.equal(open.locale, "en");
   assert.equal(open.data.booking, null);
+  // The demo's diary is its whole product: no block "sample data" note on the screen or for the agent.
+  assert.equal(open.data.sample, undefined);
   // From the last day: today's times run out as the clock moves.
   const [first, second] = open.data.days.at(-1).slots;
   await event(t, "opened");
@@ -586,6 +588,7 @@ await check("appointment: the choice is checked, booking wakes the agent with th
   const ref = booked.json.data.booking.reference;
   assert.match(ref, /^APT-/);
   assert.match((await lastEvent("book")).state ?? "", new RegExp(`Reference ${ref}`));
+  assert.doesNotMatch((await lastEvent("book")).state ?? "", /Sample data/);
   assert.match((await chat()).chat.at(-1)!.text, new RegExp(`${first.id.slice(11)}.*${ref}`));
   assert.equal((await event(t, "book", { slot_id: first.id })).json.repeat, true, "a reload or a double tap books nothing more");
   assert.equal((await event(t, "book", { slot_id: second.id })).json.reason, "already_booked");

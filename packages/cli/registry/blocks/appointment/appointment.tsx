@@ -20,7 +20,7 @@ const APPOINTMENT_MESSAGES = {
     assistantKnows: "Your assistant already knows. You can go back to the chat.",
     backToChat: "Back to chat",
     finish: "Finish",
-    sample: "Sample data: this booking isn't saved in any calendar.",
+    sample: "Sample data: bookings here aren't saved in any calendar.",
     errors: {
       slot_unavailable: "That time isn't free any more. Pick another one.",
       already_booked: "You already booked an appointment with this link.",
@@ -50,7 +50,7 @@ const APPOINTMENT_MESSAGES = {
     assistantKnows: "Tu asistente ya lo sabe. Puedes volver al chat.",
     backToChat: "Volver al chat",
     finish: "Terminar",
-    sample: "Datos de ejemplo: esta reserva no se guarda en ninguna agenda.",
+    sample: "Datos de ejemplo: las reservas no se guardan en ninguna agenda.",
     errors: {
       slot_unavailable: "Esa hora ya no está libre. Elige otra.",
       already_booked: "Ya has reservado una cita con este enlace.",

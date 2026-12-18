@@ -645,8 +645,8 @@ async function appointmentText(locale: string, extra: Record<string, unknown>, b
 }
 await check("appointment block: `sample: true` shows the sample note in en and es, while picking and once booked", async () => {
   for (const booked of [false, true]) {
-    assert.match(await appointmentText("en", { sample: true }, booked), /Sample data: this booking isn't saved in any calendar/);
-    assert.match(await appointmentText("es", { sample: true }, booked), /Datos de ejemplo: esta reserva no se guarda en ninguna agenda/);
+    assert.match(await appointmentText("en", { sample: true }, booked), /Sample data: bookings here aren't saved in any calendar/);
+    assert.match(await appointmentText("es", { sample: true }, booked), /Datos de ejemplo: las reservas no se guardan en ninguna agenda/);
   }
 });
 await check("appointment block: without `sample` (a real calendar), no note", async () => {
